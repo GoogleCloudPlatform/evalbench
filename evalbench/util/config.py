@@ -108,13 +108,17 @@ def _load_setup_sql(sql_file_path: str):
 
 REDACTED = "[REDACTED]"
 _SECRET_KEY_WORDS = frozenset({
-    "password", "passwd", "secret", "token", "credential", "credentials",
-    "authorization", "apikey",
+    "password", "passwd", "pwd", "passphrase", "secret", "token",
+    "credential", "credentials", "authorization", "cookie", "apikey",
 })
 # "key" is a secret only after one of these words, as in api_key.
-_SECRET_KEY_QUALIFIERS = frozenset({"api", "private", "access", "secret"})
+_SECRET_KEY_QUALIFIERS = frozenset({
+    "api", "private", "access", "secret", "ssh", "signing", "encryption",
+    "client", "auth", "account",
+})
 _CAMEL_CASE_RE = re.compile(r"([a-z0-9])([A-Z])")
-_URL_PASSWORD_RE = re.compile(r"(://[^/\s:@]+:)[^@\s/]+(@)")
+# The user name can be empty, as in redis://:password@host.
+_URL_PASSWORD_RE = re.compile(r"(://[^/\s:@]*:)[^@\s/]+(@)")
 # A Secret Manager resource name is a reference to a secret, not a secret.
 _SECRET_REFERENCE_RE = re.compile(
     r"^projects/[^/\s]+/secrets/[^/\s]+(/versions/[^/\s]+)?$")
@@ -140,6 +144,10 @@ def _is_secret_key(key) -> bool:
 
 
 def _is_secret_value(value) -> bool:
+    """Returns True if the value of a secret key must be redacted.
+
+    An empty value, a boolean, and a Secret Manager reference stay.
+    """
     if value is None or value == "" or isinstance(value, bool):
         return False
     return not (isinstance(value, str) and _SECRET_REFERENCE_RE.match(value))
@@ -148,8 +156,8 @@ def _is_secret_value(value) -> bool:
 def redact_secrets(config):
     """Returns a copy of a config without the values of secret keys.
 
-    The copy is for reports (configs.csv, BigQuery). It also removes the
-    password from a URL of the form scheme://user:password@host.
+    The copy is for reports (configs.csv, BigQuery) and for logs. It also
+    removes the password from a URL of the form scheme://user:password@host.
     """
     if isinstance(config, dict):
         return {

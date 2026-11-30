@@ -1,6 +1,7 @@
 """Tests for the removal of secret values from the reported config."""
 
 import copy
+import queue
 import unittest
 
 from util.config import REDACTED, config_to_df, redact_secrets
@@ -29,6 +30,15 @@ class RedactSecretsTest(unittest.TestCase):
             "private_key": "k",
             "Authorization": "Bearer t",
             "credentials": {"user": "u", "value": "v"},
+            "pwd": "pw",
+            "passphrase": "pw",
+            "Cookie": "sid=abc",
+            "ssh_key": "k",
+            "signing_key": "k",
+            "encryption_key": "k",
+            "client_key": "k",
+            "auth_key": "k",
+            "service_account_key": "k",
         }
 
         redacted = redact_secrets(config)
@@ -76,15 +86,31 @@ class RedactSecretsTest(unittest.TestCase):
     def test_redacts_the_password_in_a_url(self):
         config = {
             "connection_string": "mongodb://user:pw@host:27017/db",
+            "redis_url": "redis://:pw@host:6379",
             "url": "https://example.com/a:b@c",
+            "endpoint": "http://host:8080/a@b",
             "image": "repo/image:tag",
         }
 
         self.assertEqual(redact_secrets(config), {
             "connection_string": f"mongodb://user:{REDACTED}@host:27017/db",
+            "redis_url": f"redis://:{REDACTED}@host:6379",
             "url": "https://example.com/a:b@c",
+            "endpoint": "http://host:8080/a@b",
             "image": "repo/image:tag",
         })
+
+    def test_keeps_objects_that_are_not_config_values(self):
+        # The Interact handler logs a config that holds queue objects.
+        out_queue = queue.Queue()
+        config = {"grpc_in_queues": {}, "grpc_out_queue": out_queue,
+                  "db_configs": [{"password": "pw"}]}
+
+        redacted = redact_secrets(config)
+
+        self.assertIs(redacted["grpc_out_queue"], out_queue)
+        self.assertEqual(redacted["grpc_in_queues"], {})
+        self.assertEqual(redacted["db_configs"], [{"password": REDACTED}])
 
     def test_does_not_change_the_input(self):
         config = {"db_configs": [{"password": "pw"}], "env": {"API_KEY": "k"}}
