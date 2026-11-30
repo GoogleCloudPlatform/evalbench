@@ -32,18 +32,22 @@ class GrpcProxyModel(QueryGenerator):
         Concurrent sessions must not share queues. A model that has no
         session ID uses the RPC ID of the caller, or the only active session.
         """
+        # A session can end in a different thread, so read PROXY_QUEUES one
+        # time for each decision.
         if self.session_id is not None:
-            if self.session_id not in PROXY_QUEUES:
+            queues = PROXY_QUEUES.get(self.session_id)
+            if queues is None:
                 raise RuntimeError(
                     f"The proxy session {self.session_id!r} is not active.")
-            return PROXY_QUEUES[self.session_id]
-        rpc_id = rpc_id_var.get()
-        if rpc_id in PROXY_QUEUES:
-            return PROXY_QUEUES[rpc_id]
-        if len(PROXY_QUEUES) == 1:
-            return next(iter(PROXY_QUEUES.values()))
+            return queues
+        queues = PROXY_QUEUES.get(rpc_id_var.get())
+        if queues is not None:
+            return queues
+        sessions = list(PROXY_QUEUES.values())
+        if len(sessions) == 1:
+            return sessions[0]
         raise RuntimeError(
-            f"Cannot select the proxy session: {len(PROXY_QUEUES)} sessions "
+            f"Cannot select the proxy session: {len(sessions)} sessions "
             "are active and the model has no session ID.")
 
     def generate_internal(self, prompt: str) -> str:
