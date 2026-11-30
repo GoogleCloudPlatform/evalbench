@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from container import case_runner
 from container.spec import _collect_env_files
 from databases.sqlite import SQLiteDB
+from scorers.judges import hybrid_xa_judge
 from scorers.sqlite_bridge import get_sqlite_ground_truth
 from util.safepath import contained_path
 
@@ -127,9 +128,14 @@ class SqliteDatabaseNameTest(_TempDirTestCase):
         conn.commit()
         conn.close()
 
-        for name in ("../outside/other", os.path.join(self.outside, "other")):
-            self.assertEqual(
-                get_sqlite_ground_truth("SELECT * FROM t", name, self.base), [])
+        # hybrid_xa_judge.py is a standalone script with its own function.
+        for ground_truth in (
+                get_sqlite_ground_truth,
+                hybrid_xa_judge.get_sqlite_ground_truth):
+            for name in (
+                    "../outside/other", os.path.join(self.outside, "other")):
+                self.assertEqual(
+                    ground_truth("SELECT * FROM t", name, self.base), [])
 
 
 if __name__ == "__main__":
