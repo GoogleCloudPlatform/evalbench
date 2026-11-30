@@ -43,17 +43,21 @@ def _expand_env_placeholders(text: str, source_path: str) -> str:
     environment, so values like a GCP project are supplied at runtime instead
     of hard-coded. Fails fast on any unresolved placeholder rather than
     passing a literal ``${VAR}`` to the agent.
+
+    On the eval server, only the variables from ``_allowed_env_names()`` are
+    expanded, and the form without braces (``$VAR``) is not expanded.
     """
     allowed = _allowed_env_names()
     if allowed is None:
         expanded = os.path.expandvars(text)
     else:
-        expanded = _ENV_PLACEHOLDER_RE.sub(
-            lambda match: os.environ[match.group(1)]
-            if match.group(1) in allowed and match.group(1) in os.environ
-            else match.group(0),
-            text,
-        )
+        def replace(match: re.Match) -> str:
+            name = match.group(1)
+            if name in allowed and name in os.environ:
+                return os.environ[name]
+            return match.group(0)
+
+        expanded = _ENV_PLACEHOLDER_RE.sub(replace, text)
     unresolved = sorted(
         {m.group(1) for m in _ENV_PLACEHOLDER_RE.finditer(expanded)}
     )
