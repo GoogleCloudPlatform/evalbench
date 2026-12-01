@@ -181,7 +181,8 @@ def eval(experiment_config: str):
             summary_scores_df["job_id"] = job_id
             summary_scores_df["run_time"] = run_time
             run_stats_df = runstats.compute_run_stats(
-                scores_df, config, job_id, run_time)
+                scores_df, config, job_id, run_time,
+                getattr(evaluator, "expected_trials", None))
         else:
             logging.warning(
                 f"There were no matching evals in run for config '{display_config}'. Returning empty set."

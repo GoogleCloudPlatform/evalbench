@@ -18,6 +18,9 @@ NUMERIC_METRICS = (
     "effective_billed_tokens",
 )
 
+# LLM scorers that the summary does not report. The run stats skip them too.
+QUALITATIVE_METRICS = ("behavioral_metrics", "parameter_analysis")
+
 # The orchestrators that run agent scenarios.
 AGENT_ORCHESTRATORS = ("agent", "geminicli")
 
@@ -371,7 +374,7 @@ def analyze_result(
                     logging.info(f"Error: {row['comparison_error']}")
                 else:
                     logging.info("No analysis provided.")
-            if metric_name not in ["goal_completion", "skills_best_practices"]:
+            if metric_name in QUALITATIVE_METRICS:
                 continue
 
         summary = analyze_one_metric(
