@@ -178,6 +178,7 @@ def _install_sigterm_handler() -> None:
         try:
             os.write(2, b"case: received SIGTERM; exiting immediately\n")
         except OSError:
+            # Best-effort stderr write in signal context; ignore failures and exit.
             pass
         os._exit(128 + signum)
 
