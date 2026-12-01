@@ -197,6 +197,7 @@ def get_scorer_instance(
 
     return []
 
+
 def _construction_error_metric_name(scorer_name: str, config: dict) -> str:
     """Use a named scorer's public metric name even if construction fails.
 
