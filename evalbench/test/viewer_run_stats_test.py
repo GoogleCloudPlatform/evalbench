@@ -1,4 +1,4 @@
-"""The stats across trials on the Dashboard tab of the viewer."""
+"""The stats across trials on the Dashboard and Stability tabs of the viewer."""
 
 import os
 import sys
