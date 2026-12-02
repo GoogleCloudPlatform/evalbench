@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+import signal
 import sys
 import traceback
 
@@ -163,7 +164,29 @@ def _parse_run_time(run_time_iso: str) -> datetime.datetime:
     return datetime.datetime.now()
 
 
+def _install_sigterm_handler() -> None:
+    """Exits promptly on SIGTERM instead of ignoring it as PID 1.
+
+    Linux PID 1 drops SIGTERM when its disposition is SIG_DFL, so a deleted
+    case pod keeps running until SIGKILL. Raising SystemExit is not enough
+    either: AgentEvaluator uses MPRunner's non-daemon ThreadPoolExecutor, so
+    interpreter shutdown would block waiting for the worker thread. Calling
+    `os._exit` terminates PID 1 immediately and the container PID namespace
+    reaps every child process with it.
+    """
+    def _on_sigterm(signum, _frame):
+        try:
+            os.write(2, b"case: received SIGTERM; exiting immediately\n")
+        except OSError:
+            # Best-effort stderr write in signal context; ignore failures and exit.
+            pass
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def main(argv: list[str]) -> int:
+    _install_sigterm_handler()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--case_dir",

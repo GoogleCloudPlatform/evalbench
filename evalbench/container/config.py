@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 import copy
 import logging
+import math
 import os
 
 from util.config import parse_timeout_seconds
@@ -18,11 +19,15 @@ DEFAULT_POOL_LABEL = "cloud.google.com/gke-nodepool"
 DEFAULT_TAINT_KEY = "evalbench.io/dedicated"
 DEFAULT_TAINT_VALUE = "eval-worker"
 
-# Disk a case is assumed to need: the image itself is ~900 MiB and Claude Code
-# npm-installs into a fresh sandbox per case. A node offers roughly 44 GiB of
-# allocatable ephemeral storage, so these values cap a node at ~5 concurrent
-# cases rather than letting the scheduler pack it until the kubelet starts
-# evicting. See `ContainerizationConfig.pool_resources`.
+# Default per-case resources. CPU/memory prevent a bare config from landing as
+# an unbounded BestEffort pod; memory limit equals request so cases cannot
+# burst and OOM-kill neighbours on the node. Disk accounts for the ~900 MiB
+# image plus Claude Code's per-case npm install on a node with ~44 GiB of
+# allocatable ephemeral storage. See `ContainerizationConfig.pool_resources`.
+DEFAULT_CPU_REQUEST = "1"
+DEFAULT_CPU_LIMIT = "4"
+DEFAULT_MEMORY_REQUEST = "4Gi"
+DEFAULT_MEMORY_LIMIT = "4Gi"
 DEFAULT_EPHEMERAL_STORAGE_REQUEST = "8Gi"
 DEFAULT_EPHEMERAL_STORAGE_LIMIT = "20Gi"
 
@@ -43,6 +48,13 @@ SELF_IMAGE = "self"
 # so these get a grace period; config errors such as a missing Secret or a
 # malformed image reference fail immediately.
 DEFAULT_IMAGE_PULL_GRACE_SECONDS = 300.0
+# How long a case pod may remain Unschedulable (e.g. while a scaled-to-zero
+# worker pool provisions a node) before failing fast as a scheduling error
+# rather than burning its full case deadline.
+DEFAULT_UNSCHEDULABLE_GRACE_SECONDS = 600.0
+# Lower bound for poll_interval_seconds so a misconfigured run (e.g. 0) cannot
+# spin-loop Kubernetes LIST calls.
+MIN_POLL_INTERVAL_SECONDS = 1.0
 
 # Run the case runner the same way supervisord runs eval_server.py -- by path,
 # so Python puts /evalbench/evalbench on sys.path and the flat intra-package
@@ -190,6 +202,7 @@ class ContainerizationConfig:
     # leaving them running (and spending tokens) with nobody to report to.
     bind_to_server_pod: bool = True
     image_pull_grace_seconds: float = DEFAULT_IMAGE_PULL_GRACE_SECONDS
+    unschedulable_grace_seconds: float = DEFAULT_UNSCHEDULABLE_GRACE_SECONDS
 
     @property
     def pool_names(self) -> list[str]:
@@ -218,8 +231,9 @@ class ContainerizationConfig:
     def pool_resources(self, pool: WorkerPool) -> dict:
         """Effective resource requirements for a case on `pool`.
 
-        An explicit `ephemeral-storage` is always present in the result. It is
-        not a nicety: a case pod pulls a ~900 MiB image and then has Claude
+        A resource the run says nothing about gets a default request and
+        limit. For `ephemeral-storage` that is not a nicety: a case pod pulls
+        a ~900 MiB image and then has Claude
         Code npm-install itself into a fresh sandbox, and a node advertises
         only ~44 GiB of allocatable ephemeral storage. Without a request the
         scheduler treats that as zero and keeps packing pods until the disk
@@ -232,12 +246,26 @@ class ContainerizationConfig:
         """
         resources = pool.resources if pool.resources is not None else self.resources
         resources = copy.deepcopy(resources) if resources else {}
-        for section, default in (
-            ("requests", DEFAULT_EPHEMERAL_STORAGE_REQUEST),
-            ("limits", DEFAULT_EPHEMERAL_STORAGE_LIMIT),
-        ):
-            bucket = resources.setdefault(section, {})
-            bucket.setdefault("ephemeral-storage", default)
+        requests = resources.get("requests") or {}
+        limits = resources.get("limits") or {}
+        defaults = {
+            "cpu": (DEFAULT_CPU_REQUEST, DEFAULT_CPU_LIMIT),
+            "memory": (DEFAULT_MEMORY_REQUEST, DEFAULT_MEMORY_LIMIT),
+            "ephemeral-storage": (
+                DEFAULT_EPHEMERAL_STORAGE_REQUEST,
+                DEFAULT_EPHEMERAL_STORAGE_LIMIT,
+            ),
+        }
+        for name, (request, limit) in defaults.items():
+            # Only where the run set neither side. A default placed next to a
+            # value the run chose can put the request above the limit, which
+            # Kubernetes rejects. Left alone, a lone limit also becomes the
+            # request, and a lone request runs without a limit.
+            if name not in requests and name not in limits:
+                requests[name] = request
+                limits[name] = limit
+        resources["requests"] = requests
+        resources["limits"] = limits
         return resources
 
     def pool_capacity(self, pool: WorkerPool) -> int:
@@ -262,6 +290,14 @@ class ContainerizationConfig:
         }
         resolved.update({str(k): str(v) for k, v in self.env.items()})
         return resolved
+
+
+def clamp_poll_interval(seconds: float) -> float:
+    """Clamps a poll interval to at least `MIN_POLL_INTERVAL_SECONDS`."""
+    value = float(seconds)
+    if not math.isfinite(value) or value < MIN_POLL_INTERVAL_SECONDS:
+        return MIN_POLL_INTERVAL_SECONDS
+    return value
 
 
 def containerization_requested(config: Optional[dict]) -> bool:
@@ -309,6 +345,15 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
             f"containerization.worker_pools has duplicate names: "
             f"{sorted(duplicates)}")
 
+    raw_poll = float(raw.get("poll_interval_seconds", 5))
+    poll_interval = clamp_poll_interval(raw_poll)
+    if poll_interval != raw_poll:
+        logging.warning(
+            "containerization.poll_interval_seconds=%r is below the minimum "
+            "%.1fs; clamping to %.1fs.",
+            raw_poll, MIN_POLL_INTERVAL_SECONDS, poll_interval,
+        )
+
     cfg = ContainerizationConfig(
         enabled=True,
         backend=backend,
@@ -330,7 +375,7 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         secrets=[SecretMount.parse(s) for s in (raw.get("secrets") or [])],
         command=list(raw.get("command") or DEFAULT_CASE_COMMAND),
         image_pull_policy=raw.get("image_pull_policy") or None,
-        poll_interval_seconds=float(raw.get("poll_interval_seconds", 5)),
+        poll_interval_seconds=poll_interval,
         ttl_seconds_after_finished=int(
             raw.get("ttl_seconds_after_finished", 900)),
         job_timeout_seconds=parse_timeout_seconds(raw.get("job_timeout")),
@@ -342,6 +387,9 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         bind_to_server_pod=bool(raw.get("bind_to_server_pod", True)),
         image_pull_grace_seconds=float(raw.get(
             "image_pull_grace_seconds", DEFAULT_IMAGE_PULL_GRACE_SECONDS)),
+        unschedulable_grace_seconds=float(raw.get(
+            "unschedulable_grace_seconds",
+            DEFAULT_UNSCHEDULABLE_GRACE_SECONDS)),
     )
 
     logging.info(
