@@ -176,13 +176,13 @@ reporting:
 
 | Reporter | What you get |
 |---|---|
-| `csv` | A `results/<job_id>/` folder per run with the CSV files in the table below. |
+| `csv` | A `results/<job_id>/` folder per run with `configs.csv`, `evals.csv`, `scores.csv`, and `summary.csv`. An agent run with more than one trial also gets `run_stats.csv`. The table below describes each file. |
 | `bigquery` | The same tables in BigQuery for long-term storage, cross-run analysis, and A/B experiment comparison. |
 | `gcs_artifacts` | Each scenario's agent sandbox, zipped and uploaded to a GCS bucket so you can inspect exactly what the agent wrote and configured. |
 
 | CSV file | Content |
 |---|---|
-| `configs.csv` | The configs of the run. |
+| `configs.csv` | The run config, model config, and database configs, one row per setting. |
 | `evals.csv` | Every scenario or eval item, including the full conversation and tool calls. |
 | `scores.csv` | One row per scorer per item, with the judge's explanation. |
 | `summary.csv` | Aggregate metrics. |

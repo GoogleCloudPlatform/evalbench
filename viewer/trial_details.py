@@ -1,10 +1,11 @@
-"""The result of each trial of a scenario, for the Dashboard tab.
+"""The result of each trial of a scenario, for the Stability tab.
 
 A multi-trial agent run labels each row of scores.csv with `prompt_id`, which
 is the scenario id, and with `trial_index`. This module reads the
 goal_completion row and the errors of each trial. It has no Mesop code.
 """
 
+import functools
 import logging
 import os
 from typing import Any, Optional
@@ -16,6 +17,9 @@ SCORES_FILE = "scores.csv"
 PASS_METRIC = "goal_completion"
 # scores.csv has no trial results without these columns.
 _REQUIRED_COLUMNS = {"id", "prompt_id", "trial_index", "comparator"}
+# The columns that this module reads. scores.csv has more columns.
+_COLUMNS = _REQUIRED_COLUMNS | {
+    "score", "comparison_logs", "comparison_error", "generated_error"}
 # The goal_completion scorer starts the line of each goal with one of these
 # tags. The value tells if the goal is met.
 _GOAL_TAGS = {"[MET] ": True, "[UNMET] ": False}
@@ -73,7 +77,8 @@ def _trial(eval_rows: pd.DataFrame, trial_index: int) -> dict:
     """Returns the result of one trial from its rows of scores.csv."""
     goal_rows = eval_rows[eval_rows["comparator"] == PASS_METRIC]
     goal_row = goal_rows.iloc[0] if len(goal_rows) else {}
-    goals, summary = parse_judge_log(goal_row.get("comparison_logs"))
+    log = _text(goal_row.get("comparison_logs"))
+    goals, summary = parse_judge_log(log)
     # `generated_error` has the error of the agent or of the simulated user.
     # Each row of a trial has the same value.
     run_errors = [
@@ -89,6 +94,7 @@ def _trial(eval_rows: pd.DataFrame, trial_index: int) -> dict:
         "score": None if has_error else _number(goal_row.get("score")),
         "goals": goals,
         "summary": summary,
+        "raw_log": "" if goals or summary else log,
         "run_error": run_error,
         "scorer_error": scorer_error,
     }
@@ -105,21 +111,41 @@ def load_trials(results_dir: str) -> dict[str, list[dict]]:
     - `score`: the goal_completion score, or None for an unscored trial. A
       trial with an error is unscored, as in run_stats.csv.
     - `goals`, `summary`: the result of `parse_judge_log`.
+    - `raw_log`: the full log of the scorer if it has no goals and no
+      summary, such as "No eval result context passed.". If not, an empty
+      string.
     - `run_error`: the error of the agent or of the simulated user, or an
       empty string.
     - `scorer_error`: the error of the goal_completion scorer, or an empty
       string.
 
-    The result is empty for a run without trial labels in scores.csv.
+    The result is empty for a run without trial labels in scores.csv. The
+    result comes from a cache, so do not change it.
     """
     path = os.path.join(results_dir, SCORES_FILE)
-    if not os.path.exists(path):
-        return {}
     try:
-        scores = pd.read_csv(path)
+        return _read_trials(path, os.stat(path).st_mtime_ns)
+    except FileNotFoundError:
+        return {}
     except Exception as e:
         logging.warning("Could not read %s: %s", path, e)
         return {}
+
+
+# The Stability tab calls load_trials at each render with an open row. The
+# cache reads a file again only after the file changes. It does not keep the
+# result of a read that failed.
+@functools.lru_cache(maxsize=8)
+def _read_trials(path: str, mtime_ns: int) -> dict[str, list[dict]]:
+    """Reads the trials from the scores.csv at `path`.
+
+    `mtime_ns` is the change time of the file. It is a part of the cache key.
+    """
+    # Read the ids as text, as run_stats does. Without a text type, pandas
+    # reads the id "001" as the number 1.
+    scores = pd.read_csv(
+        path, usecols=lambda column: column in _COLUMNS,
+        dtype={"prompt_id": str, "id": str})
     if not _REQUIRED_COLUMNS <= set(scores.columns):
         return {}
 

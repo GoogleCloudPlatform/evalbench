@@ -1,4 +1,4 @@
-"""The stats across trials on the Dashboard tab of the viewer."""
+"""The stats across trials on the Dashboard and Stability tabs of the viewer."""
 
 import os
 import sys
@@ -103,6 +103,14 @@ class TestLoadRunStats(RunStatsTestCase):
 
     def test_a_file_without_the_stats_columns_has_no_stats(self):
         self.assertIsNone(self.load([{"scenario_id": "s1", "other": 1}]))
+
+    def test_a_scenario_id_of_digits_stays_text(self):
+        # Without a text type, pandas reads "007" as 7.
+        stats = self.load([dict(STABLE_PASS, scenario_id="007")])
+
+        self.assertEqual(
+            ["007"],
+            [row["scenario_id"] for row in run_stats.scenario_rows(stats)])
 
     def test_a_file_that_is_not_a_csv_has_no_stats(self):
         with open(os.path.join(
@@ -228,8 +236,7 @@ class TestSuiteStatsComponent(RunStatsTestCase):
 
         for expected in [
             "Stats across trials",
-            "4 scenarios, 3 trials each. "
-            "The Stability tab shows each scenario.",
+            "4 scenarios, 3 trials each. The Stability tab shows each scenario.",
             "Pass rate", "56%", "95% interval: 27% to 81%",
             "Flaky scenarios", "1 of 4", "0.30", "0.13",
         ]:
@@ -394,6 +401,21 @@ class TestTrialDetails(RunStatsTestCase):
         self.assertIn("Error: Simulated user error: empty reply", texts)
         self.assertNotIn("Score 100", texts)
 
+    def test_a_log_without_goals_shows_as_the_scorer_log(self):
+        # Without this text, the trial shows "Score 0" and no reason.
+        long_log = "x" * (run_stats._MAX_ERROR_LENGTH + 1)
+        self.write("scores.csv", [
+            _score_row("create-backup", 0, 0.0,
+                       comparison_logs="No eval result context passed."),
+            _score_row("create-backup", 1, 0.0, comparison_logs=long_log),
+        ])
+
+        texts = self.texts(self.render([self.flaky_key]))
+
+        self.assertIn("Scorer log: No eval result context passed.", texts)
+        self.assertIn(
+            f"Scorer log: {'x' * run_stats._MAX_ERROR_LENGTH}…", texts)
+
     def test_a_goal_has_an_icon_that_tells_if_it_is_met(self):
         me = self.render([self.flaky_key])
 
@@ -431,6 +453,23 @@ class TestTrialDetails(RunStatsTestCase):
         self.render([self.flaky_key], make_handler)
 
         self.assertEqual([call(0)], make_handler.call_args_list)
+
+    def test_a_scenario_id_of_digits_finds_its_trials(self):
+        # Without a text type, pandas reads the id as 7 in run_stats.csv and
+        # as 7.0 in a scores.csv that has a row without a scenario.
+        self.write(run_stats.RUN_STATS_FILE, [dict(FLAKY, scenario_id="007")])
+        self.write("scores.csv", [
+            _score_row("007", 0, 100.0),
+            dict(_score_row("no-trial", 0, 100.0),
+                 prompt_id=None, trial_index=None),
+        ])
+
+        texts = self.texts(self.render(
+            [run_stats.row_key(self.results_dir, "007")]))
+
+        for expected in ["007", "Trial 1", "007_trial_0"]:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, texts)
 
     def test_the_key_of_a_different_run_opens_no_row(self):
         texts = self.texts(self.render(["other-run/create-backup"]))
