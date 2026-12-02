@@ -8,6 +8,7 @@ import pandas as pd
 from reporting.analyzer import (
     AGENT_ORCHESTRATORS,
     NUMERIC_METRICS,
+    QUALITATIVE_METRICS,
     _is_sub_comparator,
     _resolve_metric_names_to_analyze,
     _scored_rows,
@@ -20,6 +21,10 @@ DEFAULT_PASS_THRESHOLD = 100
 CONFIDENCE_TARGET = 0.9
 # The z value of a 95% interval.
 WILSON_Z = 1.96
+# The stats that need the scores of the pass metric.
+_PASS_STATS = (
+    "passed_trials", "pass_rate", "flakiness", "flaky", "confidence",
+    "interval_low", "interval_high", "score_mean", "score_std")
 # The columns that a multi-trial agent run adds to the summary.
 _SUITE_COLUMNS = (
     "pass_rate", "interval_low", "interval_high", "flakiness", "confidence",
@@ -128,23 +133,27 @@ def _scored_trials(
 
 
 def _scenario_stats(
-    scenario_id: str, df: pd.DataFrame, metrics: list[str], scorers: Any
+    scenario_id: str, df: pd.DataFrame, metrics: list[str], scorers: Any,
+    expected_trials: int = 0,
 ) -> dict:
-    """Returns the stats row of one scenario."""
+    """Returns the stats row of one scenario.
+
+    `expected_trials` is the number of trials that the job planned for the
+    scenario. A trial that did not run has no rows, and it counts as unscored.
+    """
     trials = df["trial_index"].unique()
+    num_trials = max(len(trials), expected_trials)
     row: dict[str, Any] = {
         "scenario_id": scenario_id,
-        "num_trials": len(trials),
+        "num_trials": num_trials,
     }
     scores, scored_trials = _scored_trials(df, metrics)
     scored = len(scored_trials)
     row["scored_trials"] = scored
-    row["unscored_trials"] = len(trials) - scored
+    row["unscored_trials"] = num_trials - scored
 
-    stats: dict[str, Any] = dict.fromkeys((
-        "passed_trials", "pass_rate", "flakiness", "flaky", "confidence",
-        "interval_low", "interval_high", "score_mean", "score_std"))
-    status = "ERROR" if scored < len(trials) else None
+    stats: dict[str, Any] = dict.fromkeys(_PASS_STATS)
+    status = "ERROR" if scored < num_trials else None
     if scores is not None and scored:
         passed = int((scores >= pass_threshold(scorers, PASS_METRIC)).sum())
         low, high = wilson_interval(passed, scored)
@@ -184,6 +193,19 @@ def _scenario_stats(
     return row
 
 
+def _missing_scenario_stats(scenario_id: str, expected_trials: int) -> dict:
+    """Returns the stats row of a scenario that has no result rows."""
+    row: dict[str, Any] = {
+        "scenario_id": scenario_id,
+        "num_trials": expected_trials,
+        "scored_trials": 0,
+        "unscored_trials": expected_trials,
+    }
+    row.update(dict.fromkeys(_PASS_STATS))
+    row["status"] = "ERROR"
+    return row
+
+
 def _trial_rows(
     scores_df: pd.DataFrame, config: dict
 ) -> tuple[Optional[pd.DataFrame], list[str]]:
@@ -206,18 +228,25 @@ def _trial_rows(
     scorers = config.get("scorers") or {}
     comparators = df["comparator"].astype(str).unique()
     # Skip a scorer config key that has no score rows. Keep the pass metric:
-    # without rows, its trials are unscored.
+    # without rows, its trials are unscored. Skip the scorers that the
+    # summary does not report.
     metrics = [
         metric for metric in _resolve_metric_names_to_analyze(scorers, df)
-        if metric == PASS_METRIC
-        or any(_is_sub_comparator(name, metric) for name in comparators)]
+        if metric not in QUALITATIVE_METRICS
+        and (metric == PASS_METRIC
+             or any(_is_sub_comparator(name, metric) for name in comparators))]
     return df, metrics
 
 
 def compute_run_stats(
-    scores_df: pd.DataFrame, config: dict, job_id: str, run_time: Any
+    scores_df: pd.DataFrame, config: dict, job_id: str, run_time: Any,
+    expected_trials: Optional[dict[str, int]] = None,
 ) -> Optional[pd.DataFrame]:
     """Returns one row of stats for each scenario of a multi-trial agent run.
+
+    `expected_trials` has the number of trials that the job planned for each
+    scenario id. Without it, the stats count only the trials that have result
+    rows.
 
     Returns None for a run with one trial and for a run that is not an agent
     run.
@@ -226,10 +255,20 @@ def compute_run_stats(
     if df is None:
         return None
     scorers = config.get("scorers") or {}
-    stats = pd.DataFrame([
-        _scenario_stats(scenario_id, scenario_df, metrics, scorers)
+    expected = expected_trials or {}
+    rows = [
+        _scenario_stats(
+            scenario_id, scenario_df, metrics, scorers,
+            expected.get(scenario_id, 0))
         for scenario_id, scenario_df in df.groupby("prompt_id", sort=False)
-    ])
+    ]
+    # A scenario with no result rows lost all its trials.
+    with_rows = {row["scenario_id"] for row in rows}
+    rows += [
+        _missing_scenario_stats(scenario_id, count)
+        for scenario_id, count in expected.items()
+        if scenario_id not in with_rows]
+    stats = pd.DataFrame(rows)
     # These types keep an integer or a boolean next to an empty value.
     stats["passed_trials"] = stats["passed_trials"].astype("Int64")
     stats["flaky"] = stats["flaky"].astype("boolean")
@@ -239,19 +278,19 @@ def compute_run_stats(
 
 
 def _trial_averages(
-    df: pd.DataFrame, metric: str, metrics: list[str]
+    df: pd.DataFrame, metric: str, scored_trials: dict[Any, set]
 ) -> pd.Series:
     """Returns the suite average of `metric` in each trial.
 
-    Only the scenarios with a scored value in every trial count, so each
-    average covers the same scenarios.
+    `scored_trials` has the scored trials of each scenario id. Only the
+    scenarios with a scored value in every trial count, so each average
+    covers the same scenarios.
     """
     trials = set(df["trial_index"])
     values = {}
     for scenario_id, scenario_df in df.groupby("prompt_id", sort=False):
-        _, scored_trials = _scored_trials(scenario_df, metrics)
         scores = _trial_scores(scenario_df, metric)
-        scores = scores[scores.index.isin(scored_trials)]
+        scores = scores[scores.index.isin(scored_trials[scenario_id])]
         if set(scores.index) == trials:
             values[scenario_id] = scores
     return pd.DataFrame(values).mean(axis=1)
@@ -300,11 +339,18 @@ def add_suite_stats(
             })
 
     df, metrics = _trial_rows(scores_df, config)
-    for metric in metrics:
-        if metric not in NUMERIC_METRICS:
-            continue
-        averages = _trial_averages(df, metric, metrics)
-        if len(averages):
+    numeric_metrics = [m for m in metrics if m in NUMERIC_METRICS]
+    scored_trials = {}
+    if numeric_metrics:
+        # The scored trials of a scenario are the same for every metric.
+        scored_trials = {
+            scenario_id: _scored_trials(scenario_df, metrics)[1]
+            for scenario_id, scenario_df
+            in df.groupby("prompt_id", sort=False)}
+    for metric in numeric_metrics:
+        averages = _trial_averages(df, metric, scored_trials)
+        # The min, median, and max need the averages of 2 trials or more.
+        if len(averages) > 1:
             set_values(metric, {
                 "trial_min": _rounded(averages.min()),
                 "trial_median": _rounded(averages.median()),

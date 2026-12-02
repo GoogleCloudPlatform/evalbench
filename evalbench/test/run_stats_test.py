@@ -29,13 +29,14 @@ def _goal_rows(scenario, scores):
             for trial, score in enumerate(scores)]
 
 
-def _stats(rows, scorers=None, orchestrator="agent"):
+def _stats(rows, scorers=None, orchestrator="agent", expected_trials=None):
     """Returns the stats rows of `rows`, keyed by scenario id."""
     config = {"orchestrator": orchestrator,
               "scorers": scorers or {row["comparator"]: {} for row in rows}}
     # The job computes the stats from the frame that the analyzer returns.
     scores_df, _ = analyze_result(rows, config)
-    stats = runstats.compute_run_stats(scores_df, config, "job-1", "now")
+    stats = runstats.compute_run_stats(
+        scores_df, config, "job-1", "now", expected_trials)
     if stats is None:
         return None
     return stats.set_index("scenario_id").to_dict(orient="index")
@@ -175,6 +176,41 @@ def test_named_scorer_uses_its_own_pass_threshold():
     assert "my_matcher_pass_rate" not in row
 
 
+@pytest.mark.parametrize("comparator", [
+    "behavioral_metrics", "parameter_analysis"])
+def test_scorer_that_the_summary_skips_has_no_column(comparator):
+    rows = _goal_rows("s1", [100, 100])
+    rows += [_row("s1", trial, comparator, 100.0) for trial in range(2)]
+    row = _stats(rows)["s1"]
+    assert f"{comparator}_pass_rate" not in row
+    assert row["status"] == "PASS"
+
+
+def test_trial_that_did_not_run_is_unscored():
+    # The job planned 3 trials of `s1`, and only the first one has rows.
+    rows = _goal_rows("s1", [100]) + _goal_rows("s2", [100, 100])
+    stats = _stats(rows, expected_trials={"s1": 3, "s2": 2})
+    assert stats["s1"]["num_trials"] == 3
+    assert stats["s1"]["scored_trials"] == 1
+    assert stats["s1"]["unscored_trials"] == 2
+    assert stats["s1"]["pass_rate"] == 1.0
+    assert stats["s1"]["status"] == "ERROR"
+    assert stats["s2"]["num_trials"] == 2
+    assert stats["s2"]["status"] == "PASS"
+
+
+def test_scenario_with_no_result_rows_has_an_error_row():
+    stats = _stats(
+        _goal_rows("s1", [100, 100]), expected_trials={"s1": 2, "lost": 2})
+    row = stats["lost"]
+    assert row["num_trials"] == 2
+    assert row["scored_trials"] == 0
+    assert row["unscored_trials"] == 2
+    assert row["status"] == "ERROR"
+    assert pd.isna(row["pass_rate"])
+    assert stats["s1"]["status"] == "PASS"
+
+
 def test_scenario_that_runs_in_one_trial():
     row = _stats(
         _goal_rows("many", [100, 100]) + _goal_rows("once", [100]))["once"]
@@ -290,7 +326,9 @@ def test_grpc_service_stores_run_stats(tmp_path):
     reporter = _Recorder()
     eval_service._process_results(
         [reporter], "job-1", "now", str(results_file), str(scores_file),
-        None, config, {}, [])
+        None, config, {}, [], {"s1": 3})
 
     assert len(reporter.run_stats) == 1
     assert list(reporter.run_stats[0]["pass_rate"]) == [0.5]
+    # The job planned 3 trials, and 2 have rows.
+    assert list(reporter.run_stats[0]["unscored_trials"]) == [1]
