@@ -30,25 +30,16 @@ class GrpcProxyModel(QueryGenerator):
         """Returns the queues of the session that owns this request.
 
         Concurrent sessions must not share queues. A model that has no
-        session ID uses the RPC ID of the caller, or the only active session.
+        session ID uses the RPC ID of the caller. There is no fallback to a
+        different session: that session can be the session of another client.
         """
-        # A session can end in a different thread, so read PROXY_QUEUES one
-        # time for each decision.
-        if self.session_id is not None:
-            queues = PROXY_QUEUES.get(self.session_id)
-            if queues is None:
-                raise RuntimeError(
-                    f"The proxy session {self.session_id!r} is not active.")
-            return queues
-        queues = PROXY_QUEUES.get(rpc_id_var.get())
-        if queues is not None:
-            return queues
-        sessions = list(PROXY_QUEUES.values())
-        if len(sessions) == 1:
-            return sessions[0]
-        raise RuntimeError(
-            f"Cannot select the proxy session: {len(sessions)} sessions "
-            "are active and the model has no session ID.")
+        session_id = self.session_id or rpc_id_var.get()
+        queues = PROXY_QUEUES.get(session_id)
+        if queues is None:
+            raise RuntimeError(
+                f"The proxy session {session_id!r} is not active. The model "
+                "uses its session ID, or the RPC ID of the caller.")
+        return queues
 
     def generate_internal(self, prompt: str) -> str:
         # This method seems unused in the bidi flow, can be left as pass

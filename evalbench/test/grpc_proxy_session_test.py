@@ -59,17 +59,24 @@ class GrpcProxySessionTest(unittest.TestCase):
 
         self.assertEqual(contextvars.copy_context().run(run), "sql from b")
 
-    def test_model_without_identity_uses_the_only_session(self):
+    def test_model_without_identity_fails(self):
+        # No fallback to the only session: it can be the session of another
+        # client.
         self._start_session("a")
 
-        self.assertEqual(self._generate(GrpcProxyModel({})), "sql from a")
-
-    def test_model_without_identity_fails_with_two_sessions(self):
-        self._start_session("a")
-        self._start_session("b")
-
-        with self.assertRaisesRegex(RuntimeError, "2 sessions"):
+        with self.assertRaisesRegex(RuntimeError, "not active"):
             self._generate(GrpcProxyModel({}))
+
+    def test_model_without_a_session_id_fails_after_its_session_ended(self):
+        self._start_session("a")
+        model = GrpcProxyModel({})
+
+        def run():
+            rpc_id_var.set("ended")
+            return self._generate(model)
+
+        with self.assertRaisesRegex(RuntimeError, "not active"):
+            contextvars.copy_context().run(run)
 
     def test_model_fails_after_its_session_ended(self):
         self._start_session("a")
