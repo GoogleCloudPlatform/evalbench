@@ -15,6 +15,7 @@ from container.backend import (
     get_backend,
     release_shared_backend,
     reset_shared_backends,
+    validate_result_payload,
 )
 from container.config import ContainerizationConfig, WorkerPool
 
@@ -144,6 +145,23 @@ class TestExtractResultPayload(unittest.TestCase):
             f"{RESULT_BEGIN}\n{{\"case_id\": \"second\"}}\n{RESULT_END}\n"
         )
         self.assertEqual(extract_result_payload(logs)["case_id"], "second")
+
+    def test_validate_result_payload_rejects_empty_or_mismatched_payloads(self):
+        self.assertIsNotNone(validate_result_payload({}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload(
+                {"case_id": "other", "agent_results": []}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload({"agent_results": "bad"}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload(
+                {"agent_results": [], "scoring_results": {}}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload({"error": 123}, "a"))
+        self.assertIsNone(
+            validate_result_payload(
+                {"case_id": "a", "agent_results": []}, "a"))
+        self.assertIsNone(validate_result_payload({"error": "boom"}, "a"))
 
 
 class TestSharedBackend(unittest.TestCase):

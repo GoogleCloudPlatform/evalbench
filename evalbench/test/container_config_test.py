@@ -5,12 +5,19 @@ from unittest.mock import patch
 
 from container.config import (
     DEFAULT_CASE_TIMEOUT_SECONDS,
+    DEFAULT_CPU_LIMIT,
+    DEFAULT_CPU_REQUEST,
     DEFAULT_EPHEMERAL_STORAGE_LIMIT,
     DEFAULT_EPHEMERAL_STORAGE_REQUEST,
+    DEFAULT_MEMORY_LIMIT,
+    DEFAULT_MEMORY_REQUEST,
     DEFAULT_POOL_LABEL,
     DEFAULT_TIMEOUT_GRACE_SECONDS,
+    DEFAULT_UNSCHEDULABLE_GRACE_SECONDS,
+    MIN_POLL_INTERVAL_SECONDS,
     ContainerizationConfig,
     WorkerPool,
+    clamp_poll_interval,
     containerization_requested,
     load_containerization_config,
 )
@@ -127,6 +134,28 @@ class TestLoadContainerizationConfig(unittest.TestCase):
     def test_job_timeout_accepts_duration_strings(self):
         cfg = load_containerization_config(_raw(job_timeout="45m"))
         self.assertEqual(cfg.deadline_seconds(60), 45 * 60)
+
+    def test_poll_interval_below_minimum_is_clamped_with_warning(self):
+        for bad in (0, -5, 0.1, float("nan")):
+            with self.assertLogs(level="WARNING") as logs:
+                cfg = load_containerization_config(
+                    _raw(poll_interval_seconds=bad))
+            self.assertEqual(
+                cfg.poll_interval_seconds, MIN_POLL_INTERVAL_SECONDS)
+            self.assertIn("clamping", "\n".join(logs.output))
+
+        cfg = load_containerization_config(_raw(poll_interval_seconds=2.5))
+        self.assertEqual(cfg.poll_interval_seconds, 2.5)
+        self.assertEqual(clamp_poll_interval(0), MIN_POLL_INTERVAL_SECONDS)
+
+    def test_unschedulable_grace_seconds_default_and_override(self):
+        cfg = load_containerization_config(_raw())
+        self.assertEqual(
+            cfg.unschedulable_grace_seconds,
+            DEFAULT_UNSCHEDULABLE_GRACE_SECONDS)
+        custom = load_containerization_config(
+            _raw(unschedulable_grace_seconds=120))
+        self.assertEqual(custom.unschedulable_grace_seconds, 120.0)
 
 
 class TestDeadlineSeconds(unittest.TestCase):
@@ -346,6 +375,11 @@ class TestEphemeralStorageDefaults(unittest.TestCase):
     def test_a_bare_config_still_requests_disk(self):
         config = ContainerizationConfig(worker_pools=[self._pool()])
         resources = config.pool_resources(config.worker_pools[0])
+        self.assertEqual(resources["requests"]["cpu"], DEFAULT_CPU_REQUEST)
+        self.assertEqual(resources["limits"]["cpu"], DEFAULT_CPU_LIMIT)
+        self.assertEqual(
+            resources["requests"]["memory"], DEFAULT_MEMORY_REQUEST)
+        self.assertEqual(resources["limits"]["memory"], DEFAULT_MEMORY_LIMIT)
         self.assertEqual(
             resources["requests"]["ephemeral-storage"],
             DEFAULT_EPHEMERAL_STORAGE_REQUEST)
@@ -374,6 +408,20 @@ class TestEphemeralStorageDefaults(unittest.TestCase):
         )
         resources = config.pool_resources(config.worker_pools[0])
         self.assertEqual(resources["requests"]["ephemeral-storage"], "64Gi")
+
+    def test_no_default_is_placed_beside_a_value_the_run_chose(self):
+        # A default request above the run's limit, or a default limit below
+        # its request, is a pod spec Kubernetes rejects.
+        config = ContainerizationConfig(
+            worker_pools=[self._pool()],
+            resources={
+                "limits": {"cpu": "500m", "memory": "1Gi"},
+                "requests": {"ephemeral-storage": "64Gi"},
+            },
+        )
+        resources = config.pool_resources(config.worker_pools[0])
+        self.assertEqual(resources["limits"], {"cpu": "500m", "memory": "1Gi"})
+        self.assertEqual(resources["requests"], {"ephemeral-storage": "64Gi"})
 
     def test_the_caller_config_is_not_mutated(self):
         shared = {"requests": {"cpu": "1"}}
