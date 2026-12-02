@@ -43,7 +43,8 @@ def _json_for_script(value):
 
 
 def generate_d3_chart(df, x_col, y_col, hue_col, title, ylabel):
-    df_sorted = df.sort_values(by=x_col)
+    # job_id is unplotted but read by the tooltip in chart.js.
+    df_sorted = df[[x_col, y_col, hue_col, "job_id"]].sort_values(by=x_col)
 
     # Run data is untrusted. Product and dataset names come from run configs.
     data_json = _json_for_script(df_sorted.to_dict(orient='records'))
