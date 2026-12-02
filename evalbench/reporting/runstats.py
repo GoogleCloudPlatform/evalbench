@@ -8,6 +8,7 @@ import pandas as pd
 from reporting.analyzer import (
     AGENT_ORCHESTRATORS,
     NUMERIC_METRICS,
+    QUALITATIVE_METRICS,
     _is_sub_comparator,
     _resolve_metric_names_to_analyze,
     _scored_rows,
@@ -20,6 +21,10 @@ DEFAULT_PASS_THRESHOLD = 100
 CONFIDENCE_TARGET = 0.9
 # The z value of a 95% interval.
 WILSON_Z = 1.96
+# The stats that need the scores of the pass metric.
+_PASS_STATS = (
+    "passed_trials", "pass_rate", "flakiness", "flaky", "confidence",
+    "interval_low", "interval_high", "score_mean", "score_std")
 # The columns of the stats that hold a number of trials.
 _COUNT_COLUMNS = (
     "num_trials", "scored_trials", "unscored_trials", "passed_trials")
@@ -111,13 +116,19 @@ def _rounded(value: float) -> float:
 
 
 def _scenario_stats(
-    scenario_id: str, df: pd.DataFrame, metrics: list[str], scorers: Any
+    scenario_id: str, df: pd.DataFrame, metrics: list[str], scorers: Any,
+    expected_trials: int = 0,
 ) -> dict:
-    """Returns the stats row of one scenario."""
+    """Returns the stats row of one scenario.
+
+    `expected_trials` is the number of trials that the job planned for the
+    scenario. A trial that did not run has no rows, and it counts as unscored.
+    """
     trials = df["trial_index"].unique()
+    num_trials = max(len(trials), expected_trials)
     row: dict[str, Any] = {
         "scenario_id": scenario_id,
-        "num_trials": len(trials),
+        "num_trials": num_trials,
     }
     if PASS_METRIC in metrics:
         scores = _trial_scores(df, PASS_METRIC)
@@ -131,12 +142,10 @@ def _scenario_stats(
         scored_trials = set(trials) - set(failed["trial_index"])
     scored = len(scored_trials)
     row["scored_trials"] = scored
-    row["unscored_trials"] = len(trials) - scored
+    row["unscored_trials"] = num_trials - scored
 
-    stats: dict[str, Any] = dict.fromkeys((
-        "passed_trials", "pass_rate", "flakiness", "flaky", "confidence",
-        "interval_low", "interval_high", "score_mean", "score_std"))
-    status = "ERROR" if scored < len(trials) else None
+    stats: dict[str, Any] = dict.fromkeys(_PASS_STATS)
+    status = "ERROR" if scored < num_trials else None
     if scores is not None and scored:
         passed = int((scores >= pass_threshold(scorers, PASS_METRIC)).sum())
         low, high = wilson_interval(passed, scored)
@@ -176,10 +185,28 @@ def _scenario_stats(
     return row
 
 
+def _missing_scenario_stats(scenario_id: str, expected_trials: int) -> dict:
+    """Returns the stats row of a scenario that has no result rows."""
+    row: dict[str, Any] = {
+        "scenario_id": scenario_id,
+        "num_trials": expected_trials,
+        "scored_trials": 0,
+        "unscored_trials": expected_trials,
+    }
+    row.update(dict.fromkeys(_PASS_STATS))
+    row["status"] = "ERROR"
+    return row
+
+
 def compute_run_stats(
-    scores_df: pd.DataFrame, config: dict, job_id: str, run_time: Any
+    scores_df: pd.DataFrame, config: dict, job_id: str, run_time: Any,
+    expected_trials: Optional[dict[str, int]] = None,
 ) -> Optional[pd.DataFrame]:
     """Returns one row of stats for each scenario of a multi-trial agent run.
+
+    `expected_trials` has the number of trials that the job planned for each
+    scenario id. Without it, the stats count only the trials that have result
+    rows.
 
     Returns None for a run with one trial and for a run that is not an agent
     run.
@@ -198,15 +225,27 @@ def compute_run_stats(
     scorers = config.get("scorers") or {}
     comparators = df["comparator"].astype(str).unique()
     # Skip a scorer config key that has no score rows. Keep the pass metric:
-    # without rows, its trials are unscored.
+    # without rows, its trials are unscored. Skip the scorers that the
+    # summary does not report.
     metrics = [
         metric for metric in _resolve_metric_names_to_analyze(scorers, df)
-        if metric == PASS_METRIC
-        or any(_is_sub_comparator(name, metric) for name in comparators)]
-    stats = pd.DataFrame([
-        _scenario_stats(scenario_id, scenario_df, metrics, scorers)
+        if metric not in QUALITATIVE_METRICS
+        and (metric == PASS_METRIC
+             or any(_is_sub_comparator(name, metric) for name in comparators))]
+    expected = expected_trials or {}
+    rows = [
+        _scenario_stats(
+            scenario_id, scenario_df, metrics, scorers,
+            expected.get(scenario_id, 0))
         for scenario_id, scenario_df in df.groupby("prompt_id", sort=False)
-    ])
+    ]
+    # A scenario with no result rows lost all its trials.
+    with_rows = {row["scenario_id"] for row in rows}
+    rows += [
+        _missing_scenario_stats(scenario_id, count)
+        for scenario_id, count in expected.items()
+        if scenario_id not in with_rows]
+    stats = pd.DataFrame(rows)
     # Each column has one type in every job, also if it has no value. A
     # BigQuery table needs this.
     types = {"scenario_id": "string", "status": "string", "flaky": "boolean",
