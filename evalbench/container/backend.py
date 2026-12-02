@@ -34,6 +34,11 @@ class CaseResult:
     # The agent CLI version the case ran, as resolved inside the container.
     agent_version: Optional[str] = None
     timed_out: bool = False
+    # Set when the harness or the cluster failed the case, so callers do not
+    # score it against the agent: "capacity" (no node could take the pod),
+    # "startup" (the container could not start), "timeout", "cancelled" or
+    # "infrastructure". None when the case itself reported the error.
+    failure_category: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -223,3 +228,32 @@ def extract_result_payload(logs: str) -> Optional[dict]:
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def validate_result_payload(
+    payload: dict, expected_case_id: str
+) -> Optional[str]:
+    """Checks a parsed result payload's shape and case identity.
+
+    Returns an error description when the payload is malformed (e.g. an empty
+    ``{}`` or a payload belonging to another case), or None when valid.
+    """
+    if "agent_results" not in payload and "error" not in payload:
+        return "payload is missing both 'agent_results' and 'error'"
+    reported_case_id = payload.get("case_id")
+    if (
+        reported_case_id is not None
+        and str(reported_case_id) != str(expected_case_id)
+    ):
+        return (
+            f"payload case_id {reported_case_id!r} does not match expected "
+            f"{expected_case_id!r}"
+        )
+    for field_name in ("agent_results", "scoring_results"):
+        val = payload.get(field_name)
+        if val is not None and not isinstance(val, list):
+            return f"payload {field_name!r} must be a list, got {type(val).__name__}"
+    err = payload.get("error")
+    if err is not None and not isinstance(err, str):
+        return f"payload 'error' must be a string, got {type(err).__name__}"
+    return None
