@@ -278,19 +278,19 @@ def compute_run_stats(
 
 
 def _trial_averages(
-    df: pd.DataFrame, metric: str, metrics: list[str]
+    df: pd.DataFrame, metric: str, scored_trials: dict[Any, set]
 ) -> pd.Series:
     """Returns the suite average of `metric` in each trial.
 
-    Only the scenarios with a scored value in every trial count, so each
-    average covers the same scenarios.
+    `scored_trials` has the scored trials of each scenario id. Only the
+    scenarios with a scored value in every trial count, so each average
+    covers the same scenarios.
     """
     trials = set(df["trial_index"])
     values = {}
     for scenario_id, scenario_df in df.groupby("prompt_id", sort=False):
-        _, scored_trials = _scored_trials(scenario_df, metrics)
         scores = _trial_scores(scenario_df, metric)
-        scores = scores[scores.index.isin(scored_trials)]
+        scores = scores[scores.index.isin(scored_trials[scenario_id])]
         if set(scores.index) == trials:
             values[scenario_id] = scores
     return pd.DataFrame(values).mean(axis=1)
@@ -339,11 +339,18 @@ def add_suite_stats(
             })
 
     df, metrics = _trial_rows(scores_df, config)
-    for metric in metrics:
-        if metric not in NUMERIC_METRICS:
-            continue
-        averages = _trial_averages(df, metric, metrics)
-        if len(averages):
+    numeric_metrics = [m for m in metrics if m in NUMERIC_METRICS]
+    scored_trials = {}
+    if numeric_metrics:
+        # The scored trials of a scenario are the same for every metric.
+        scored_trials = {
+            scenario_id: _scored_trials(scenario_df, metrics)[1]
+            for scenario_id, scenario_df
+            in df.groupby("prompt_id", sort=False)}
+    for metric in numeric_metrics:
+        averages = _trial_averages(df, metric, scored_trials)
+        # The min, median, and max need the averages of 2 trials or more.
+        if len(averages) > 1:
             set_values(metric, {
                 "trial_min": _rounded(averages.min()),
                 "trial_median": _rounded(averages.median()),
