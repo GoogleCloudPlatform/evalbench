@@ -6,6 +6,7 @@ import tempfile
 import json
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import AgentEvaluator
+from reporting.runstats import check_pass_thresholds
 
 
 class AgentOrchestrator(Orchestrator):
@@ -17,6 +18,8 @@ class AgentOrchestrator(Orchestrator):
         report_progress=False,
     ):
         self.config = config
+        # An invalid pass_threshold must stop the job before the trials run.
+        check_pass_thresholds(config.get("scorers"))
         self.db_configs = db_configs
         self.setup_config = setup_config
         self.job_id = f"{uuid.uuid4()}"
@@ -30,6 +33,9 @@ class AgentOrchestrator(Orchestrator):
         # Set if the job stops before all trials ran. The results of the
         # finished trials are still reported.
         self.incomplete_reason = None
+        # The number of trials that each scenario id must run in. The run
+        # stats use it to find the trials that did not run.
+        self.expected_trials = {}
 
     def evaluate(self, dataset: list[EvalGeminiCliRequest]):
         logging.info("Starting agent CLI evaluation")
@@ -39,6 +45,7 @@ class AgentOrchestrator(Orchestrator):
             dataset, self.job_id, self.run_time
         )
         self.incomplete_reason = evaluator.incomplete_reason
+        self.expected_trials.update(evaluator.expected_trials)
         self.total_eval_outputs.extend(eval_outputs)
         self.total_scoring_results.extend(scoring_results)
 
