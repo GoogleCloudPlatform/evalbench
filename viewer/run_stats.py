@@ -129,7 +129,9 @@ def load_run_stats(results_dir: str) -> Optional[pd.DataFrame]:
     if not os.path.exists(path):
         return None
     try:
-        run_stats = pd.read_csv(path)
+        # Read the scenario ids as text, as trial_details does. Without a
+        # text type, pandas reads the id "001" as the number 1.
+        run_stats = pd.read_csv(path, dtype={"scenario_id": str})
     except Exception as e:
         logging.warning("Could not read %s: %s", path, e)
         return None
@@ -506,6 +508,16 @@ def _trial(
                     )
                     if goal["reasoning"]:
                         me.text(goal["reasoning"], style=small)
+        if trial["raw_log"]:
+            me.text(
+                f"Scorer log: {_shorten(trial['raw_log'])}",
+                style=me.Style(
+                    font_size="12px",
+                    color=_MUTED,
+                    margin=me.Margin(top="6px"),
+                    overflow_wrap="anywhere",
+                ),
+            )
         if trial["summary"]:
             me.text(
                 f"Summary: {trial['summary']}",
