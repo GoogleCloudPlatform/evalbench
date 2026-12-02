@@ -21,7 +21,12 @@ import reporting.report as report
 from reporting import get_reporters
 import reporting.analyzer as analyzer
 import reporting.runstats as runstats
-from util.config import update_google3_relative_paths, set_session_configs, config_to_df
+from util.config import (
+    update_google3_relative_paths,
+    set_session_configs,
+    config_to_df,
+    redact_secrets,
+)
 from util.config import with_agent_version
 from util import get_SessionManager
 from util.scriptrunner import run_script
@@ -367,7 +372,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         config["grpc_in_queues"] = in_queue
         config["grpc_out_queue"] = out_queue
-        logging.info(f"CONFIG: {config}")
+        logging.info(f"CONFIG: {redact_secrets(config)}")
         generator = model_config.get("generator")
 
         if generator != "grpc_proxy":
