@@ -14,9 +14,10 @@ possible, so nothing leaks when this process dies mid-run:
                                           --owns-->  case Pod
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
@@ -26,8 +27,14 @@ from container.backend import (
     CaseResult,
     ContainerBackend,
     extract_result_payload,
+    validate_result_payload,
 )
-from container.config import ContainerizationConfig, WorkerPool
+from container.config import (
+    ContainerizationConfig,
+    DEFAULT_UNSCHEDULABLE_GRACE_SECONDS,
+    WorkerPool,
+    clamp_poll_interval,
+)
 from container.spec import CASE_DIR, EvalCaseSpec, sanitize_case_id
 
 # Kubernetes object names are DNS-1123 labels: 63 chars max.
@@ -65,6 +72,64 @@ _FAIL_AFTER_GRACE_REASONS = frozenset({
 # "Connection pool is full, discarding connection".
 _CONNECTION_POOL_SIZE = 64
 
+# (connect, read) timeouts in seconds for Kubernetes API calls so a hung TCP
+# connection cannot block every case waiter holding the shared refresh lock.
+_API_REQUEST_TIMEOUT = (10, 30)
+_LOG_REQUEST_TIMEOUT = (10, 60)
+
+# Short grace period for case pods: case_runner exits immediately on SIGTERM,
+# and this caps how long kubelet waits if a pod is killed during startup.
+_TERMINATION_GRACE_PERIOD_SECONDS = 5
+
+_SA_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+_ALLOW_LOCAL_KUBECONFIG_ENV = "EVALBENCH_ALLOW_LOCAL_KUBECONFIG"
+
+
+def _transient_api_errors() -> tuple:
+    from kubernetes.client.rest import ApiException
+    import urllib3
+
+    return (ApiException, urllib3.exceptions.HTTPError, OSError)
+
+
+def _format_api_error(exc: BaseException) -> str:
+    reason = getattr(exc, "reason", None)
+    if reason:
+        return str(reason)
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _read_incluster_namespace(path: str = _SA_NAMESPACE_FILE) -> Optional[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _job_failure_condition(job):
+    """The condition that says why a Job failed, or None.
+
+    `Failed` is the terminal condition. From Kubernetes 1.31 it is added only
+    after every pod of the Job has terminated; `FailureTarget` carries the
+    same reason from the moment the Job controller decides to fail the Job.
+    """
+    status = getattr(job, "status", None)
+    found = {}
+    for condition in (getattr(status, "conditions", None) or []):
+        if condition.status == "True":
+            found[condition.type] = condition
+    return found.get("Failed") or found.get("FailureTarget")
+
+
+class _StartFailure(NamedTuple):
+    """Why a case pod will not start, and which kind of failure that is."""
+
+    # "capacity": no node could take the pod. "startup": the pod was placed
+    # but its container cannot start (image, config, volume).
+    category: str
+    reason: str
+
 
 class _ClusterView:
     """One LIST of case Jobs and one of case Pods per poll, shared by every case.
@@ -93,28 +158,35 @@ class _ClusterView:
         self._last_attempt: Optional[float] = None
         # job name -> monotonic time a slow-start waiting reason was first seen.
         self._waiting_since: dict[str, float] = {}
+        # job name -> monotonic time PodScheduled=False/Unschedulable was first seen.
+        self._unschedulable_since: dict[str, float] = {}
 
     def refresh_if_stale(self, max_age: float) -> None:
         with self._refresh_lock:
             last = self._last_attempt
             if last is not None and time.monotonic() - last < max_age:
                 return
-            from kubernetes.client.rest import ApiException
 
             started = time.monotonic()
             self._last_attempt = started
             try:
                 jobs = self._batch.list_namespaced_job(
-                    namespace=self._namespace, label_selector=self._selector)
+                    namespace=self._namespace,
+                    label_selector=self._selector,
+                    _request_timeout=_API_REQUEST_TIMEOUT,
+                )
                 pods = self._core.list_namespaced_pod(
-                    namespace=self._namespace, label_selector=self._selector)
-            except ApiException as e:
+                    namespace=self._namespace,
+                    label_selector=self._selector,
+                    _request_timeout=_API_REQUEST_TIMEOUT,
+                )
+            except _transient_api_errors() as e:
                 # Keep the stale snapshot and back off for one interval rather
                 # than hammering a struggling API server; case deadlines still
                 # bound how long a case can wait.
                 logging.warning(
                     "k8s: listing case jobs failed (%s); retrying next poll",
-                    e.reason)
+                    _format_api_error(e))
                 return
 
             pods_by_job: dict = {}
@@ -133,8 +205,13 @@ class _ClusterView:
         with self._changed:
             self._changed.wait(timeout=max(timeout, 0.0))
 
-    def observe(self, handle: CaseHandle, pull_grace: float) -> tuple[str, Optional[object], Optional[str]]:
-        """Returns (state, pod, fail_reason) for a case from the snapshot.
+    def observe(
+        self,
+        handle: CaseHandle,
+        pull_grace: float,
+        unschedulable_grace: float = DEFAULT_UNSCHEDULABLE_GRACE_SECONDS,
+    ) -> tuple[str, Optional[object], Optional[object], Optional[_StartFailure]]:
+        """Returns (state, job, pod, start_failure) for a case from the snapshot.
 
         state is one of "unknown" (no snapshot taken since submit), "running",
         "succeeded", "failed", or "missing".
@@ -145,37 +222,69 @@ class _ClusterView:
             pod = self._pods.get(handle.name)
 
         if started is None or started < handle.submitted_at:
-            return "unknown", pod, None
+            return "unknown", job, pod, None
         if job is None:
-            return "missing", pod, None
+            return "missing", None, pod, None
 
         state = _job_state(job)
         if state != "running":
-            self._waiting_since.pop(handle.name, None)
-            return state, pod, None
-        return "running", pod, self._fail_fast_reason(handle.name, pod, pull_grace)
+            self.forget(handle.name)
+            return state, job, pod, None
+        return (
+            "running",
+            job,
+            pod,
+            self._start_failure(
+                handle.name, pod, pull_grace, unschedulable_grace),
+        )
 
-    def _fail_fast_reason(self, name: str, pod, pull_grace: float) -> Optional[str]:
+    def _start_failure(
+        self,
+        name: str,
+        pod,
+        pull_grace: float,
+        unschedulable_grace: float,
+    ) -> Optional[_StartFailure]:
         if pod is None or pod.status is None:
             return None
         for cs in pod.status.container_statuses or []:
             waiting = cs.state.waiting if cs.state else None
             reason = getattr(waiting, "reason", None)
             if reason in _FAIL_NOW_REASONS:
-                return f"{reason}: {getattr(waiting, 'message', '') or ''}".strip()
+                return _StartFailure(
+                    "startup",
+                    f"{reason}: {getattr(waiting, 'message', '') or ''}".strip())
             if reason in _FAIL_AFTER_GRACE_REASONS:
+                self._unschedulable_since.pop(name, None)
                 first_seen = self._waiting_since.setdefault(name, time.monotonic())
                 if time.monotonic() - first_seen >= pull_grace:
-                    return (
+                    return _StartFailure("startup", (
                         f"{reason} for over {pull_grace:.0f}s: "
                         f"{getattr(waiting, 'message', '') or ''}"
-                    ).strip()
+                    ).strip())
                 return None
         self._waiting_since.pop(name, None)
+
+        for cond in pod.status.conditions or []:
+            if (
+                cond.type == "PodScheduled"
+                and cond.status == "False"
+                and cond.reason == "Unschedulable"
+            ):
+                first_seen = self._unschedulable_since.setdefault(
+                    name, time.monotonic())
+                if time.monotonic() - first_seen >= unschedulable_grace:
+                    return _StartFailure("capacity", (
+                        f"Unschedulable for over {unschedulable_grace:.0f}s: "
+                        f"{getattr(cond, 'message', '') or ''}"
+                    ).strip())
+                return None
+        self._unschedulable_since.pop(name, None)
         return None
 
     def forget(self, name: str) -> None:
         self._waiting_since.pop(name, None)
+        self._unschedulable_since.pop(name, None)
 
 
 def _job_state(job) -> str:
@@ -206,9 +315,20 @@ class KubernetesJobBackend(ContainerBackend):
 
         try:
             k8s_config.load_incluster_config()
+            self._in_cluster = True
             logging.info("k8s: using in-cluster credentials")
-        except ConfigException:
+        except ConfigException as e:
+            if os.environ.get(_ALLOW_LOCAL_KUBECONFIG_ENV, "").lower() not in (
+                "1", "true", "yes"
+            ):
+                raise ValueError(
+                    "In-cluster Kubernetes credentials were not found. "
+                    "Refusing to fall back to local kubeconfig automatically "
+                    "(it may target a production cluster). Set "
+                    f"{_ALLOW_LOCAL_KUBECONFIG_ENV}=1 to opt in."
+                ) from e
             k8s_config.load_kube_config()
+            self._in_cluster = False
             logging.info("k8s: using local kubeconfig")
 
         configuration = client.Configuration.get_default_copy()
@@ -223,11 +343,27 @@ class KubernetesJobBackend(ContainerBackend):
         self._closed = False
 
         # The server pod, when known, owns every case Job (see module doc).
-        # POD_NAME / POD_UID come from the Deployment's downward API.
+        # POD_NAME / POD_UID / POD_NAMESPACE come from the Deployment's
+        # downward API.
         self._server_pod_name = os.environ.get("POD_NAME") or None
         self._server_pod_uid = os.environ.get("POD_UID") or None
-        self._dispatcher_id = sanitize_case_id(
-            self._server_pod_name or socket.gethostname(), max_len=63)
+        self._server_pod_namespace = (
+            os.environ.get("POD_NAMESPACE")
+            or (_read_incluster_namespace() if self._in_cluster else None)
+        )
+        # In-cluster, the pod name is unique per pod and stable across
+        # supervisord restarts, so orphan sweep reaps only this pod's previous
+        # process. Outside the cluster, multiple local runs share a hostname,
+        # so append a per-process suffix to keep them from sweeping each other.
+        if self._in_cluster:
+            self._dispatcher_id = sanitize_case_id(
+                self._server_pod_name or socket.gethostname(), max_len=63)
+        else:
+            suffix = f"{os.getpid()}-{secrets.token_hex(3)}"
+            host_budget = _MAX_NAME_LEN - 1 - len(suffix)
+            host_slug = sanitize_case_id(
+                socket.gethostname(), max_len=max(1, host_budget))
+            self._dispatcher_id = f"{host_slug}-{suffix}"
 
         self._selector = (
             f"app={_APP_LABEL},{_DISPATCHER_LABEL}={self._dispatcher_id}")
@@ -238,7 +374,9 @@ class KubernetesJobBackend(ContainerBackend):
         self._run_settings_lock = threading.Lock()
         self._self_image: Optional[str] = None
         self._verified_service_accounts: set[str] = set()
+        self._verified_list_access = False
         self._warned_mutable_images: set[str] = set()
+        self._warned_no_owner_ref = False
 
         self._view = _ClusterView(
             self._batch, self._core, config.namespace, self._selector)
@@ -252,6 +390,7 @@ class KubernetesJobBackend(ContainerBackend):
         """Fails a run up front on setup errors that would fail every case."""
         self.image_for(config)
         self._ensure_service_account(config.service_account)
+        self._ensure_list_access()
 
     def image_for(self, config: ContainerizationConfig) -> str:
         """The image a run's case pods use, pinned to a digest when possible.
@@ -285,7 +424,10 @@ class KubernetesJobBackend(ContainerBackend):
         pod_name = self._server_pod_name or socket.gethostname()
         try:
             pod = self._core.read_namespaced_pod(
-                name=pod_name, namespace=self.config.namespace)
+                name=pod_name,
+                namespace=self.config.namespace,
+                _request_timeout=_API_REQUEST_TIMEOUT,
+            )
         except ApiException as e:
             raise ValueError(
                 f"containerization.image is unset, which means 'run cases on "
@@ -297,9 +439,16 @@ class KubernetesJobBackend(ContainerBackend):
         wanted = os.environ.get("EVALBENCH_SERVER_CONTAINER", "evalbench-eval")
         statuses = list(pod.status.container_statuses or [])
         chosen = next((cs for cs in statuses if cs.name == wanted), None)
-        if chosen is None and statuses:
+        if chosen is None and len(statuses) == 1:
             chosen = statuses[0]
         if chosen is None:
+            names = [cs.name for cs in statuses]
+            if names:
+                raise ValueError(
+                    f"Pod {pod_name} has multiple containers ({names}) and "
+                    f"none matches EVALBENCH_SERVER_CONTAINER={wanted!r}; "
+                    f"refusing to guess (could pick a sidecar). Set "
+                    f"EVALBENCH_SERVER_CONTAINER or `containerization.image`.")
             raise ValueError(
                 f"Pod {pod_name} reports no container statuses; cannot "
                 f"resolve the eval server image. Set `containerization.image`.")
@@ -323,7 +472,10 @@ class KubernetesJobBackend(ContainerBackend):
                 return
         try:
             self._core.read_namespaced_service_account(
-                name=name, namespace=self.config.namespace)
+                name=name,
+                namespace=self.config.namespace,
+                _request_timeout=_API_REQUEST_TIMEOUT,
+            )
         except ApiException as e:
             if e.status == 404:
                 raise ValueError(
@@ -339,32 +491,111 @@ class KubernetesJobBackend(ContainerBackend):
         with self._run_settings_lock:
             self._verified_service_accounts.add(name)
 
+    def _ensure_list_access(self) -> None:
+        """Fails up front on RBAC 403 for Jobs/Pods LIST instead of timing out."""
+        from kubernetes.client.rest import ApiException
+
+        with self._run_settings_lock:
+            if self._verified_list_access:
+                return
+        checks = (
+            ("jobs", self._batch.list_namespaced_job),
+            ("pods", self._core.list_namespaced_pod),
+        )
+        for resource, list_fn in checks:
+            try:
+                list_fn(
+                    namespace=self.config.namespace,
+                    label_selector=self._selector,
+                    limit=1,
+                    _request_timeout=_API_REQUEST_TIMEOUT,
+                )
+            except ApiException as e:
+                if e.status in (401, 403):
+                    raise ValueError(
+                        f"Dispatcher cannot list {resource} in namespace "
+                        f"{self.config.namespace!r} ({e.status} {e.reason}); "
+                        f"cases would appear to hang until timeout. Apply "
+                        f"evalbench_service/k8s/worker_rbac.yaml."
+                    ) from e
+                logging.warning(
+                    "k8s: could not verify %s LIST access (%s)",
+                    resource, _format_api_error(e))
+                return
+            except _transient_api_errors() as e:
+                logging.warning(
+                    "k8s: could not verify %s LIST access (%s)",
+                    resource, _format_api_error(e))
+                return
+        with self._run_settings_lock:
+            self._verified_list_access = True
+
     def _sweep_orphans(self) -> None:
-        """Deletes unfinished case Jobs a previous incarnation left behind.
+        """Deletes unfinished case Jobs and ownerless ConfigMaps left behind.
 
         A fresh backend has submitted nothing, so any still-running Job with
         this dispatcher's label belongs to an earlier process in the same pod
         (supervisord restarts the server in place; the pod -- and so the
-        ownerReference GC -- survives that). Nobody will collect those
-        results; stop paying for them.
+        ownerReference GC -- survives that). Ownerless ConfigMaps can also
+        survive if a process died between ConfigMap create and the adoption
+        patch (or if that patch failed).
         """
-        from kubernetes.client.rest import ApiException
-
+        surviving_jobs: Optional[set[str]] = None
         try:
             jobs = self._batch.list_namespaced_job(
                 namespace=self.config.namespace,
-                label_selector=self._selector)
-        except ApiException as e:
-            logging.warning("k8s: orphan sweep skipped: %s", e.reason)
+                label_selector=self._selector,
+                _request_timeout=_API_REQUEST_TIMEOUT,
+            )
+        except _transient_api_errors() as e:
+            logging.warning(
+                "k8s: orphan job sweep skipped: %s", _format_api_error(e))
+        else:
+            orphans = [
+                j.metadata.name for j in jobs.items
+                if _job_state(j) == "running"
+            ]
+            orphan_set = set(orphans)
+            surviving_jobs = {
+                j.metadata.name for j in jobs.items
+                if j.metadata.name not in orphan_set
+            }
+            if orphans:
+                logging.warning(
+                    "k8s: deleting %d orphaned case job(s) from a previous "
+                    "eval server process: %s", len(orphans), orphans)
+                for name in orphans:
+                    self._delete_job(name)
+
+        if surviving_jobs is None:
             return
-        orphans = [j.metadata.name for j in jobs.items if _job_state(j) == "running"]
-        if not orphans:
+        try:
+            configmaps = self._core.list_namespaced_config_map(
+                namespace=self.config.namespace,
+                label_selector=self._selector,
+                _request_timeout=_API_REQUEST_TIMEOUT,
+            )
+        except _transient_api_errors() as e:
+            if getattr(e, "status", None) == 403:
+                logging.warning(
+                    "k8s: ownerless configmap sweep skipped: the dispatcher's "
+                    "Role does not allow `list` on configmaps")
+            else:
+                logging.warning(
+                    "k8s: ownerless configmap sweep skipped: %s",
+                    _format_api_error(e))
             return
-        logging.warning(
-            "k8s: deleting %d orphaned case job(s) from a previous eval "
-            "server process: %s", len(orphans), orphans)
-        for name in orphans:
-            self._delete_job(name)
+        orphan_cms = [
+            cm.metadata.name for cm in configmaps.items
+            if not (cm.metadata.owner_references or [])
+            and cm.metadata.name not in surviving_jobs
+        ]
+        if orphan_cms:
+            logging.warning(
+                "k8s: deleting %d ownerless case configmap(s): %s",
+                len(orphan_cms), orphan_cms)
+            for name in orphan_cms:
+                self._delete_configmap(name)
 
     # -- submission ------------------------------------------------------
 
@@ -388,6 +619,10 @@ class KubernetesJobBackend(ContainerBackend):
         try:
             job = self._create_job(name, spec, pool, deadline_seconds, cfg)
         except Exception:
+            # A create that timed out may still have been accepted, and
+            # nothing would ever track that Job. Deleting one that was never
+            # created is a harmless 404.
+            self._delete_job(name)
             # Never strand a ConfigMap whose Job failed to create: nothing else
             # will ever garbage-collect it.
             self._delete_configmap(name)
@@ -442,7 +677,10 @@ class KubernetesJobBackend(ContainerBackend):
             data=spec.to_files(),
         )
         self._core.create_namespaced_config_map(
-            namespace=self.config.namespace, body=body)
+            namespace=self.config.namespace,
+            body=body,
+            _request_timeout=_API_REQUEST_TIMEOUT,
+        )
 
     def _adopt_configmap(self, name: str, job) -> None:
         """Makes the Job own its ConfigMap, so the TTL controller reaps both.
@@ -455,8 +693,6 @@ class KubernetesJobBackend(ContainerBackend):
         uid = getattr(getattr(job, "metadata", None), "uid", None)
         if not uid:
             return
-        from kubernetes.client.rest import ApiException
-
         try:
             self._core.patch_namespaced_config_map(
                 name=name,
@@ -468,15 +704,35 @@ class KubernetesJobBackend(ContainerBackend):
                     "uid": uid,
                     "blockOwnerDeletion": False,
                 }]}},
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
-        except ApiException as e:
+        except _transient_api_errors() as e:
             logging.warning(
                 "k8s: could not attach configmap %s to its job (%s); it will "
-                "only be deleted by explicit cleanup", name, e.reason)
+                "only be deleted by explicit cleanup",
+                name, _format_api_error(e))
+
+    def _warn_no_owner_ref_once(self, message: str, *args) -> None:
+        with self._run_settings_lock:
+            if self._warned_no_owner_ref:
+                return
+            self._warned_no_owner_ref = True
+        logging.warning(message, *args)
 
     def _owner_references(self, cfg: ContainerizationConfig) -> Optional[list]:
-        if not (cfg.bind_to_server_pod
-                and self._server_pod_name and self._server_pod_uid):
+        if not cfg.bind_to_server_pod:
+            return None
+        if not (self._server_pod_name and self._server_pod_uid):
+            self._warn_no_owner_ref_once(
+                "k8s: POD_NAME/POD_UID not set; case Jobs will not carry an "
+                "ownerReference to the eval server pod and rely on TTL alone.")
+            return None
+        if self._server_pod_namespace != cfg.namespace:
+            self._warn_no_owner_ref_once(
+                "k8s: server pod namespace (%r) does not match job namespace "
+                "(%r); skipping ownerReference so Kubernetes GC does not "
+                "immediately delete cross-namespace Jobs.",
+                self._server_pod_namespace, cfg.namespace)
             return None
         return [self._k8s.V1OwnerReference(
             api_version="v1",
@@ -511,8 +767,18 @@ class KubernetesJobBackend(ContainerBackend):
             ),
             client.V1Volume(name="tmp", empty_dir=client.V1EmptyDirVolumeSource()),
         ]
+        used_vol_names = {"case-spec", "tmp"}
         for secret in cfg.secrets:
-            vol_name = f"secret-{sanitize_case_id(secret.name, max_len=40)}"
+            base_slug = sanitize_case_id(secret.name, max_len=40)
+            vol_name = f"secret-{base_slug}"
+            suffix = 1
+            while vol_name in used_vol_names:
+                suffix_str = f"-{suffix}"
+                slug = sanitize_case_id(
+                    secret.name, max_len=40 - len(suffix_str))
+                vol_name = f"secret-{slug}{suffix_str}"
+                suffix += 1
+            used_vol_names.add(vol_name)
             volume_mounts.append(
                 client.V1VolumeMount(
                     name=vol_name,
@@ -532,18 +798,23 @@ class KubernetesJobBackend(ContainerBackend):
             )
 
         env_vars = {
-            "EVALBENCH_CASE_DIR": CASE_DIR,
-            "EVALBENCH_JOB_ID": spec.job_id,
-            "EVALBENCH_CASE_ID": spec.case_id,
-            "EVALBENCH_WORKER_POOL": pool.name,
-            # The image's PYTHONPATH resolves `.` against the working
-            # directory; keep it explicit so the generated protos import.
+            # Selects the pure-Python protobuf implementation, the same
+            # setting the server image and run_service.sh use.
             "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": "python",
         }
         # A case pod inherits none of the eval server Deployment's environment,
         # so the vars the simulated user and LLM judges resolve their Vertex
         # project/region from have to be carried across explicitly.
         env_vars.update(cfg.resolved_env())
+        # Set last so a run's `env:` cannot change them: the runner reports
+        # EVALBENCH_CASE_ID back when it crashes, and `_collect` rejects a
+        # result that names another case.
+        env_vars.update({
+            "EVALBENCH_CASE_DIR": CASE_DIR,
+            "EVALBENCH_JOB_ID": spec.job_id,
+            "EVALBENCH_CASE_ID": spec.case_id,
+            "EVALBENCH_WORKER_POOL": pool.name,
+        })
         env = [
             client.V1EnvVar(name=name, value=value)
             for name, value in env_vars.items()
@@ -572,6 +843,7 @@ class KubernetesJobBackend(ContainerBackend):
 
         pod_spec = client.V1PodSpec(
             restart_policy="Never",
+            termination_grace_period_seconds=_TERMINATION_GRACE_PERIOD_SECONDS,
             service_account_name=cfg.service_account,
             automount_service_account_token=cfg.automount_service_account_token,
             node_selector=node_selector,
@@ -589,7 +861,11 @@ class KubernetesJobBackend(ContainerBackend):
             # `claudeuser`, which needs root in the container -- the same
             # security context the eval server itself runs under.
             security_context=client.V1PodSecurityContext(
-                run_as_user=0, run_as_group=0),
+                run_as_user=0,
+                run_as_group=0,
+                seccomp_profile=client.V1SeccompProfile(
+                    type="RuntimeDefault"),
+            ),
         )
 
         job = client.V1Job(
@@ -613,7 +889,10 @@ class KubernetesJobBackend(ContainerBackend):
             ),
         )
         return self._batch.create_namespaced_job(
-            namespace=self.config.namespace, body=job)
+            namespace=self.config.namespace,
+            body=job,
+            _request_timeout=_API_REQUEST_TIMEOUT,
+        )
 
     # -- collection ------------------------------------------------------
 
@@ -631,35 +910,45 @@ class KubernetesJobBackend(ContainerBackend):
             else None
         )
         cfg = handle.config or self.config
-        interval = cfg.poll_interval_seconds
+        interval = clamp_poll_interval(cfg.poll_interval_seconds)
 
+        terminal = False
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     handle.abandoned = True
                     return self._error_result(
                         handle, "Cancelled: the eval RPC that started this "
-                        "case was cancelled before it finished.")
+                        "case was cancelled before it finished.",
+                        failure_category="cancelled")
 
                 self._view.refresh_if_stale(interval)
-                state, pod, fail_reason = self._view.observe(
-                    handle, cfg.image_pull_grace_seconds)
+                state, job, pod, start_failure = self._view.observe(
+                    handle,
+                    cfg.image_pull_grace_seconds,
+                    cfg.unschedulable_grace_seconds,
+                )
 
                 if state in ("succeeded", "failed"):
-                    return self._collect(handle, pod, failed=(state == "failed"))
+                    terminal = True
+                    return self._collect(
+                        handle, pod, failed=(state == "failed"), job=job)
                 if state == "missing":
+                    terminal = True
                     return self._error_result(
                         handle,
                         f"Job {handle.name} disappeared before reporting a "
                         f"result (deleted externally, or reaped by its TTL "
-                        f"before it was collected).")
-                if fail_reason:
+                        f"before it was collected).",
+                        failure_category="infrastructure")
+                if start_failure:
                     handle.abandoned = True
                     return self._error_result(
                         handle,
-                        f"Case pod cannot start: {fail_reason}. "
+                        f"Case pod cannot start: {start_failure.reason}. "
                         f"{self._scheduling_detail(handle.name, pod)}",
-                        logs=self._pod_logs(handle.name, pod))
+                        logs=self._pod_logs(handle.name, pod),
+                        failure_category=start_failure.category)
 
                 if deadline is not None and time.monotonic() >= deadline:
                     handle.abandoned = True
@@ -668,40 +957,83 @@ class KubernetesJobBackend(ContainerBackend):
                         f"Case container did not finish within "
                         f"{timeout_seconds:.0f}s. "
                         f"{self._scheduling_detail(handle.name, pod)}",
-                        logs=self._pod_logs(handle.name, pod))
+                        logs=self._pod_logs(handle.name, pod),
+                        failure_category="timeout")
                     result.timed_out = True
                     return result
 
                 self._view.wait_for_refresh(interval)
+        except BaseException:
+            if not terminal:
+                handle.abandoned = True
+            raise
         finally:
             self._view.forget(handle.name)
 
-    def _error_result(self, handle: CaseHandle, error: str, logs: str = "") -> CaseResult:
+    def _error_result(
+        self,
+        handle: CaseHandle,
+        error: str,
+        logs: str = "",
+        failure_category: Optional[str] = None,
+    ) -> CaseResult:
         return CaseResult(
             case_id=handle.case_id,
             error=error,
             pool=handle.pool,
             container_ref=handle.name,
             logs=logs,
+            failure_category=failure_category,
         )
 
-    def _collect(self, handle: CaseHandle, pod, failed: bool) -> CaseResult:
+    def _collect(
+        self, handle: CaseHandle, pod, failed: bool, job=None
+    ) -> CaseResult:
         logs = self._pod_logs(handle.name, pod)
         payload = extract_result_payload(logs)
 
         if payload is None:
-            detail = self._scheduling_detail(handle.name, pod)
-            result = self._error_result(
-                handle,
-                "Case container produced no result payload "
-                f"({'job failed' if failed else 'job reported success'}). "
-                f"{detail}",
-                logs=logs,
-            )
+            condition = _job_failure_condition(job)
+            why = ""
+            if condition is not None:
+                why = f"Job condition {condition.type} ({condition.reason}"
+                if condition.message:
+                    why += f": {condition.message}"
+                why += "). "
+            deadline_hit = (
+                condition is not None
+                and condition.reason == "DeadlineExceeded")
+            if deadline_hit and pod is None:
+                # The Job controller deletes the pod when the deadline fires,
+                # so its absence does not mean the case was never scheduled.
+                detail = ""
+            else:
+                detail = self._scheduling_detail(handle.name, pod)
             # A Job killed by activeDeadlineSeconds is a timeout, and should
             # be reported as one rather than as a crash.
-            result.timed_out = "DeadlineExceeded" in detail
+            timed_out = deadline_hit or "DeadlineExceeded" in detail
+            result = self._error_result(
+                handle,
+                (
+                    "Case container produced no result payload "
+                    f"({'job failed' if failed else 'job reported success'}). "
+                    f"{why}{detail}"
+                ).strip(),
+                logs=logs,
+                failure_category="timeout" if timed_out else "infrastructure",
+            )
+            result.timed_out = timed_out
             return result
+
+        shape_error = validate_result_payload(payload, handle.case_id)
+        if shape_error is not None:
+            return self._error_result(
+                handle,
+                f"Case container produced an invalid result payload: "
+                f"{shape_error}.",
+                logs=logs,
+                failure_category="infrastructure",
+            )
 
         result = CaseResult.from_payload(handle.case_id, payload)
         result.pool = handle.pool
@@ -711,7 +1043,10 @@ class KubernetesJobBackend(ContainerBackend):
 
     def _pods_for_job(self, name: str) -> list:
         pods = self._core.list_namespaced_pod(
-            namespace=self.config.namespace, label_selector=f"job-name={name}")
+            namespace=self.config.namespace,
+            label_selector=f"job-name={name}",
+            _request_timeout=_API_REQUEST_TIMEOUT,
+        )
         return list(pods.items)
 
     def _read_pod_log(self, pod_name: str) -> str:
@@ -731,41 +1066,44 @@ class KubernetesJobBackend(ContainerBackend):
             namespace=self.config.namespace,
             container=_CONTAINER_NAME,
             _preload_content=False,
+            _request_timeout=_LOG_REQUEST_TIMEOUT,
         )
         return response.data.decode("utf-8", errors="replace")
 
     def _pod_logs(self, name: str, pod=None) -> str:
-        from kubernetes.client.rest import ApiException
-
         if pod is not None:
             pods = [pod]
         else:
             try:
                 pods = self._pods_for_job(name)
-            except ApiException as e:
-                return f"<failed to list pods for job {name}: {e.reason}>"
+            except _transient_api_errors() as e:
+                return (
+                    f"<failed to list pods for job {name}: "
+                    f"{_format_api_error(e)}>")
 
         chunks = []
         for p in pods:
             try:
                 chunks.append(self._read_pod_log(p.metadata.name))
-            except ApiException as e:
+            except _transient_api_errors() as e:
                 # A pod that never started (ImagePullBackOff, Unschedulable)
                 # has no logs; its status is reported separately.
-                chunks.append(f"<no logs for pod {p.metadata.name}: {e.reason}>")
+                chunks.append(
+                    f"<no logs for pod {p.metadata.name}: "
+                    f"{_format_api_error(e)}>")
         return "\n".join(chunks)
 
     def _scheduling_detail(self, name: str, pod=None) -> str:
         """A short human-readable reason for why a case has no result."""
-        from kubernetes.client.rest import ApiException
-
         if pod is not None:
             pods = [pod]
         else:
             try:
                 pods = self._pods_for_job(name)
-            except ApiException as e:
-                return f"Could not inspect pods for job {name}: {e.reason}"
+            except _transient_api_errors() as e:
+                return (
+                    f"Could not inspect pods for job {name}: "
+                    f"{_format_api_error(e)}")
         if not pods:
             return (
                 f"Job {name} has no pods -- it was most likely never scheduled "
@@ -822,25 +1160,28 @@ class KubernetesJobBackend(ContainerBackend):
             logging.debug("k8s: closing API client failed", exc_info=True)
 
     def _delete_job(self, name: str) -> None:
-        from kubernetes.client.rest import ApiException
-
         try:
             self._batch.delete_namespaced_job(
                 name=name,
                 namespace=self.config.namespace,
                 body=self._k8s.V1DeleteOptions(propagation_policy="Background"),
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
-        except ApiException as e:
-            if e.status != 404:
-                logging.warning("k8s: failed to delete job %s: %s", name, e.reason)
+        except _transient_api_errors() as e:
+            if getattr(e, "status", None) != 404:
+                logging.warning(
+                    "k8s: failed to delete job %s: %s",
+                    name, _format_api_error(e))
 
     def _delete_configmap(self, name: str) -> None:
-        from kubernetes.client.rest import ApiException
-
         try:
             self._core.delete_namespaced_config_map(
-                name=name, namespace=self.config.namespace)
-        except ApiException as e:
-            if e.status != 404:
+                name=name,
+                namespace=self.config.namespace,
+                _request_timeout=_API_REQUEST_TIMEOUT,
+            )
+        except _transient_api_errors() as e:
+            if getattr(e, "status", None) != 404:
                 logging.warning(
-                    "k8s: failed to delete configmap %s: %s", name, e.reason)
+                    "k8s: failed to delete configmap %s: %s",
+                    name, _format_api_error(e))

@@ -20,6 +20,7 @@ from evaluator import get_orchestrator, get_streaming_orchestrator
 import reporting.report as report
 from reporting import get_reporters
 import reporting.analyzer as analyzer
+import reporting.runstats as runstats
 from util.config import update_google3_relative_paths, set_session_configs, config_to_df
 from util.config import with_agent_version
 from util import get_SessionManager
@@ -280,6 +281,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 config,
                 with_agent_version(model_config, evaluator),
                 db_configs,
+                getattr(evaluator, "expected_trials", None),
             )
 
             logging.info(
@@ -618,6 +620,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     config,
                     with_agent_version(model_config, orchestrator),
                     db_configs,
+                    getattr(orchestrator, "expected_trials", None),
                 )
                 return job_id, summary
 
@@ -747,7 +750,8 @@ def _summary_count(value) -> float | int:
 
 
 def _process_results(
-    reporters, job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf, config, model_config, db_configs
+    reporters, job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf, config, model_config, db_configs,
+    expected_trials=None,
 ):
     config_df = config_to_df(
         job_id,
@@ -778,6 +782,8 @@ def _process_results(
     )
     summary_scores_df["job_id"] = job_id
     summary_scores_df["run_time"] = run_time
+    run_stats_df = runstats.compute_run_stats(
+        scores_df, config, job_id, run_time, expected_trials)
 
     # Store the reports in specified outputs
     for reporter in reporters:
@@ -785,6 +791,8 @@ def _process_results(
         reporter.store(results_df, report.STORETYPE.EVALS)
         reporter.store(scores_df, report.STORETYPE.SCORES)
         reporter.store(summary_scores_df, report.STORETYPE.SUMMARY)
+        if run_stats_df is not None:
+            reporter.store_run_stats(run_stats_df)
 
     # k8s emptyDir /tmp does not auto cleanup, so we explicitly delete
     pathlib.Path(results_tf).unlink()
