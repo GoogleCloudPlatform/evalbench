@@ -540,6 +540,9 @@ class TestNumericMetrics(RunStatsTestCase):
         for value, expected in [
             (76542.3333, "76,542"), (135533.0, "135,533"), (1.6667, "1.7"),
             (2.0, "2"), (99.94, "99.9"), (0, "0"), (None, "–"), ("N/A", "–"),
+            # A value that rounds to 100 has no decimal, as 100 has none.
+            (99.95, "100"), (99.96, "100"), (100.04, "100"),
+            (999.96, "1,000"),
         ]:
             with self.subTest(value=value):
                 self.assertEqual(expected, run_stats.format_number(value))
@@ -597,6 +600,19 @@ class TestNumericMetrics(RunStatsTestCase):
         self.assertEqual(1, sum(
             "median, min, and max of the trial averages" in tip
             for tip in tips))
+
+    def test_the_metric_cards_get_fewer_columns_on_a_narrow_page(self):
+        with patch.object(run_stats, "me") as me:
+            run_stats.suite_stats_component(
+                self.results_dir, pd.DataFrame(self.SUMMARY))
+
+        grids = [c.kwargs["grid_template_columns"]
+                 for c in me.Style.call_args_list
+                 if "grid_template_columns" in c.kwargs]
+        self.assertEqual([run_stats._METRIC_GRID], grids)
+        # A fixed number of columns makes the cards too narrow.
+        self.assertIn("auto-fill", run_stats._METRIC_GRID)
+        self.assertIn("180px", run_stats._METRIC_GRID)
 
     def test_the_dashboard_shows_no_metric_card_without_the_values(self):
         with patch.object(run_stats, "me") as me:

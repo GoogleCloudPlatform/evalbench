@@ -97,6 +97,12 @@ _SUITE_METRICS_TIP = (
 _SCENARIO_METRICS_TIP = (
     "The median, min, and max of the metric over the scored trials of "
     "this scenario.")
+# The columns of the metric cards. A wide page has 4 cards in each row, as
+# the cards of the suite stats: 25% - 12px is the width of a card with 4
+# cards and 3 gaps of 16px. A card is not narrower than 180px, so a narrow
+# page has fewer cards in each row. A flex row makes the cards of the last
+# row wider than the others.
+_METRIC_GRID = "repeat(auto-fill, minmax(max(180px, calc(25% - 12px)), 1fr))"
 # The trial details show at most this number of characters of an error.
 _MAX_ERROR_LENGTH = 600
 
@@ -142,13 +148,15 @@ def format_score(value: Any) -> str:
 def format_number(value: Any) -> str:
     """Formats the value of a numeric metric with thousands separators.
 
-    A value below 100 that is not a whole number gets 1 decimal. The value
-    has the unit of its scorer, and the text has no unit.
+    A value that is not a whole number gets 1 decimal if it is below 100
+    after it is rounded. The value has the unit of its scorer, and the text
+    has no unit.
     """
     number = _number(value)
     if number is None:
         return _EMPTY
-    if number.is_integer() or abs(number) >= 100:
+    # Round before the comparison, so that 99.96 gives "100" and not "100.0".
+    if number.is_integer() or abs(round(number, 1)) >= 100:
         return f"{number:,.0f}"
     return f"{number:,.1f}"
 
@@ -669,9 +677,7 @@ def _metric_cards(
     with me.box(
         style=me.Style(
             display="grid",
-            # 4 cards in each row, as the cards of the suite stats. A flex
-            # row makes the cards of the last row wider than the others.
-            grid_template_columns="repeat(4, minmax(0, 1fr))",
+            grid_template_columns=_METRIC_GRID,
             gap="16px",
             width="100%",
             margin=me.Margin(bottom="16px"),
