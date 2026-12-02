@@ -119,12 +119,14 @@ scorers:
     pass_threshold: 80
 ```
 
-A trial is unscored if it has an agent error in `generated_error` or if the `goal_completion` scorer fails. An unscored trial does not count as a pass or as a failure.
+Keep the default of 100 for results that you report or compare with other runs. A lower value lets a trial pass with some success criteria not met, so the same agent gets a higher pass rate. Lower it only if a partial result is acceptable for the suite, and do not set it below 80. `configs.csv` records the value, so a reader of the results can see it.
+
+A trial is unscored if it has an agent error in `generated_error` or if the `goal_completion` scorer fails. A trial that did not run is also unscored, for example if the job stops before all trials ran. An unscored trial does not count as a pass or as a failure.
 
 | Column | Description |
 | ------ | ----------- |
 | `scenario_id` | The scenario `id` from the evalset. It is the `prompt_id` of the result rows. |
-| `num_trials` | Number of trials of the scenario that ran. |
+| `num_trials` | Number of trials that the job planned for the scenario. |
 | `scored_trials`, `unscored_trials` | Number of trials that were scored, and number that were unscored. |
 | `passed_trials` | Number of scored trials that passed. |
 | `pass_rate` | `passed_trials / scored_trials`, from 0 to 1. |
@@ -135,7 +137,7 @@ A trial is unscored if it has an agent error in `generated_error` or if the `goa
 | `score_mean`, `score_std` | Mean and sample standard deviation of the `goal_completion` scores of the scored trials. |
 | `status` | `PASS`: every trial was scored and passed. `FAIL`: every trial was scored and at least one failed. `ERROR`: at least one trial was unscored. |
 | `<metric>_min`, `<metric>_median`, `<metric>_max` | For each numeric metric, such as `token_consumption`, `end_to_end_latency`, and `turn_count`: the min, median, and max over the scored trials. |
-| `<scorer>_pass_rate` | For each other 0 to 100 scorer, such as `trajectory_matcher`: the share of scored trials with a score at or above the `pass_threshold` of that scorer. The default is 100. |
+| `<scorer>_pass_rate` | For each other 0 to 100 scorer, such as `trajectory_matcher`: the share of scored trials with a score at or above the `pass_threshold` of that scorer. The default is 100. `behavioral_metrics` and `parameter_analysis` have no column, the same as in `summary.csv`. |
 
 If a scenario has no scored trial, its `status` is `ERROR` and its other stats are empty. Without the `goal_completion` scorer, the pass stats are empty.
 
@@ -146,10 +148,10 @@ The job also adds the stats of the whole suite to `summary.csv`, in these column
 | Column | Row | Description |
 | ------ | --- | ----------- |
 | `pass_rate` | `goal_completion` | Passed trials divided by scored trials, over all scenarios. |
-| `interval_low`, `interval_high` | `goal_completion` | The Wilson interval of `pass_rate`. |
+| `interval_low`, `interval_high` | `goal_completion` | The Wilson interval of `pass_rate`. It treats all trials of the suite as independent, so it also shows the difference between scenarios. For the variation of one scenario, use its interval in `run_stats.csv`. |
 | `flakiness`, `confidence` | `goal_completion` | The average of the scenario values, over the scenarios with more than one scored trial. |
 | `flaky_scenarios` | `goal_completion` | Number of flaky scenarios. |
-| `trial_min`, `trial_median`, `trial_max` | Each numeric metric | EvalBench takes the suite average of the metric in each trial. These columns have the min, median, and max of those averages. Only the scenarios with a scored result in every trial count. |
+| `trial_min`, `trial_median`, `trial_max` | Each numeric metric | EvalBench takes the suite average of the metric in each trial. These columns have the min, median, and max of those averages. Only the scenarios with a scored result in every trial count. The columns are empty if the job has results for one trial only. |
 
 The viewer shows these stats for a run with `run_stats.csv`. The Dashboard tab has the section "Stats across trials", with the pass stats of the suite. The Stability tab has one row for each scenario, with the flaky scenarios first. A tooltip on each column header gives the definition of the column. A run without `run_stats.csv` has no such section and no Stability tab.
 

@@ -28,12 +28,13 @@ def _rows(scenario, comparator, scores):
             for trial, score in enumerate(scores)]
 
 
-def _summary(rows, scorers=None):
+def _summary(rows, scorers=None, expected_trials=None):
     """Returns the summary rows of `rows`, keyed by metric name."""
     config = {"orchestrator": "agent",
               "scorers": scorers or {row["comparator"]: {} for row in rows}}
     scores_df, summary = analyze_result(rows, config)
-    stats = runstats.compute_run_stats(scores_df, config, "job-1", "now")
+    stats = runstats.compute_run_stats(
+        scores_df, config, "job-1", "now", expected_trials)
     summary = runstats.add_suite_stats(summary, scores_df, stats, config)
     return summary.set_index("metric_name").to_dict(orient="index")
 
@@ -101,6 +102,24 @@ def test_trial_averages_use_the_scenarios_with_a_result_in_every_trial():
     row = _summary(rows)["turn_count"]
     assert (row["trial_min"], row["trial_median"], row["trial_max"]) == (
         1.0, 2.0, 3.0)
+
+
+def test_job_with_results_for_one_trial_has_no_trial_stats():
+    # The job planned 3 trials and stopped after the first one.
+    rows = _rows("s1", "goal_completion", [100])
+    rows += _rows("s1", "turn_count", [3])
+    row = _summary(rows, expected_trials={"s1": 3})["turn_count"]
+    for column in ("trial_min", "trial_median", "trial_max"):
+        assert pd.isna(row[column])
+
+
+def test_scenario_with_no_result_rows_is_not_in_the_suite_stats():
+    rows = _rows("s1", "goal_completion", [100, 0])
+    row = _summary(
+        rows, expected_trials={"s1": 2, "lost": 2})["goal_completion"]
+    assert row["pass_rate"] == 0.5
+    assert row["flaky_scenarios"] == 1
+    assert row["flakiness"] == 1.0
 
 
 def test_each_row_has_only_its_own_stats():
