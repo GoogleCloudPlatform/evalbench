@@ -1,28 +1,43 @@
 import datetime
 import json
 import math
+import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
 from google.api_core.exceptions import (
+    BadGateway,
     Conflict,
     Forbidden,
+    InternalServerError,
     NotFound,
     PreconditionFailed,
+    RetryError,
     ServiceUnavailable,
+    TooManyRequests,
 )
+from google.auth import exceptions as auth_exceptions
 from google.cloud import bigquery
 import numpy as np
 import pandas as pd
 from reporting.bqstore import (
     BigQueryReporter,
+    _STREAMING_RETRY_DELAYS,
+    _STREAMING_TRANSPORT_RETRY,
+    _TRUNCATION_SUFFIX,
+    _all_missing_fields_in_schema,
     _coerce_json_value,
     _dataframe_to_json_rows,
+    _fit_row_to_limit,
     _infer_schema,
     _is_transient_insert_error,
     _iter_streaming_batches,
+    _serialized_row_bytes,
 )
 from reporting.report import STORETYPE
+import requests
 
 
 class TestBigQueryReporterStreaming(unittest.TestCase):
@@ -211,9 +226,33 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertNotIn("dialects", rows[1])
 
     @patch("reporting.bqstore.time.sleep")
-    def test_store_retries_transient_errors_and_schema_lag_but_not_forbidden(
+    def test_store_delegates_transport_retry_and_retries_verified_schema_lag(
         self, mock_sleep
     ):
+        # Verify the retry object passed to insert_rows_json matches real BQ
+        # transport exceptions and is bounded to 120s.
+        self.assertEqual(_STREAMING_TRANSPORT_RETRY._deadline, 120.0)
+        predicate = _STREAMING_TRANSPORT_RETRY._predicate
+        for retryable in (
+            ServiceUnavailable("503"),
+            BadGateway("502"),
+            TooManyRequests("429"),
+            InternalServerError("500"),
+            Forbidden("403 rate", errors=[{"reason": "rateLimitExceeded"}]),
+            requests.exceptions.Timeout("read timeout"),
+            ConnectionError("reset"),
+            auth_exceptions.TransportError("token refresh"),
+        ):
+            self.assertTrue(predicate(retryable), f"expected retryable: {retryable!r}")
+        for non_retryable in (
+            Forbidden("403 Access Denied"),
+            requests.exceptions.SSLError("ssl"),
+            NotFound("404"),
+        ):
+            self.assertFalse(
+                predicate(non_retryable), f"expected non-retryable: {non_retryable!r}"
+            )
+
         table_obj = bigquery.Table(
             "test-project.evalbench.configs",
             schema=[
@@ -223,7 +262,6 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         )
         self.mock_client.get_table.return_value = table_obj
         self.mock_client.insert_rows_json.side_effect = [
-            ServiceUnavailable("503 backend transient"),
             [{
                 "index": 0,
                 "errors": [{"reason": "invalid", "message": "no such field: config."}],
@@ -233,18 +271,90 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
 
         df = pd.DataFrame([{"job_id": "job-123", "config": "k"}])
         self.reporter.store(df, STORETYPE.CONFIGS)
-        self.assertEqual(self.mock_client.insert_rows_json.call_count, 3)
-        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(self.mock_client.insert_rows_json.call_count, 2)
+        self.assertIs(
+            self.mock_client.insert_rows_json.call_args.kwargs["retry"],
+            _STREAMING_TRANSPORT_RETRY,
+        )
+        self.assertEqual(mock_sleep.call_count, 1)
+
+        # RetryError (raised when DEFAULT_RETRY exhausts its deadline) must not
+        # trigger another outer retry loop.
+        mock_sleep.reset_mock()
+        self.mock_client.insert_rows_json.side_effect = RetryError(
+            "Timeout of 120.0s exceeded", ServiceUnavailable("503")
+        )
+        with self.assertRaises(RetryError):
+            self.reporter.store(df, STORETYPE.CONFIGS)
+        mock_sleep.assert_not_called()
 
         # Permanent 403 Forbidden (e.g. IAM deny or hard quotaExceeded) fails
         # immediately without sleeping or retrying.
-        mock_sleep.reset_mock()
         self.mock_client.insert_rows_json.side_effect = Forbidden(
             "403 Access Denied"
         )
         with self.assertRaises(Forbidden):
             self.reporter.store(df, STORETYPE.CONFIGS)
         mock_sleep.assert_not_called()
+
+    @patch("reporting.bqstore.time.sleep")
+    def test_store_fails_fast_on_permanent_no_such_field_errors(
+        self, mock_sleep
+    ):
+        schema = [
+            bigquery.SchemaField("job_id", "STRING"),
+            bigquery.SchemaField(
+                "meta",
+                "RECORD",
+                fields=[bigquery.SchemaField("tag", "STRING")],
+            ),
+            bigquery.SchemaField("extra", "STRING"),
+        ]
+        table_obj = bigquery.Table("test-project.evalbench.configs", schema=schema)
+        self.mock_client.get_table.return_value = table_obj
+
+        # Nested RECORD subfield missing: location="meta.extra" must not match
+        # the unrelated top-level "extra" column.
+        self.mock_client.insert_rows_json.return_value = [{
+            "index": 0,
+            "errors": [{
+                "reason": "invalid",
+                "location": "meta.extra",
+                "message": "no such field: extra.",
+            }],
+        }]
+        df = pd.DataFrame([{"job_id": "job-123", "meta": {"tag": "ok", "extra": 1}}])
+        with self.assertRaisesRegex(RuntimeError, "absent from table schema"):
+            self.reporter.store(df, STORETYPE.CONFIGS)
+        self.assertEqual(self.mock_client.insert_rows_json.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # Unknown top-level field and unparseable "no such field." also return False.
+        self.assertFalse(
+            _all_missing_fields_in_schema(
+                [{"index": 0, "errors": [{"message": "no such field: ghost."}]}],
+                schema,
+            )
+        )
+        self.assertFalse(
+            _all_missing_fields_in_schema(
+                [{"index": 0, "errors": [{"message": "no such field."}]}],
+                schema,
+            )
+        )
+        # Existing nested / array-indexed path is recognized as schema lag.
+        self.assertTrue(
+            _all_missing_fields_in_schema(
+                [{
+                    "index": 0,
+                    "errors": [{
+                        "location": "meta[0].tag",
+                        "message": "no such field.",
+                    }],
+                }],
+                schema,
+            )
+        )
 
     @patch("reporting.bqstore.time.sleep")
     def test_store_retries_multi_row_stopped_siblings_with_stable_row_ids(
@@ -368,14 +478,14 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             "test-project.evalbench.scores",
             schema=[
                 bigquery.SchemaField("id", "STRING"),
-                bigquery.SchemaField("score", "STRING"),
+                bigquery.SchemaField("metric_score", "STRING"),
             ],
         )
         recreated_table = bigquery.Table(
             "test-project.evalbench.scores",
             schema=[
                 bigquery.SchemaField("id", "STRING"),
-                bigquery.SchemaField("score", "INTEGER"),
+                bigquery.SchemaField("metric_score", "INTEGER"),
             ],
         )
         self.mock_client.get_table.side_effect = [old_table, recreated_table]
@@ -384,17 +494,20 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             [],
         ]
 
-        df = pd.DataFrame([{"id": "s1", "score": 95.6}])
+        df = pd.DataFrame([{"id": "s1", "metric_score": 95.6}])
         self.reporter.store(df, STORETYPE.SCORES)
 
         self.assertEqual(self.mock_client.insert_rows_json.call_count, 2)
         first_rows = self.mock_client.insert_rows_json.call_args_list[0].args[1]
         second_rows = self.mock_client.insert_rows_json.call_args_list[1].args[1]
-        self.assertEqual(first_rows[0]["score"], "95.6")
-        self.assertEqual(second_rows[0]["score"], 96)
+        self.assertEqual(first_rows[0]["metric_score"], "95.6")
+        self.assertEqual(second_rows[0]["metric_score"], 96)
 
     @patch("reporting.bqstore.time.sleep")
-    def test_store_raises_not_found_after_exhausting_retries(self, mock_sleep):
+    def test_store_raises_not_found_after_exhausting_120s_retry_budget(
+        self, mock_sleep
+    ):
+        self.assertGreaterEqual(sum(_STREAMING_RETRY_DELAYS), 120)
         table_obj = bigquery.Table(
             "test-project.evalbench.configs",
             schema=[bigquery.SchemaField("job_id", "STRING")],
@@ -405,8 +518,14 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         df = pd.DataFrame([{"job_id": "job-123"}])
         with self.assertRaises(NotFound):
             self.reporter.store(df, STORETYPE.CONFIGS)
-        self.assertEqual(self.mock_client.insert_rows_json.call_count, 5)
-        self.assertEqual(mock_sleep.call_count, 4)
+        self.assertEqual(
+            self.mock_client.insert_rows_json.call_count,
+            len(_STREAMING_RETRY_DELAYS) + 1,
+        )
+        self.assertEqual(
+            [c.args[0] for c in mock_sleep.call_args_list],
+            list(_STREAMING_RETRY_DELAYS),
+        )
 
     @patch("reporting.bqstore.time.sleep")
     def test_update_table_retries_multiple_concurrent_conflicts(self, mock_sleep):
@@ -544,9 +663,177 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             {"id": "2", "payload": "b" * 80},
             {"id": "3", "payload": "c" * 80},
         ]
-        batches = list(_iter_streaming_batches(rows, max_rows=10, max_bytes=150))
+        # Each row is ~103 JSON bytes + 64-byte insertAll wrapper (~167 bytes).
+        batches = list(_iter_streaming_batches(rows, max_rows=10, max_bytes=220))
         self.assertEqual(len(batches), 3)
         self.assertEqual([b[0]["id"] for b in batches], ["1", "2", "3"])
+
+    def test_float_rounding_is_limited_to_summary_and_scores_int_columns(self):
+        schema = [
+            bigquery.SchemaField("metric_score", "INTEGER"),
+            bigquery.SchemaField("totallatencyms", "INTEGER"),
+            bigquery.SchemaField("score", "INTEGER"),
+            bigquery.SchemaField("nullable_count", "INTEGER"),
+        ]
+        df = pd.DataFrame([
+            {
+                "metric_score": 95.6,
+                "totallatencyms": 12.4,
+                "score": 88.7,
+                "nullable_count": 5,
+            },
+            {
+                "metric_score": 50.0,
+                "totallatencyms": 10.0,
+                "score": 40.0,
+                "nullable_count": None,
+            },
+        ])
+        scores_rows = _dataframe_to_json_rows(df, schema, STORETYPE.SCORES)
+        self.assertEqual(scores_rows[0]["metric_score"], 96)
+        self.assertEqual(scores_rows[0]["totallatencyms"], 12)
+        # Non-allowlisted INTEGER column keeps its fractional float unrounded.
+        self.assertEqual(scores_rows[0]["score"], 88.7)
+        # Nullable pandas int widened to 5.0 converts losslessly to int 5.
+        self.assertEqual(scores_rows[0]["nullable_count"], 5)
+        self.assertIsInstance(scores_rows[0]["nullable_count"], int)
+
+        # Even allowlisted names are NOT rounded outside SUMMARY/SCORES.
+        evals_rows = _dataframe_to_json_rows(df, schema, STORETYPE.EVALS)
+        self.assertEqual(evals_rows[0]["metric_score"], 95.6)
+        self.assertEqual(evals_rows[0]["totallatencyms"], 12.4)
+        self.assertEqual(evals_rows[0]["nullable_count"], 5)
+
+    def test_oversized_single_row_truncates_strings_and_skips_unshrinkable_rows(
+        self,
+    ):
+        schema = [
+            bigquery.SchemaField("id", "STRING"),
+            bigquery.SchemaField("conversation_history", "STRING"),
+            bigquery.SchemaField("extra_log", "STRING"),
+            bigquery.SchemaField("raw_json", "JSON"),
+        ]
+        table_obj = bigquery.Table("test-project.evalbench.results", schema=schema)
+        self.mock_client.get_table.return_value = table_obj
+        self.mock_client.insert_rows_json.return_value = []
+
+        # Row 0: oversized STRING with quotes/emoji -> truncated to fit.
+        # Row 1: oversized JSON (non-STRING) -> must NOT corrupt JSON; skipped.
+        # Row 2: normal row -> still streamed after the skipped row.
+        df = pd.DataFrame([
+            {
+                "id": "r-trunc",
+                "conversation_history": '"🚀' * 200,
+                "extra_log": "y" * 200,
+                "raw_json": '{"ok": 1}',
+            },
+            {
+                "id": "r-skip",
+                "conversation_history": "short",
+                "extra_log": "ok",
+                "raw_json": json.dumps({"blob": "z" * 600}),
+            },
+            {
+                "id": "r-ok",
+                "conversation_history": "hello",
+                "extra_log": "ok",
+                "raw_json": '{"ok": 2}',
+            },
+        ])
+        limit = 420
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", limit):
+            self.reporter.store(df, STORETYPE.EVALS)
+
+        sent_rows = [
+            row
+            for call in self.mock_client.insert_rows_json.call_args_list
+            for row in call.args[1]
+        ]
+        self.assertEqual([r["id"] for r in sent_rows], ["r-trunc", "r-ok"])
+        self.assertLessEqual(_serialized_row_bytes(sent_rows[0]), limit)
+        self.assertTrue(
+            sent_rows[0]["conversation_history"].endswith(_TRUNCATION_SUFFIX)
+        )
+        self.assertEqual(sent_rows[0]["raw_json"], '{"ok": 1}')
+
+        # Direct helper check: tiny limit smaller than suffix skips cleanly.
+        self.assertIsNone(
+            _fit_row_to_limit(
+                {"id": "x", "conversation_history": "a" * 200},
+                frozenset({"id", "conversation_history"}),
+                max_bytes=80,
+                table="p.d.t",
+            )
+        )
+
+        # Skipping row 0 (oversized JSON) must keep pending_positions aligned
+        # when row 1 hits NotFound and is re-coerced against a recreated schema.
+        self.reporter._tables.clear()
+        self.mock_client.reset_mock()
+        old_scores = bigquery.Table(
+            "test-project.evalbench.scores",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField("metric_score", "STRING"),
+                bigquery.SchemaField("raw_json", "JSON"),
+            ],
+        )
+        new_scores = bigquery.Table(
+            "test-project.evalbench.scores",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField("metric_score", "INTEGER"),
+                bigquery.SchemaField("raw_json", "JSON"),
+            ],
+        )
+        self.mock_client.get_table.side_effect = [old_scores, new_scores]
+        self.mock_client.insert_rows_json.side_effect = [
+            NotFound("recreated"),
+            [],
+        ]
+        scores_df = pd.DataFrame([
+            {
+                "id": "s-skip",
+                "metric_score": 10.2,
+                "raw_json": json.dumps({"blob": "z" * 600}),
+            },
+            {
+                "id": "s-keep",
+                "metric_score": 95.6,
+                "raw_json": '{"ok": 1}',
+            },
+        ])
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 300):
+            self.reporter.store(scores_df, STORETYPE.SCORES)
+        retry_rows = self.mock_client.insert_rows_json.call_args_list[1].args[1]
+        self.assertEqual(len(retry_rows), 1)
+        self.assertEqual(retry_rows[0]["id"], "s-keep")
+        self.assertEqual(retry_rows[0]["metric_score"], 96)
+
+    def test_bqstore_imports_without_pandas_gbq_private_module(self):
+        env = dict(os.environ)
+        repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..")
+        )
+        env["PYTHONPATH"] = (
+            os.path.join(repo_root, "evalbench") + os.pathsep + repo_root
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; "
+                "sys.modules['pandas_gbq'] = None; "
+                "sys.modules['pandas_gbq.schema'] = None; "
+                "sys.modules['pandas_gbq.schema.pandas_to_bigquery'] = None; "
+                "import reporting.bqstore",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_empty_input_and_unsupported_store_type_and_helper_guards(self):
         self.reporter.store(None, STORETYPE.CONFIGS)
@@ -627,14 +914,14 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             "test-project.evalbench.scores",
             schema=[
                 bigquery.SchemaField("id", "STRING"),
-                bigquery.SchemaField("score", "STRING"),
+                bigquery.SchemaField("metric_score", "STRING"),
             ],
         )
         new_scores = bigquery.Table(
             "test-project.evalbench.scores",
             schema=[
                 bigquery.SchemaField("id", "STRING"),
-                bigquery.SchemaField("score", "INTEGER"),
+                bigquery.SchemaField("metric_score", "INTEGER"),
             ],
         )
         self.mock_client.get_table.side_effect = [old_scores, new_scores]
@@ -644,19 +931,19 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             [],
         ]
         # Force 2 streaming batches within 1 DataFrame chunk via max_bytes patch.
-        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 40):
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 140):
             self.reporter.store(
                 pd.DataFrame([
-                    {"id": "s1", "score": 95.6},
-                    {"id": "s2", "score": 88.2},
+                    {"id": "s1", "metric_score": 95.6},
+                    {"id": "s2", "metric_score": 88.2},
                 ]),
                 STORETYPE.SCORES,
             )
         self.assertEqual(self.mock_client.insert_rows_json.call_count, 3)
         batch1_retry = self.mock_client.insert_rows_json.call_args_list[1].args[1]
         batch2_rows = self.mock_client.insert_rows_json.call_args_list[2].args[1]
-        self.assertEqual(batch1_retry[0]["score"], 96)
-        self.assertEqual(batch2_rows[0]["score"], 88)
+        self.assertEqual(batch1_retry[0]["metric_score"], 96)
+        self.assertEqual(batch2_rows[0]["metric_score"], 88)
 
 
 if __name__ == "__main__":
