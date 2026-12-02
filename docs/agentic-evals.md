@@ -109,7 +109,7 @@ scorers:
 
 ### Stats across trials
 
-Set [`num_trials`](/docs/configs/run-config.md#num_trials-examples) above 1 in the run config to run each scenario more than one time. The job then also writes one row of stats for each scenario. The `csv` reporter writes the rows to `run_stats.csv`, and the `bigquery` reporter writes them to the `run_stats` table.
+Set [`num_trials`](/docs/configs/run-config.md#num_trials-examples) above 1 in the run config to run each scenario more than one time. The job then also writes one row of stats for each scenario. The `csv` reporter writes the rows to `run_stats.csv`, and the `bigquery` reporter writes them to the `run_stats` table. A reporter with `delegated: true` does not get these rows.
 
 A trial passes if its `goal_completion` score is at or above `pass_threshold`. The default is 100. To change it, set `pass_threshold` on the scorer to a number from 0 to 100:
 
