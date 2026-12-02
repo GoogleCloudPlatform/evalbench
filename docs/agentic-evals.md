@@ -141,7 +141,7 @@ A trial is unscored if it has an agent error in `generated_error` or if the `goa
 
 If a scenario has no scored trial, its `status` is `ERROR` and its other stats are empty. Without the `goal_completion` scorer, the pass stats are empty.
 
-In the `run_stats` table, a character of a column name that is not a letter, a digit, or an underscore becomes an underscore.
+In the `run_stats` table, a character of a column name that is not a letter, a digit, or an underscore becomes an underscore. A name that starts with a digit gets an underscore at the start.
 
 With few trials, the `confidence` is low and the interval is wide. For example, 3 passes in 3 trials give a `confidence` of 0.34 and an interval of 0.44 to 1.
 
