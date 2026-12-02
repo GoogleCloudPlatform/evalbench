@@ -90,6 +90,14 @@ def test_scenario_num_trials_above_run_value_is_capped(make_evaluator, caplog):
     assert "above the run value 2" in caplog.text
 
 
+def test_expected_trials_of_each_scenario(make_evaluator):
+    items = [_item({"scenarios": [
+        {"id": "s1"}, {"id": "once", "num_trials": 1},
+        {"id": "above", "num_trials": 5}]}), _item({"id": "single"})]
+    assert make_evaluator(num_trials=3)._expected_trials(items) == {
+        "s1": 3, "once": 1, "above": 3, "single": 3}
+
+
 def test_item_with_no_scenario_in_trial_is_skipped(make_evaluator):
     item = _item({"scenarios": [{"id": "once", "num_trials": 1}]})
     assert make_evaluator(num_trials=2)._trial_item(item, 1) is None
@@ -276,6 +284,8 @@ def test_failed_reset_stops_the_trials_and_keeps_the_results(
     assert "The reset before trial 2 failed: disk full" in caplog.text
     # The job reports why trials are missing.
     assert "The remaining trials did not run" in evaluator.incomplete_reason
+    # The run stats get the number of trials that the job planned.
+    assert evaluator.expected_trials == {"a": 3}
     # The snapshot is kept under a new name, and the reason has its path.
     (kept,) = [name for name in os.listdir(tmp_path) if name != "fake_home"]
     assert kept.startswith("fake_home_failed_reset_")
@@ -332,10 +342,12 @@ def test_orchestrator_reports_the_incomplete_reason():
     with patch("evaluator.agentorchestrator.AgentEvaluator") as mock_evaluator:
         mock_evaluator.return_value.evaluate.return_value = ([], [])
         mock_evaluator.return_value.incomplete_reason = "The reset failed."
+        mock_evaluator.return_value.expected_trials = {"a": 3}
         orchestrator = AgentOrchestrator({}, [], {})
         orchestrator.evaluate([])
 
     assert orchestrator.incomplete_reason == "The reset failed."
+    assert orchestrator.expected_trials == {"a": 3}
 
 
 @pytest.mark.parametrize("as_dict", [False, True], ids=["path", "prompts_file"])
