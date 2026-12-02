@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.23.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.22.0...v1.23.0) (2026-12-02)
+
+
+### Features
+
+* **agent:** add the suite stats across trials to summary.csv ([#715](https://github.com/GoogleCloudPlatform/evalbench/issues/715)) ([bbc7745](https://github.com/GoogleCloudPlatform/evalbench/commit/bbc7745b739b04dc6e9e7bd3a555768d458d0676))
+* **agent:** store the run stats in BigQuery ([#716](https://github.com/GoogleCloudPlatform/evalbench/issues/716)) ([c2cca07](https://github.com/GoogleCloudPlatform/evalbench/commit/c2cca07e71f2e1ec844ed94cbca20d1472c912b7))
+* **agent:** write run_stats.csv with the stats of each scenario ([#713](https://github.com/GoogleCloudPlatform/evalbench/issues/713)) ([79311db](https://github.com/GoogleCloudPlatform/evalbench/commit/79311db51f6e1993ef09515d5edd8a28bff34f1d))
+
+
+### Bug Fixes
+
+* **container:** harden Kubernetes Job backend and fix [#695](https://github.com/GoogleCloudPlatform/evalbench/issues/695) review follow ups ([a8ebcab](https://github.com/GoogleCloudPlatform/evalbench/commit/a8ebcab9e61adcc45440f4d1d81b7fcc95836026))
+* **container:** harden Kubernetes Job backend and fix [#695](https://github.com/GoogleCloudPlatform/evalbench/issues/695) review follow-ups ([5d1b103](https://github.com/GoogleCloudPlatform/evalbench/commit/5d1b103c079549f231e033df26842893ede356c8))
+* **databases:** add the database identity to the query cache key ([#735](https://github.com/GoogleCloudPlatform/evalbench/issues/735)) ([4743ea0](https://github.com/GoogleCloudPlatform/evalbench/commit/4743ea0e1ffd0f57bf269849968a4fe089404a4c))
+* **viewer:** escape run data in the trends charts ([#742](https://github.com/GoogleCloudPlatform/evalbench/issues/742)) ([3cd0f32](https://github.com/GoogleCloudPlatform/evalbench/commit/3cd0f32128a48de1c57682fbc5420d06dc905e96))
+
 ## [1.22.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.21.0...v1.22.0) (2026-11-23)
 
 
