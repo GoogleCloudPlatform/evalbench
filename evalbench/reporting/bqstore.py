@@ -121,7 +121,7 @@ class BigQueryReporter(Reporter):
             table = self.scores_table
         elif type == STORETYPE.SUMMARY:
             table = self.summary_table
-        self._load(results, table, type)
+        self._load(results, table, label=str(type), store_type=type)
 
     def store_run_stats(self, run_stats):
         # The stats have one column for each metric of the job. A metric
@@ -129,15 +129,16 @@ class BigQueryReporter(Reporter):
         columns = [_column_name(name) for name in run_stats.columns]
         self._load(
             run_stats.set_axis(columns, axis=1), self.run_stats_table,
-            "run stats")
+            label="run stats")
 
-    def _load(self, results, table, type):
+    def _load(self, results, table, label: str, store_type=None):
         """Appends the rows of `results` to `table`.
 
-        `type` is the STORETYPE of the rows, or a name for the log.
+        `label` names the rows in the log. `store_type` is the STORETYPE of
+        the rows, if they have one.
         """
         if results is None or results.empty:
-            logging.info(f"No results to store for {type}")
+            logging.info(f"No results to store for {label}")
             return
 
         dataset = bigquery.Dataset(self.dataset_path)
@@ -146,7 +147,7 @@ class BigQueryReporter(Reporter):
             dataset, exists_ok=True, timeout=30)
         logging.info(
             "Created dataset {}.{} for {}".format(
-                self.client.project, dataset.dataset_id, type
+                self.client.project, dataset.dataset_id, label
             )
         )
         job_config = bigquery.LoadJobConfig()
@@ -166,7 +167,7 @@ class BigQueryReporter(Reporter):
             # into INT64 columns. This happens if BQ autodetected a column as
             # INT64 in a previous run. Casting to string avoids the client-side
             # pyarrow crash and lets BQ handle the conversion.
-            if type in [STORETYPE.SUMMARY, STORETYPE.SCORES]:
+            if store_type in [STORETYPE.SUMMARY, STORETYPE.SCORES]:
                 chunk = chunk.copy()
                 # 1. Identify columns that BQ might have already locked
                 # as INT64 common ones are 'metric_score', etc.
