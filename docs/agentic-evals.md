@@ -109,7 +109,7 @@ scorers:
 
 ### Stats across trials
 
-Set [`num_trials`](/docs/configs/run-config.md#num_trials-examples) above 1 in the run config to run each scenario more than one time. The job then also writes `run_stats.csv`. The file has one row for each scenario. Only the `csv` reporter writes it.
+Set [`num_trials`](/docs/configs/run-config.md#num_trials-examples) above 1 in the run config to run each scenario more than one time. The job then also writes one row of stats for each scenario. The `csv` reporter writes the rows to `run_stats.csv`, and the `bigquery` reporter writes them to the `run_stats` table. A reporter with `delegated: true` does not get these rows.
 
 A trial passes if its `goal_completion` score is at or above `pass_threshold`. The default is 100. To change it, set `pass_threshold` on the scorer to a number from 0 to 100:
 
@@ -141,6 +141,8 @@ A trial is unscored if it has an agent error in `generated_error` or if the `goa
 
 If a scenario has no scored trial, its `status` is `ERROR` and its other stats are empty. Without the `goal_completion` scorer, the pass stats are empty.
 
+In the `run_stats` table, a character of a column name that is not a letter, a digit, or an underscore becomes an underscore. A name that starts with a digit gets an underscore at the start.
+
 With few trials, the `confidence` is low and the interval is wide. For example, 3 passes in 3 trials give a `confidence` of 0.34 and an interval of 0.44 to 1.
 
 The job also adds the stats of the whole suite to `summary.csv`, in these columns. The existing columns do not change.
@@ -153,7 +155,7 @@ The job also adds the stats of the whole suite to `summary.csv`, in these column
 | `flaky_scenarios` | `goal_completion` | Number of flaky scenarios. |
 | `trial_min`, `trial_median`, `trial_max` | Each numeric metric | EvalBench takes the suite average of the metric in each trial. These columns have the min, median, and max of those averages. Only the scenarios with a scored result in every trial count. The columns are empty if the job has results for one trial only. |
 
-The viewer shows these stats for a run with `run_stats.csv`. The Dashboard tab has the section "Stats across trials", with the pass stats of the suite. The Stability tab has one row for each scenario, with the flaky scenarios first. A tooltip on each column header gives the definition of the column. A click on a scenario row opens the result of each trial: the `goal_completion` score, the verdict of the judge on each success criterion or sub-goal, the error of an unscored trial, and a button that opens the conversation of the trial. A run without `run_stats.csv` has no such section and no Stability tab.
+The viewer shows these stats for a run with `run_stats.csv`. The Dashboard tab has the section "Stats across trials", with the pass stats of the suite. The Stability tab has one row for each scenario, with the flaky scenarios first. A tooltip on each column header except Scenario gives the definition of the column. A click on a scenario row opens the result of each trial: the `goal_completion` score, the verdict of the judge on each success criterion or sub-goal, the error of an unscored trial, and a button that opens the conversation of the trial. A run without `run_stats.csv` has no such section and no Stability tab.
 
 ---
 

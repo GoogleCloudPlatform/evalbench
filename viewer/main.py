@@ -2358,7 +2358,7 @@ def render_app_content():
                         clean_summary = re.sub(r"^\s*\*\*General Score:\s*\d+(\.\d+)?[^*]*\*\*\s*", "", state.ai_summary)
                         me.markdown(clean_summary)
 
-                elif state.selected_tab == "Stability":
+                elif selected_tab == "Stability":
 
                     def make_open_conversation(target_idx: int):
                         def handler(e: me.ClickEvent):
@@ -2373,7 +2373,7 @@ def render_app_content():
                         run_dir_path,
                         on_open_conversation=make_open_conversation,
                     )
-                elif state.selected_tab == "Conversations":
+                elif selected_tab == "Conversations":
 
                     def on_prev_conversation(e: me.ClickEvent):
                         s = me.state(State)
@@ -2399,7 +2399,7 @@ def render_app_content():
                         on_next=on_next_conversation,
                         on_select=make_select_conversation,
                     )
-                elif state.selected_tab == "Configs":
+                elif selected_tab == "Configs":
                     config_path = os.path.join(
                         results_dir, state.selected_directory, "configs.csv"
                     )
@@ -2414,7 +2414,7 @@ def render_app_content():
                         me.text(
                             f"configs.csv not found in {state.selected_directory}"
                         )
-                elif state.selected_tab == "Evals":
+                elif selected_tab == "Evals":
                     evals_path = os.path.join(
                         results_dir, state.selected_directory, "evals.csv"
                     )
@@ -2432,7 +2432,7 @@ def render_app_content():
                         me.text(
                             f"evals.csv not found in {state.selected_directory}"
                         )
-                elif state.selected_tab == "Scores":
+                elif selected_tab == "Scores":
                     scores_path = os.path.join(
                         results_dir, state.selected_directory, "scores.csv"
                     )

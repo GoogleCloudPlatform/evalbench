@@ -1,4 +1,4 @@
-"""The stats across trials on the Dashboard tab of the viewer."""
+"""The stats across trials on the Dashboard and Stability tabs of the viewer."""
 
 import os
 import sys
@@ -228,8 +228,7 @@ class TestSuiteStatsComponent(RunStatsTestCase):
 
         for expected in [
             "Stats across trials",
-            "4 scenarios, 3 trials each. "
-            "The Stability tab shows each scenario.",
+            "4 scenarios, 3 trials each. The Stability tab shows each scenario.",
             "Pass rate", "56%", "95% interval: 27% to 81%",
             "Flaky scenarios", "1 of 4", "0.30", "0.13",
         ]:

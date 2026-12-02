@@ -25,6 +25,9 @@ WILSON_Z = 1.96
 _PASS_STATS = (
     "passed_trials", "pass_rate", "flakiness", "flaky", "confidence",
     "interval_low", "interval_high", "score_mean", "score_std")
+# The columns of the stats that hold a number of trials.
+_COUNT_COLUMNS = (
+    "num_trials", "scored_trials", "unscored_trials", "passed_trials")
 # The columns that a multi-trial agent run adds to the summary.
 _SUITE_COLUMNS = (
     "pass_rate", "interval_low", "interval_high", "flakiness", "confidence",
@@ -269,9 +272,12 @@ def compute_run_stats(
         for scenario_id, count in expected.items()
         if scenario_id not in with_rows]
     stats = pd.DataFrame(rows)
-    # These types keep an integer or a boolean next to an empty value.
-    stats["passed_trials"] = stats["passed_trials"].astype("Int64")
-    stats["flaky"] = stats["flaky"].astype("boolean")
+    # Each column has one type in every job, also if it has no value. A
+    # BigQuery table needs this.
+    types = {"scenario_id": "string", "status": "string", "flaky": "boolean",
+             **dict.fromkeys(_COUNT_COLUMNS, "Int64")}
+    types.update(dict.fromkeys(stats.columns.difference(types), "float64"))
+    stats = stats.astype(types)
     stats["job_id"] = job_id
     stats["run_time"] = run_time
     return stats

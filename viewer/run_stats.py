@@ -42,7 +42,7 @@ _STATUS_COLORS = {"PASS": _GREEN, "FAIL": _RED, "ERROR": _GREY}
 # The flaky scenarios come first, then these statuses in this order.
 _STATUS_ORDER = {"FAIL": 1, "ERROR": 2, "PASS": 3}
 _EMPTY = "–"
-# The Dashboard tab has the stats of the suite only.
+# The hint on the Dashboard tab, which has only the stats of the suite.
 _STABILITY_HINT = "The Stability tab shows each scenario."
 
 _GRID = "minmax(180px, 2fr) 90px minmax(190px, 1.5fr) 90px 120px 100px 110px"
@@ -55,8 +55,8 @@ _COLUMNS = (
      "unscored."),
     ("Trials passed",
      "Passed trials out of scored trials. An unscored trial has an agent "
-     "error or a scorer error. It does not count as a pass or as a "
-     "failure."),
+     "error or a scorer error, or it did not run. It does not count as a "
+     "pass or as a failure."),
     ("Pass rate", "Passed trials divided by scored trials."),
     ("95% interval",
      "The Wilson interval. It is the range that holds the true pass rate "
@@ -341,8 +341,7 @@ def _trials_cell(row: dict) -> None:
 def _column_header(label: str, tip: str) -> None:
     """Draws the header of a column.
 
-    A column with a tooltip text gets an info icon. The tooltip opens when
-    the pointer is on the label or on the icon.
+    A column with a tooltip text gets an info icon.
     """
     style = me.Style(font_size="12px", font_weight="600", color=_MUTED)
     if not tip:
