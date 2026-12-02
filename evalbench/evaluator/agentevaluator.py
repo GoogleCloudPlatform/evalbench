@@ -85,6 +85,10 @@ class AgentEvaluator:
             self.config.get("num_trials", 1), "the run config")
         # Set if the job stops before all trials ran.
         self.incomplete_reason: str | None = None
+        # The number of trials that each scenario id must run in. It is set
+        # for a job with more than one trial. The run stats use it to find
+        # the trials that did not run.
+        self.expected_trials: Dict[str, int] = {}
 
     def evaluate(
         self,
@@ -130,6 +134,7 @@ class AgentEvaluator:
             # after the first, so a trial does not see the files of an
             # earlier one.
             if self.num_trials > 1:
+                self.expected_trials = self._expected_trials(dataset)
                 snapshot = TrialSnapshot(
                     getattr(self.generator, "fake_home", None),
                     self._work_dirs_to_reset(dataset))
@@ -196,6 +201,16 @@ class AgentEvaluator:
                     check_resettable(scenario["id"], work_dir, protected)
                     work_dirs.append(work_dir)
         return work_dirs
+
+    def _expected_trials(self, dataset: List[Any]) -> Dict[str, int]:
+        """Returns the number of trials that each scenario id must run in."""
+        expected = {}
+        for item in dataset:
+            eval_set = json.loads(item.payload)
+            for scenario in eval_set.get("scenarios", [eval_set]):
+                expected[scenario["id"]] = min(
+                    self._scenario_num_trials(scenario), self.num_trials)
+        return expected
 
     def _scenario_num_trials(self, scenario: Dict[str, Any]) -> int:
         """Returns the scenario's own num_trials, or the run value if it has none."""
