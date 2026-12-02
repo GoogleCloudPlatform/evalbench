@@ -16,6 +16,8 @@ from google.cloud import bigquery
 from google.cloud.bigquery import retry as bq_retry
 import pandas as pd
 from reporting.report import Reporter, STORETYPE
+from reporting.runstats import _SUITE_COLUMNS
+import requests
 from util.gcp import get_gcp_project
 
 try:
@@ -34,11 +36,30 @@ _MAX_STREAMING_REQUEST_BYTES = 8 * 1024 * 1024
 _INSERT_ROW_WRAPPER_OVERHEAD_BYTES = 64
 _TRUNCATION_SUFFIX = "... [truncated for BigQuery streaming size limit]"
 _MAX_SCHEMA_UPDATE_RETRIES = 5
+# Per-attempt HTTP request timeout passed to insert_rows_json() so stalled
+# sockets time out into retry instead of hanging indefinitely.
+_STREAMING_REQUEST_TIMEOUT_SECONDS = 30.0
+
+
+def _should_retry_streaming_transport(exc: Exception) -> bool:
+    """Delegates to BigQuery's retry predicate while never retrying SSLError.
+
+    Older google-cloud-bigquery releases (including 3.40.1) match SSLError via
+    its requests.exceptions.ConnectionError base class, even though
+    insert_rows_json treats SSLError as a non-retryable request failure.
+    """
+    if isinstance(exc, requests.exceptions.SSLError):
+        return False
+    return bq_retry.DEFAULT_RETRY._predicate(exc)
+
+
 # Delegate HTTP/transport retries to google-cloud-bigquery's built-in retry
 # policy (covers rateLimitExceeded including 403, backendError, internalError,
 # badGateway, 429/500/502/503, requests/TransportError, excluding SSLError),
 # bounded to 120s so outer schema-lag retries never stack multiple 600s waits.
-_STREAMING_TRANSPORT_RETRY = bq_retry.DEFAULT_RETRY.with_deadline(120.0)
+_STREAMING_TRANSPORT_RETRY = bq_retry.DEFAULT_RETRY.with_predicate(
+    _should_retry_streaming_transport
+).with_deadline(120.0)
 # BigQuery insertAll metadata cache can lag after create_table or update_table;
 # total backoff budget is 120s (2 + 4 + 8 + 16 + 30 + 30 + 30).
 _STREAMING_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30)
@@ -53,6 +74,7 @@ _SUMMARY_AND_SCORES_INT_COLS = frozenset({
 _SUMMARY_AND_SCORES_INT_COLS_LOWER = frozenset(
     col.lower() for col in _SUMMARY_AND_SCORES_INT_COLS
 )
+_SUITE_COLUMNS_LOWER = frozenset(col.lower() for col in _SUITE_COLUMNS)
 _TRANSIENT_ROW_ERROR_REASONS = frozenset({
     "backendError",
     "internalError",
@@ -105,6 +127,16 @@ ORDER BY date_of_eval DESC;
 """
 
 
+def _column_name(name) -> str:
+    """Returns `name` as a column name that BigQuery accepts.
+
+    A column name has only letters, digits, and underscores, and it does not
+    start with a digit.
+    """
+    name = re.sub(r"[^A-Za-z0-9_]", "_", str(name))
+    return f"_{name}" if name[:1].isdigit() else name
+
+
 def _split_dataframe(df: pd.DataFrame, chunk_size: int) -> Iterator[pd.DataFrame]:
     """Splits a pandas DataFrame into chunks of a specified size."""
     num_chunks = len(df) // chunk_size + (len(df) % chunk_size > 0)
@@ -115,7 +147,7 @@ def _split_dataframe(df: pd.DataFrame, chunk_size: int) -> Iterator[pd.DataFrame
 
 
 def _infer_schema(
-    df: pd.DataFrame, store_type: STORETYPE
+    df: pd.DataFrame, store_type: STORETYPE | None = None
 ) -> list[bigquery.SchemaField]:
     """Infers BigQuery SchemaFields via pandas-gbq with EvalBench overrides."""
     # Lazy import so importing reporting.bqstore (via reporting/__init__.py on
@@ -142,9 +174,14 @@ def _infer_schema(
     if store_type in (STORETYPE.SUMMARY, STORETYPE.SCORES):
         # Preserve legacy bqstore behavior: non-int float columns in SUMMARY /
         # SCORES are stored as STRING to avoid int/float schema lock conflicts.
+        # Multi-trial suite stats stay floats so BigQuery SQL can aggregate them.
         fields = [
             bigquery.SchemaField(f.name, "STRING")
-            if f.mode != "REPEATED" and f.field_type.upper() in ("FLOAT", "FLOAT64")
+            if (
+                f.mode != "REPEATED"
+                and f.field_type.upper() in ("FLOAT", "FLOAT64")
+                and f.name.lower() not in _SUITE_COLUMNS_LOWER
+            )
             else f
             for f in fields
         ]
@@ -344,7 +381,12 @@ def _fit_row_to_limit(
         truncated_cols.append(col)
         current_bytes = _serialized_row_bytes(truncated)
 
-    row_ident = row.get("id") or row.get("eval_id") or row.get("job_id")
+    row_ident = (
+        row.get("id")
+        or row.get("eval_id")
+        or row.get("scenario_id")
+        or row.get("job_id")
+    )
     if current_bytes > max_bytes:
         logging.error(
             "Skipping oversized BigQuery streaming row for %s "
@@ -377,6 +419,7 @@ def _fit_rows_with_positions(
     max_bytes: int,
     table: str,
     row_ids: Sequence[str] | None = None,
+    skipped_rows: list[str] | None = None,
 ) -> tuple[list[int], list[dict[str, Any]], list[str]]:
     """Applies `_fit_row_to_limit` while keeping positions and row_ids aligned."""
     string_cols = _string_column_names(schema)
@@ -386,6 +429,17 @@ def _fit_rows_with_positions(
     for idx, (pos, row) in enumerate(zip(positions, rows)):
         fitted = _fit_row_to_limit(row, string_cols, max_bytes, table)
         if fitted is None:
+            if skipped_rows is not None:
+                row_ident = (
+                    row.get("id")
+                    or row.get("eval_id")
+                    or row.get("scenario_id")
+                    or row.get("job_id")
+                    or f"pos={pos}"
+                )
+                skipped_rows.append(
+                    f"{row_ident} ({_serialized_row_bytes(row)} bytes)"
+                )
             continue
         kept_positions.append(pos)
         kept_rows.append(fitted)
@@ -529,6 +583,7 @@ class BigQueryReporter(Reporter):
         self.results_table = "{}.results".format(self.dataset_path)
         self.scores_table = "{}.scores".format(self.dataset_path)
         self.summary_table = "{}.summary".format(self.dataset_path)
+        self.run_stats_table = "{}.run_stats".format(self.dataset_path)
 
         # Make chunk size configurable, defaulting to 500
         self.chunk_size = int(reporting_config.get(
@@ -545,7 +600,10 @@ class BigQueryReporter(Reporter):
         self._dataset_ensured = True
 
     def _ensure_table_and_schema(
-        self, table_id: str, df: pd.DataFrame, store_type: STORETYPE
+        self,
+        table_id: str,
+        df: pd.DataFrame,
+        store_type: STORETYPE | None = None,
     ) -> bigquery.Table:
         """Ensures `table_id` exists and includes any new columns in `df`."""
         table_obj = self._tables.get(table_id)
@@ -605,13 +663,14 @@ class BigQueryReporter(Reporter):
         self,
         table_id: str,
         results: pd.DataFrame,
-        store_type: STORETYPE,
+        store_type: STORETYPE | None,
         current_schema: list[bigquery.SchemaField],
         chunk: pd.DataFrame,
         pending_positions: list[int],
         pending_rows: list[dict[str, Any]],
         pending_row_ids: list[str],
         max_bytes: int,
+        skipped_rows: list[str],
     ) -> tuple[
         list[bigquery.SchemaField],
         list[int],
@@ -635,6 +694,7 @@ class BigQueryReporter(Reporter):
                     max_bytes,
                     table_id,
                     row_ids=pending_row_ids,
+                    skipped_rows=skipped_rows,
                 )
             )
         return current_schema, pending_positions, pending_rows, pending_row_ids
@@ -643,28 +703,58 @@ class BigQueryReporter(Reporter):
         if results is None or results.empty:
             logging.info(f"No results to store for {type}")
             return
+        table = self._resolve_table_id(type)
+        self._stream(results, table, label=str(type), store_type=type)
+
+    def store_run_stats(self, run_stats):
+        if run_stats is None or run_stats.empty:
+            logging.info("No results to store for run stats")
+            return
+        # The stats have one column for each metric of the job. A metric
+        # name is not always a valid BigQuery column name.
+        columns = [_column_name(name) for name in run_stats.columns]
+        self._stream(
+            run_stats.set_axis(columns, axis=1),
+            self.run_stats_table,
+            label="run stats",
+        )
+
+    def _stream(
+        self,
+        results: pd.DataFrame,
+        table: str,
+        label: str,
+        store_type: STORETYPE | None = None,
+    ) -> None:
+        """Streams `results` rows into `table` via tabledata.insertAll."""
+        if results is None or results.empty:
+            logging.info(f"No results to store for {label}")
+            return
 
         self._ensure_dataset()
-        table = self._resolve_table_id(type)
 
         # Use BigQuery streaming inserts (tabledata.insertAll) instead of per-eval
         # load jobs so high-concurrency CI suites never exhaust BigQuery's hard
         # 1,500 load_job_per_table.long daily limit.
         max_bytes = _MAX_STREAMING_REQUEST_BYTES
         max_attempts = len(_STREAMING_RETRY_DELAYS) + 1
+        skipped_rows: list[str] = []
 
-        table_obj = self._ensure_table_and_schema(table, results, type)
+        table_obj = self._ensure_table_and_schema(table, results, store_type)
         current_schema = list(table_obj.schema)
 
         for chunk in _split_dataframe(results, self.chunk_size):
             chunk_schema = current_schema
-            raw_json_rows = _dataframe_to_json_rows(chunk, chunk_schema, type)
+            raw_json_rows = _dataframe_to_json_rows(
+                chunk, chunk_schema, store_type
+            )
             fitted_positions, fitted_rows, _ = _fit_rows_with_positions(
                 range(len(raw_json_rows)),
                 raw_json_rows,
                 chunk_schema,
                 max_bytes,
                 table,
+                skipped_rows=skipped_rows,
             )
             chunk_offset = 0
 
@@ -678,7 +768,9 @@ class BigQueryReporter(Reporter):
                 chunk_offset += batch_len
                 if current_schema != chunk_schema:
                     recoerced = _dataframe_to_json_rows(
-                        chunk.iloc[pending_positions], current_schema, type
+                        chunk.iloc[pending_positions],
+                        current_schema,
+                        store_type,
                     )
                     pending_positions, pending_rows, _ = (
                         _fit_rows_with_positions(
@@ -687,6 +779,7 @@ class BigQueryReporter(Reporter):
                             current_schema,
                             max_bytes,
                             table,
+                            skipped_rows=skipped_rows,
                         )
                     )
                     if not pending_rows:
@@ -702,6 +795,7 @@ class BigQueryReporter(Reporter):
                             pending_rows,
                             row_ids=pending_row_ids,
                             retry=_STREAMING_TRANSPORT_RETRY,
+                            timeout=_STREAMING_REQUEST_TIMEOUT_SECONDS,
                         )
                         if not errors:
                             break
@@ -735,13 +829,14 @@ class BigQueryReporter(Reporter):
                                 ) = self._refresh_schema(
                                     table,
                                     results,
-                                    type,
+                                    store_type,
                                     current_schema,
                                     chunk,
                                     pending_positions,
                                     pending_rows,
                                     pending_row_ids,
                                     max_bytes,
+                                    skipped_rows,
                                 )
                                 if not pending_rows:
                                     break
@@ -786,13 +881,14 @@ class BigQueryReporter(Reporter):
                         ) = self._refresh_schema(
                             table,
                             results,
-                            type,
+                            store_type,
                             current_schema,
                             chunk,
                             pending_positions,
                             pending_rows,
                             pending_row_ids,
                             max_bytes,
+                            skipped_rows,
                         )
                         if not pending_rows:
                             break
@@ -803,6 +899,14 @@ class BigQueryReporter(Reporter):
                             f"(Attempt {attempt + 1}/{max_attempts})"
                         )
                         time.sleep(delay)
+
+        if skipped_rows:
+            raise RuntimeError(
+                f"BigQuery streaming insert into {table} skipped "
+                f"{len(skipped_rows)} oversized row(s) exceeding {max_bytes} "
+                f"bytes after truncating STRING columns (all other rows were "
+                f"written): {skipped_rows[:3]}"
+            )
 
     def print_dashboard_links(self):
         report_date = self.run_time.strftime("%Y-%m-%d")

@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 from reporting.bqstore import (
     BigQueryReporter,
+    _STREAMING_REQUEST_TIMEOUT_SECONDS,
     _STREAMING_RETRY_DELAYS,
     _STREAMING_TRANSPORT_RETRY,
     _TRUNCATION_SUFFIX,
@@ -252,6 +253,12 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             self.assertFalse(
                 predicate(non_retryable), f"expected non-retryable: {non_retryable!r}"
             )
+        # Ensure SSLError stays non-retryable even on google-cloud-bigquery 3.40.1
+        # where DEFAULT_RETRY._predicate returns True (SSLError subclasses ConnectionError).
+        with patch.object(
+            bigquery.retry.DEFAULT_RETRY, "_predicate", return_value=True
+        ):
+            self.assertFalse(predicate(requests.exceptions.SSLError("ssl")))
 
         table_obj = bigquery.Table(
             "test-project.evalbench.configs",
@@ -275,6 +282,10 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertIs(
             self.mock_client.insert_rows_json.call_args.kwargs["retry"],
             _STREAMING_TRANSPORT_RETRY,
+        )
+        self.assertEqual(
+            self.mock_client.insert_rows_json.call_args.kwargs["timeout"],
+            _STREAMING_REQUEST_TIMEOUT_SECONDS,
         )
         self.assertEqual(mock_sleep.call_count, 1)
 
@@ -741,8 +752,16 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             },
         ])
         limit = 420
+        # Truncatable STRING row alone succeeds without raising.
         with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", limit):
-            self.reporter.store(df, STORETYPE.EVALS)
+            self.reporter.store(df.iloc[[0]], STORETYPE.EVALS)
+        self.mock_client.insert_rows_json.reset_mock()
+
+        # With an unshrinkable JSON row present, valid sibling rows are still
+        # streamed and store() raises RuntimeError listing the skipped row.
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", limit):
+            with self.assertRaisesRegex(RuntimeError, "r-skip"):
+                self.reporter.store(df, STORETYPE.EVALS)
 
         sent_rows = [
             row
@@ -804,11 +823,117 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             },
         ])
         with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 300):
-            self.reporter.store(scores_df, STORETYPE.SCORES)
+            with self.assertRaisesRegex(RuntimeError, "s-skip"):
+                self.reporter.store(scores_df, STORETYPE.SCORES)
         retry_rows = self.mock_client.insert_rows_json.call_args_list[1].args[1]
         self.assertEqual(len(retry_rows), 1)
         self.assertEqual(retry_rows[0]["id"], "s-keep")
         self.assertEqual(retry_rows[0]["metric_score"], 96)
+
+    def test_store_writes_each_type_to_its_table(self):
+        self.mock_client.insert_rows_json.return_value = []
+        for store_type, table_name in (
+            (STORETYPE.CONFIGS, "configs"),
+            (STORETYPE.EVALS, "results"),
+            (STORETYPE.SCORES, "scores"),
+            (STORETYPE.SUMMARY, "summary"),
+        ):
+            self.mock_client.get_table.return_value = bigquery.Table(
+                f"test-project.evalbench.{table_name}",
+                schema=[bigquery.SchemaField("job_id", "STRING")],
+            )
+            self.mock_client.insert_rows_json.reset_mock()
+            self.reporter.store(pd.DataFrame([{"job_id": "job-1"}]), store_type)
+            self.mock_client.insert_rows_json.assert_called_once()
+            self.assertEqual(
+                self.mock_client.insert_rows_json.call_args.args[0],
+                f"test-project.evalbench.{table_name}",
+            )
+
+    def test_suite_stats_of_the_summary_stay_numbers(self):
+        self.mock_client.get_table.side_effect = NotFound("missing")
+        self.mock_client.create_table.side_effect = (
+            lambda table_arg, exists_ok=False: table_arg
+        )
+        self.mock_client.insert_rows_json.return_value = []
+
+        summary_df = pd.DataFrame([
+            {
+                "metric_name": "goal_completion",
+                "metric_score": 50.0,
+                "pass_rate": 0.5,
+                "interval_low": 0.0945,
+                "flaky_scenarios": 1,
+                "trial_median": float("nan"),
+                "legacy_ratio": 0.25,
+            },
+            {
+                "metric_name": "turn_count",
+                "metric_score": 3.0,
+                "pass_rate": float("nan"),
+                "interval_low": float("nan"),
+                "flaky_scenarios": None,
+                "trial_median": 3.0,
+                "legacy_ratio": 0.75,
+            },
+        ]).astype({"flaky_scenarios": "Int64"})
+
+        self.reporter.store(summary_df, STORETYPE.SUMMARY)
+        created_table = self.mock_client.create_table.call_args.args[0]
+        schema_types = {f.name: f.field_type for f in created_table.schema}
+        for column in ("pass_rate", "interval_low", "trial_median"):
+            self.assertIn(schema_types[column], ("FLOAT", "FLOAT64"))
+        self.assertIn(schema_types["flaky_scenarios"], ("INTEGER", "INT64"))
+        self.assertIn(schema_types["metric_score"], ("INTEGER", "INT64"))
+        self.assertEqual(schema_types["legacy_ratio"], "STRING")
+
+        rows = self.mock_client.insert_rows_json.call_args.args[1]
+        self.assertEqual(rows[0]["pass_rate"], 0.5)
+        self.assertEqual(rows[0]["flaky_scenarios"], 1)
+        self.assertEqual(rows[0]["metric_score"], 50)
+        self.assertEqual(rows[0]["legacy_ratio"], "0.25")
+        self.assertEqual(rows[1]["trial_median"], 3.0)
+
+    def test_run_stats_go_to_the_run_stats_table_with_valid_column_names(self):
+        self.mock_client.get_table.side_effect = NotFound("missing")
+        self.mock_client.create_table.side_effect = (
+            lambda table_arg, exists_ok=False: table_arg
+        )
+        self.mock_client.insert_rows_json.return_value = []
+
+        self.reporter.store_run_stats(pd.DataFrame([
+            {
+                "scenario_id": "s1",
+                "pass_rate": 0.5,
+                "my-scorer.v2_pass_rate": 1.0,
+                "3p_latency_max": 2.0,
+            }
+        ]))
+        created_table = self.mock_client.create_table.call_args.args[0]
+        self.assertEqual(
+            [f.name for f in created_table.schema],
+            ["scenario_id", "pass_rate", "my_scorer_v2_pass_rate", "_3p_latency_max"],
+        )
+        schema_types = {f.name: f.field_type for f in created_table.schema}
+        self.assertIn(schema_types["pass_rate"], ("FLOAT", "FLOAT64"))
+
+        table, rows = self.mock_client.insert_rows_json.call_args.args
+        self.assertEqual(table, "test-project.evalbench.run_stats")
+        self.assertEqual(
+            rows,
+            [{
+                "scenario_id": "s1",
+                "pass_rate": 0.5,
+                "my_scorer_v2_pass_rate": 1.0,
+                "_3p_latency_max": 2.0,
+            }],
+        )
+
+    def test_empty_run_stats_are_not_loaded(self):
+        self.reporter.store_run_stats(pd.DataFrame())
+        self.reporter.store_run_stats(None)
+        self.mock_client.create_dataset.assert_not_called()
+        self.mock_client.insert_rows_json.assert_not_called()
 
     def test_bqstore_imports_without_pandas_gbq_private_module(self):
         env = dict(os.environ)
