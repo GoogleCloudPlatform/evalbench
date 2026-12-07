@@ -39,7 +39,7 @@ def _unique_column_names(columns: list) -> list:
 
 
 def _contained_path(base: str, name: str) -> Optional[str]:
-    """Returns base/name, or None if the path is outside base.
+    """Returns the resolved path of base/name, or None if it is outside base.
 
     Same check as util.safepath.contained_path, kept here because this
     script runs standalone with pandas as its only dependency.
@@ -53,7 +53,7 @@ def _contained_path(base: str, name: str) -> Optional[str]:
         or os.path.commonpath([real_base, real_path]) != real_base
     ):
         return None
-    return os.path.join(base, name)
+    return real_path
 
 
 def get_sqlite_ground_truth(

@@ -4,9 +4,12 @@ import os
 
 
 def contained_path(base: str, name: str) -> str:
-    """Returns base/name. Raises ValueError if the path is outside base.
+    """Returns the resolved path of base/name.
 
-    realpath resolves "../" and symlinks before the containment check.
+    Raises ValueError if the path is outside base. realpath resolves "../"
+    and symlinks before the containment check. The result is the resolved
+    path, so a caller cannot make a directory outside base with a name such
+    as "sub/../../other/../base/a.txt".
     """
     if (
         not isinstance(name, str)
@@ -22,4 +25,4 @@ def contained_path(base: str, name: str) -> str:
         or os.path.commonpath([real_base, real_path]) != real_base
     ):
         raise ValueError(f"File name is outside {base!r}: {name!r}")
-    return os.path.join(base, name)
+    return real_path

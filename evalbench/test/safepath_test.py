@@ -31,10 +31,17 @@ class _TempDirTestCase(unittest.TestCase):
 
 class ContainedPathTest(_TempDirTestCase):
 
-    def test_returns_the_joined_path(self):
-        for name in ("a.txt", "sub/a.txt", "sub/../a.txt"):
+    def test_returns_the_resolved_path(self):
+        base = os.path.realpath(self.base)
+        expected = {
+            "a.txt": "a.txt",
+            "sub/a.txt": "sub/a.txt",
+            "sub/../a.txt": "a.txt",
+            "sub/../../outside_new/../base/a.txt": "a.txt",
+        }
+        for name, resolved in expected.items():
             self.assertEqual(
-                contained_path(self.base, name), os.path.join(self.base, name))
+                contained_path(self.base, name), os.path.join(base, resolved))
 
     def test_rejects_names_that_leave_the_base(self):
         names = [
@@ -86,6 +93,17 @@ class ContainerEnvFilesTest(_TempDirTestCase):
         with open(os.path.join(self.env_dir, "env", "new.py")) as f:
             self.assertEqual(f.read(), "new")
 
+    def test_materialize_makes_no_directory_outside_the_env_files_directory(self):
+        # The name resolves to env_files/a.txt, but it goes through a
+        # directory outside env_files.
+        name = "sub/../../outside_new/../env_files/a.txt"
+
+        case_runner._materialize_env_files(
+            SimpleNamespace(env_files={name: "x"}), self.base)
+
+        self.assertEqual(sorted(os.listdir(self.base)), ["env_files"])
+        self.assertTrue(os.path.isfile(os.path.join(self.env_dir, "a.txt")))
+
 
 class SqliteDatabaseNameTest(_TempDirTestCase):
 
@@ -119,6 +137,15 @@ class SqliteDatabaseNameTest(_TempDirTestCase):
                 db.create_tmp_database(name)
 
         self.assertEqual(self._files_outside(), [])
+
+    def test_connection_makes_no_directory_outside_the_database_path(self):
+        # The name resolves to base/good.sqlite, but it goes through a
+        # directory outside the database path.
+        with self._db("sub/../../outside_new/../base/good").engine.connect():
+            pass
+
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["base", "outside"])
+        self.assertEqual(os.listdir(self.base), ["good.sqlite"])
 
     def test_ground_truth_skips_a_database_outside_the_directory(self):
         path = os.path.join(self.outside, "other.sqlite")
