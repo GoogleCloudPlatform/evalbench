@@ -20,20 +20,22 @@ PROXY_QUEUES = {}
 
 
 class GrpcProxyModel(QueryGenerator):
-    def __init__(self, config):
+    def __init__(self, config, session_id=None):
         super().__init__(config)
         self.name = "grpc_proxy"
-        # The Interact handler puts the session ID into the config.
-        self.session_id = config.get("session_id")
+        # Server code gives the session ID. A client can upload the model
+        # config, so a "session_id" key in the config has no effect.
+        self.session_id = session_id
 
     def _session_queues(self):
         """Returns the queues of the session that owns this request.
 
         Concurrent sessions must not share queues. A model that has no
-        session ID uses the RPC ID of the caller. There is no fallback to a
-        different session: that session can be the session of another client.
+        session ID uses the RPC ID of the caller. A caller that has no RPC
+        ID gets no session. There is no fallback to a different session:
+        that session can be the session of another client.
         """
-        session_id = self.session_id or rpc_id_var.get()
+        session_id = self.session_id or rpc_id_var.get(None)
         queues = PROXY_QUEUES.get(session_id)
         if queues is None:
             raise RuntimeError(
