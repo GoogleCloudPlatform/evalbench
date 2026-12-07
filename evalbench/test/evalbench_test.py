@@ -134,7 +134,7 @@ class TestEvalbench(unittest.TestCase):
         success = evalbench_eval("fake_config.yaml")
 
         self.assertTrue(success)
-        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown")
+        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown", timeout_seconds=None)
 
     @patch('evalbench.evalbench.run_script')
     @patch('os.path.exists')
@@ -162,7 +162,7 @@ class TestEvalbench(unittest.TestCase):
         success = evalbench_eval("fake_config.yaml")
 
         self.assertFalse(success)
-        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown")
+        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown", timeout_seconds=None)
 
 
 class BigQueryReporter(MagicMock):

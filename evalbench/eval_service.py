@@ -9,6 +9,7 @@ from typing import AsyncGenerator
 from absl import logging
 from typing import Awaitable, Callable, Optional
 import contextvars
+import functools
 import yaml
 import grpc
 import pathlib
@@ -23,6 +24,7 @@ import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import update_google3_relative_paths, set_session_configs, config_to_df
 from util.config import with_agent_version
+from util.config import get_script_timeout
 from util import get_SessionManager
 from util.scriptrunner import run_script
 import sys
@@ -57,6 +59,10 @@ from util import get_SessionManager
 
 SESSIONMANAGER = get_SessionManager()
 
+# The time limit of a set-up or tear-down script if the run config has no
+# `script_timeout`.
+DEFAULT_SCRIPT_TIMEOUT_SECONDS = 3600.0
+
 
 class EmptyEvalResultError(Exception):
     """Raised when an Eval run produces no result rows — a client/config issue,
@@ -64,16 +70,20 @@ class EmptyEvalResultError(Exception):
 
 
 async def _run_script_off_loop(
-    script_path: str, session_dir: str, label: str
+    script_path: str, session_dir: str, label: str, timeout_seconds: float
 ) -> int:
     """Runs a set-up or tear-down script on the evaluation thread pool.
 
     run_script blocks until the script exits. A direct call from an RPC
     handler stops the event loop, and every other RPC of the server waits.
+
+    If the RPC is cancelled, the script continues in its thread. The timeout
+    is the limit of that time.
     """
     ctx = contextvars.copy_context()
-    return await get_eval_executor().run(
-        ctx.run, run_script, script_path, session_dir, label)
+    return await get_eval_executor().run(ctx.run, functools.partial(
+        run_script, script_path, session_dir, label,
+        timeout_seconds=timeout_seconds))
 
 
 def _abort_handler(
@@ -229,6 +239,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             config["session_id"] = session_id
             session_dir = os.path.join(SESSION_RESOURCES_PATH, session_id)
+            script_timeout = get_script_timeout(
+                config, DEFAULT_SCRIPT_TIMEOUT_SECONDS)
 
             set_up_script = config.get("set_up_script")
             if set_up_script:
@@ -236,7 +248,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
                     await _run_script_off_loop(
-                        set_up_script, session_dir, "setup")
+                        set_up_script, session_dir, "setup", script_timeout)
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
@@ -313,7 +325,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     logging.info(
                         f"Eval: Executing tear_down_script '{tear_down_script}'")
                     await _run_script_off_loop(
-                        tear_down_script, session_dir, "teardown")
+                        tear_down_script, session_dir, "teardown",
+                        script_timeout)
                 else:
                     logging.error(
                         f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
