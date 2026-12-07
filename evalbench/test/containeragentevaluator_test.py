@@ -1,10 +1,12 @@
 import asyncio
+import contextvars
 import datetime
 import json
 import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -18,7 +20,10 @@ from container.backend import (
 from container.config import ContainerizationConfig, WorkerPool
 from container.pool_router import SlotWaitCancelled, reset_shared_slots
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
-from evaluator.containeragentevaluator import ContainerAgentEvaluator
+from evaluator.containeragentevaluator import (
+    ContainerAgentEvaluator,
+    reset_dispatch_executor,
+)
 
 
 class FakeBackend(ContainerBackend):
@@ -127,10 +132,11 @@ class BlockingBackend(FakeBackend):
 class _EvaluatorTestBase(unittest.TestCase):
 
     def setUp(self):
-        # Pool slots are process-wide, so a budget taken by one test would
-        # otherwise carry into the next and block it.
+        # Pool slots and the shared dispatch pool are process-wide.
         reset_shared_slots()
+        reset_dispatch_executor()
         self.addCleanup(reset_shared_slots)
+        self.addCleanup(reset_dispatch_executor)
 
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -577,11 +583,163 @@ class TestProductionBehaviour(_EvaluatorTestBase):
         }
         self.assertEqual(levels, {"a": "WARNING", "b": "ERROR"})
 
-    def test_an_interrupt_stops_the_running_case_and_submits_no_more(self):
-        # Ctrl-C on a run from the command line. Without the cancel, the run
-        # goes on until every case has run to its end.
+    def test_pre_cancelled_run_skips_prepare_backend_and_dispatch(self):
+        # An RPC cancelled while queued in the executor must not call
+        # backend.prepare(), create a shared backend, or submit any case.
+        from container.cancellation import new_rpc_token
+
+        def run():
+            new_rpc_token().set()
+            evaluator = ContainerAgentEvaluator(
+                self.config, self.containerization)
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.acquire_shared_backend",
+            ) as acquire, unittest.mock.patch(
+                "evaluator.containeragentevaluator._get_dispatch_executor",
+            ) as get_exec:
+                outputs, scores = evaluator.evaluate(
+                    self._dataset(["a", "b"]), "job", _now())
+            return outputs, scores, acquire, get_exec
+
+        outputs, scores, acquire, get_exec = (
+            contextvars.copy_context().run(run))
+        acquire.assert_not_called()
+        get_exec.assert_not_called()
+        self.assertEqual(scores, [])
+        self.assertEqual([o["eval_id"] for o in outputs], ["a", "b"])
+        self.assertTrue(
+            all(o["failure_category"] == "cancelled" for o in outputs))
+
+    def test_single_case_runs_directly_without_dispatch_executor(self):
+        caller_thread = threading.get_ident()
+        submit_threads = []
+
+        class RecordingThreadBackend(FakeBackend):
+            def submit(self, spec, pool, deadline_seconds, config=None):
+                submit_threads.append(threading.get_ident())
+                return super().submit(
+                    spec, pool, deadline_seconds, config=config)
+
+        backend = RecordingThreadBackend(self.containerization)
+        evaluator, _ = self._evaluator(backend)
+        with unittest.mock.patch(
+            "evaluator.containeragentevaluator._get_dispatch_executor",
+        ) as get_exec:
+            outputs, scores = evaluator.evaluate(
+                self._dataset(["only"]), "job", _now())
+        get_exec.assert_not_called()
+        self.assertEqual(submit_threads, [caller_thread])
+        self.assertEqual([o["eval_id"] for o in outputs], ["only"])
+        self.assertEqual([s["id"] for s in scores], ["only"])
+
+    def test_concurrent_multi_case_runs_share_dispatch_pool_bounded_by_slots(self):
+        # Six concurrent multi-scenario runs share two cluster slots. Because
+        # a case only enters the shared dispatch pool after holding a slot,
+        # live dispatch threads stay bounded by the two slots rather than
+        # multiplying by the number of concurrent RPCs.
+        import evaluator.containeragentevaluator as cae
+
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a"), WorkerPool(name="pool-b")],
+            max_concurrent_per_pool=1,
+        )
+
+        class SlowBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                time.sleep(0.02)
+                return super().wait(handle, timeout_seconds, cancel_event)
+
+        backend = SlowBackend(cfg)
+        start = threading.Barrier(6, timeout=10)
+        results = {}
+        errors = []
+
+        def run_one_rpc(rpc_index):
+            try:
+                ev, _ = self._evaluator(backend=backend, containerization=cfg)
+                ids = [f"r{rpc_index}-c{i}" for i in range(4)]
+                start.wait()
+                outputs, _ = ev.evaluate(
+                    self._dataset(ids), f"job-{rpc_index}", _now())
+                results[rpc_index] = [o["eval_id"] for o in outputs]
+            except Exception as e:
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=run_one_rpc, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        for i in range(6):
+            self.assertEqual(results[i], [f"r{i}-c{j}" for j in range(4)])
+        executor = cae._get_dispatch_executor()
+        self.assertLessEqual(len(executor._threads), 2)
+
+    def test_interrupt_during_single_case_cleans_up_abandoned_job(self):
+        # Ctrl-C on a 1-case CLI run interrupts backend.wait on the main thread;
+        # the running Job must be marked abandoned and cleaned up.
+        class InterruptingBackend(FakeBackend):
+            def __init__(self, config):
+                super().__init__(config)
+                self.abandoned_cleanups = []
+
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                raise KeyboardInterrupt()
+
+            def cleanup(self, handle, succeeded):
+                super().cleanup(handle, succeeded)
+                if handle.abandoned:
+                    self.abandoned_cleanups.append(handle.name)
+
+        backend = InterruptingBackend(self.containerization)
+        evaluator, _ = self._evaluator(backend)
+        with self.assertRaises(KeyboardInterrupt):
+            evaluator.evaluate(self._dataset(["only"]), "job", _now())
+
+        self.assertEqual(backend.abandoned_cleanups, ["job-only"])
+        self.assertEqual(backend.cleanups, [("job-only", False)])
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+
+    def test_interrupt_while_waiting_for_slot_cancels_running_cases(self):
+        # Multi-case CLI run with 2 slots and 3 cases: "a" and "b" run on the
+        # dispatch pool while the main thread blocks acquiring a slot for "c".
         self.containerization.worker_pools = [WorkerPool(name="only")]
-        self.containerization.max_concurrent_per_pool = 1
+        self.containerization.max_concurrent_per_pool = 2
+        backend = BlockingBackend(self.containerization)
+        evaluator, _ = self._evaluator(backend)
+        real_acquire = evaluator.router.acquire_slot
+        calls = 0
+
+        def interrupt_on_third(cancel_event=None):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise KeyboardInterrupt()
+            return real_acquire(cancel_event)
+
+        with unittest.mock.patch.object(
+                evaluator.router, "acquire_slot", side_effect=interrupt_on_third):
+            with self.assertRaises(KeyboardInterrupt):
+                evaluator.evaluate(
+                    self._dataset(["a", "b", "c"]), "job", _now())
+
+        self.assertEqual(
+            sorted(s[0].case_id for s in backend.submissions), ["a", "b"])
+        self.assertEqual(sorted(backend.cancelled_waits), ["a", "b"])
+        self.assertEqual(
+            sorted(backend.abandoned_cleanups), ["job-a", "job-b"])
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+
+    def test_an_interrupt_stops_the_running_case_and_submits_no_more(self):
+        # Ctrl-C while collecting results on a multi-case run cancels in-flight
+        # cases and waits for cleanup before propagating.
+        self.containerization.worker_pools = [WorkerPool(name="only")]
+        self.containerization.max_concurrent_per_pool = 2
         backend = BlockingBackend(self.containerization)
         evaluator, _ = self._evaluator(backend)
 
@@ -593,11 +751,14 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 "concurrent.futures.as_completed", side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 evaluator.evaluate(
-                    self._dataset(["a", "b", "c"]), "job", _now())
+                    self._dataset(["a", "b"]), "job", _now())
 
-        self.assertEqual([s[0].case_id for s in backend.submissions], ["a"])
-        self.assertEqual(backend.cancelled_waits, ["a"])
-        self.assertEqual(backend.abandoned_cleanups, ["job-a"])
+        self.assertEqual(
+            sorted(s[0].case_id for s in backend.submissions), ["a", "b"])
+        self.assertEqual(sorted(backend.cancelled_waits), ["a", "b"])
+        self.assertEqual(
+            sorted(backend.abandoned_cleanups), ["job-a", "job-b"])
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
 
     def test_session_dir_validates_session_id_under_eval_server(self):
         evaluator, _ = self._evaluator(
@@ -605,6 +766,16 @@ class TestProductionBehaviour(_EvaluatorTestBase):
         with unittest.mock.patch("sys.argv", ["eval_server.py"]):
             with self.assertRaises(ValueError):
                 evaluator._session_dir()
+
+    def test_session_dir_uses_session_resources_path(self):
+        evaluator, _ = self._evaluator(
+            config={**self.config, "session_id": "sess-99"})
+        with unittest.mock.patch("sys.argv", ["eval_server.py"]), \
+                unittest.mock.patch(
+                    "evaluator.containeragentevaluator.SESSION_RESOURCES_PATH",
+                    "/custom_sessions/"):
+            self.assertEqual(
+                evaluator._session_dir(), "/custom_sessions/sess-99")
 
 
 class TestOrchestratorSelection(unittest.TestCase):

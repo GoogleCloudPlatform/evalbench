@@ -9,9 +9,14 @@ import os
 
 from util.config import parse_timeout_seconds
 
-# GKE labels every node with its node pool name under this key, so a plain
-# `nodeSelector` is all that is needed to pin a Job to one worker pool.
-DEFAULT_POOL_LABEL = "cloud.google.com/gke-nodepool"
+# Dedicated worker pools created by `evalbench_service/k8s/worker_pools.sh`
+# carry this label (`evalbench.io/worker-pool=<pool>`). Selecting on a
+# worker-pool-only label -- rather than GKE's `cloud.google.com/gke-nodepool`,
+# which every node pool carries -- ensures a case pod cannot schedule onto
+# the eval server's own untainted node pool even if a run config names it in
+# `worker_pools` (a toleration permits tainted nodes; it does not block
+# untainted ones).
+DEFAULT_POOL_LABEL = "evalbench.io/worker-pool"
 
 # Worker pools created by `evalbench_service/k8s/worker_pools.sh` carry this
 # taint so that only eval-case Jobs (which tolerate it) land on them and the

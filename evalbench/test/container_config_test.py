@@ -97,6 +97,7 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         self.assertFalse(cfg.automount_service_account_token)
         self.assertTrue(cfg.bind_to_server_pod)
         self.assertIsNone(cfg.image_pull_policy)
+        self.assertEqual(cfg.pool_selector_label, "evalbench.io/worker-pool")
         self.assertEqual(cfg.pool_selector_label, DEFAULT_POOL_LABEL)
         self.assertEqual(cfg.pool_names, ["pool-a", "pool-b"])
 
@@ -464,6 +465,29 @@ class TestWorkerPoolRouter(unittest.TestCase):
         with router.acquire() as pool:
             self.assertEqual(router.in_flight()[pool.name], 1)
         self.assertEqual(sum(router.in_flight().values()), 0)
+
+    def test_acquire_slot_and_release_slot_track_in_flight(self):
+        router = self._router(["a", "b"], per_pool=1)
+        first = router.acquire_slot()
+        self.assertEqual(router.in_flight()[first.name], 1)
+        router.release_slot(first)
+        self.assertEqual(sum(router.in_flight().values()), 0)
+
+    def test_queued_waiter_picks_up_another_pool_that_frees_first(self):
+        # Both pools are full; the waiter queues on pool "a", then pool "b"
+        # frees up while "a" stays held. The waiter must take "b".
+        router = self._router(["a", "b"], per_pool=1)
+        pool_a = router.acquire_slot()
+        pool_b = router.acquire_slot()
+        self.assertEqual({pool_a.name, pool_b.name}, {"a", "b"})
+        threading.Timer(0.1, router.release_slot, args=(pool_b,)).start()
+        try:
+            with patch("container.pool_router._CANCEL_CHECK_SECONDS", 0.05):
+                got = router.acquire_slot()
+            self.assertEqual(got.name, pool_b.name)
+            router.release_slot(got)
+        finally:
+            router.release_slot(pool_a)
 
     def test_rejects_slots_that_miss_a_pool(self):
         cfg = ContainerizationConfig(

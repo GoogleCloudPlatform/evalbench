@@ -32,6 +32,7 @@ from container.backend import (
 from container.cancellation import cancellation_scope
 from container.config import (
     ContainerizationConfig,
+    WorkerPool,
     clamp_poll_interval,
     load_containerization_config,
 )
@@ -41,9 +42,43 @@ from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
 from util.config import get_eval_case_timeout, load_yaml_config
 from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
+from util.eval_executor import size_from_env
+from util.sessionmgr import SESSION_RESOURCES_PATH, validate_session_id
 
 SUPPORTED_GENERATORS = frozenset({"claude_code"})
+
+# Process-wide pool for running cases once they hold a worker-pool slot.
+# Because a case only enters this pool after acquiring a slot, no worker
+# thread sits blocked in `router.acquire()`, and `ThreadPoolExecutor`'s
+# on-demand thread creation keeps live threads bounded by active cluster
+# slots (capped here so a misconfigured run cannot exhaust OS threads).
+_DEFAULT_DISPATCH_THREADS = 512
+_DISPATCH_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_DISPATCH_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_dispatch_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _DISPATCH_EXECUTOR
+    with _DISPATCH_EXECUTOR_LOCK:
+        if _DISPATCH_EXECUTOR is None:
+            size = size_from_env(
+                "EVALBENCH_CONTAINER_DISPATCH_THREADS",
+                _DEFAULT_DISPATCH_THREADS)
+            _DISPATCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=size,
+                thread_name_prefix="evalbench-container-case",
+            )
+        return _DISPATCH_EXECUTOR
+
+
+def reset_dispatch_executor() -> None:
+    """Shuts down and clears the shared dispatch executor. For tests."""
+    global _DISPATCH_EXECUTOR
+    with _DISPATCH_EXECUTOR_LOCK:
+        executor = _DISPATCH_EXECUTOR
+        _DISPATCH_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=True)
 
 
 class ContainerAgentEvaluator:
@@ -204,42 +239,51 @@ class ContainerAgentEvaluator:
             f"{len(failed)} of {len(results)} eval case(s) produced no result "
             f"({breakdown}). First: {first_spec.case_id}: {first_line[:300]}")
 
+    @staticmethod
+    def _cancelled_result(spec: EvalCaseSpec, error: str) -> CaseResult:
+        return CaseResult(
+            case_id=spec.case_id,
+            error=error,
+            failure_category="cancelled",
+        )
+
+    @classmethod
+    def _cancelled_while_queued(cls, spec: EvalCaseSpec) -> CaseResult:
+        return cls._cancelled_result(
+            spec,
+            "Cancelled: the eval RPC was cancelled while this case was "
+            "queued for a worker-pool slot.",
+        )
+
     def _run_all(
         self, specs: list[EvalCaseSpec], cancelled: threading.Event
     ) -> list[CaseResult]:
         """Runs every spec, returning results in the order the specs came in."""
+        if cancelled.is_set():
+            return [
+                self._cancelled_result(
+                    spec,
+                    "Cancelled: the eval RPC was cancelled before this case "
+                    "started.",
+                )
+                for spec in specs
+            ]
+
         results: list[Optional[CaseResult]] = [None] * len(specs)
-        workers = min(self.router.capacity, len(specs))
         try:
             # Verify this run's settings (service account, image, RBAC LIST)
             # once up front so a misconfigured run fails before creating Jobs.
             self.backend.prepare(self.containerization)
-            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-                try:
-                    futures = {
-                        pool.submit(self._run_one, spec, cancelled): index
-                        for index, spec in enumerate(specs)
-                    }
-                    for future in concurrent.futures.as_completed(futures):
-                        index = futures[future]
-                        try:
-                            results[index] = future.result()
-                        except Exception as e:
-                            logging.exception(
-                                "Dispatching eval case %s failed",
-                                specs[index].case_id)
-                            results[index] = CaseResult(
-                                case_id=specs[index].case_id,
-                                error=f"{type(e).__name__}: {e}",
-                                failure_category="infrastructure",
-                            )
-                except BaseException:
-                    # A Ctrl-C on a run from the command line lands here.
-                    # Leaving the `with` waits for every case, so stop them:
-                    # the running ones are deleted and the queued ones are
-                    # not submitted.
-                    cancelled.set()
-                    raise
+            if len(specs) == 1 or self.router.capacity == 1:
+                # Avoid hopping onto a dispatch thread when at most one case
+                # can run at a time (e.g. single-scenario RPC fan-out).
+                for index, spec in enumerate(specs):
+                    if cancelled.is_set():
+                        results[index] = self._cancelled_while_queued(spec)
+                        continue
+                    results[index] = self._run_one_safe(spec, cancelled)
+            else:
+                self._run_many(specs, cancelled, results)
         finally:
             if self._owns_backend and self._backend is not None:
                 # Refcounted: this only closes the client once no other eval
@@ -258,80 +302,174 @@ class ContainerAgentEvaluator:
             for i, r in enumerate(results)
         ]
 
+    def _run_many(
+        self,
+        specs: list[EvalCaseSpec],
+        cancelled: threading.Event,
+        results: list[Optional[CaseResult]],
+    ) -> None:
+        """Dispatches cases onto the shared pool only after acquiring a slot."""
+        executor = _get_dispatch_executor()
+        futures: dict[concurrent.futures.Future, int] = {}
+        try:
+            for index, spec in enumerate(specs):
+                if cancelled.is_set():
+                    results[index] = self._cancelled_while_queued(spec)
+                    continue
+                try:
+                    pool = self.router.acquire_slot(cancelled)
+                except SlotWaitCancelled:
+                    results[index] = self._cancelled_while_queued(spec)
+                    continue
+                if cancelled.is_set():
+                    self.router.release_slot(pool)
+                    results[index] = self._cancelled_while_queued(spec)
+                    continue
+                try:
+                    future = executor.submit(
+                        self._run_in_slot_and_release, spec, pool, cancelled)
+                except BaseException:
+                    self.router.release_slot(pool)
+                    raise
+                futures[future] = index
+
+            for future in concurrent.futures.as_completed(futures):
+                index = futures[future]
+                try:
+                    results[index] = future.result()
+                except Exception as e:
+                    logging.exception(
+                        "Dispatching eval case %s failed",
+                        specs[index].case_id)
+                    results[index] = CaseResult(
+                        case_id=specs[index].case_id,
+                        error=f"{type(e).__name__}: {e}",
+                        failure_category="infrastructure",
+                    )
+        except BaseException:
+            # A Ctrl-C on a run from the command line lands here (while waiting
+            # for a slot or collecting results). Cancel every in-flight case
+            # and wait for cleanup to finish before releasing the backend.
+            cancelled.set()
+            if futures:
+                concurrent.futures.wait(futures)
+            raise
+
+    def _run_one_safe(
+        self, spec: EvalCaseSpec, cancelled: threading.Event
+    ) -> CaseResult:
+        try:
+            return self._run_one(spec, cancelled)
+        except Exception as e:
+            logging.exception(
+                "Dispatching eval case %s failed", spec.case_id)
+            return CaseResult(
+                case_id=spec.case_id,
+                error=f"{type(e).__name__}: {e}",
+                failure_category="infrastructure",
+            )
+
     def _run_one(
         self, spec: EvalCaseSpec, cancelled: Optional[threading.Event] = None
     ) -> CaseResult:
         """Places one case on a pool, waits for it, and cleans up after it."""
+        if cancelled is not None and cancelled.is_set():
+            return self._cancelled_while_queued(spec)
         try:
-            return self._run_one_in_slot(spec, cancelled)
+            with self.router.acquire(cancelled) as pool:
+                if cancelled is not None and cancelled.is_set():
+                    raise SlotWaitCancelled()
+                return self._run_spec_on_pool(spec, pool, cancelled)
         except SlotWaitCancelled:
-            return CaseResult(
-                case_id=spec.case_id,
-                error="Cancelled: the eval RPC was cancelled while this case "
-                      "was queued for a worker-pool slot.",
-                failure_category="cancelled",
-            )
+            return self._cancelled_while_queued(spec)
 
-    def _run_one_in_slot(
-        self, spec: EvalCaseSpec, cancelled: Optional[threading.Event]
+    def _run_in_slot_and_release(
+        self,
+        spec: EvalCaseSpec,
+        pool: WorkerPool,
+        cancelled: Optional[threading.Event],
+    ) -> CaseResult:
+        """Runs a case in a slot the caller acquired, then releases the slot."""
+        try:
+            if cancelled is not None and cancelled.is_set():
+                return self._cancelled_while_queued(spec)
+            return self._run_spec_on_pool(spec, pool, cancelled)
+        finally:
+            self.router.release_slot(pool)
+
+    def _run_spec_on_pool(
+        self,
+        spec: EvalCaseSpec,
+        pool: WorkerPool,
+        cancelled: Optional[threading.Event],
     ) -> CaseResult:
         case_timeout = self._case_timeout(spec.scenario)
         deadline = self.containerization.deadline_seconds(case_timeout)
         poll_interval = clamp_poll_interval(
             self.containerization.poll_interval_seconds)
 
-        with self.router.acquire(cancelled) as pool:
-            if cancelled is not None and cancelled.is_set():
-                raise SlotWaitCancelled()
-            handle = self.backend.submit(
-                spec, pool, deadline, config=self.containerization)
+        handle = self.backend.submit(
+            spec, pool, deadline, config=self.containerization)
+        try:
+            # Give the backend a slightly longer client-side budget than
+            # the Job deadline so a Job that Kubernetes is about to kill
+            # gets reported by its own status rather than as a client
+            # timeout, which carries no pod detail.
+            result = self.backend.wait(
+                handle,
+                timeout_seconds=deadline + poll_interval * 2,
+                cancel_event=cancelled,
+            )
+        except Exception as e:
+            logging.exception(
+                "Waiting on container for case %s failed", spec.case_id)
+            # It may well still be running; make cleanup stop it.
+            handle.abandoned = True
+            result = CaseResult(
+                case_id=spec.case_id,
+                error=f"{type(e).__name__}: {e}",
+                pool=pool.name,
+                container_ref=handle.name,
+                failure_category="infrastructure",
+            )
+        except BaseException:
+            # Ctrl-C on a single-case CLI run interrupts `wait` directly on
+            # the main thread; stop the running Job before propagating.
+            handle.abandoned = True
+            if cancelled is not None:
+                cancelled.set()
             try:
-                # Give the backend a slightly longer client-side budget than
-                # the Job deadline so a Job that Kubernetes is about to kill
-                # gets reported by its own status rather than as a client
-                # timeout, which carries no pod detail.
-                result = self.backend.wait(
-                    handle,
-                    timeout_seconds=deadline + poll_interval * 2,
-                    cancel_event=cancelled,
-                )
-            except Exception as e:
-                logging.exception(
-                    "Waiting on container for case %s failed", spec.case_id)
-                # It may well still be running; make cleanup stop it.
-                handle.abandoned = True
-                result = CaseResult(
-                    case_id=spec.case_id,
-                    error=f"{type(e).__name__}: {e}",
-                    pool=pool.name,
-                    container_ref=handle.name,
-                    failure_category="infrastructure",
-                )
-
-            # Defense in depth: a container that exited ok with zero rows still
-            # failed to evaluate the scenario; turn it into an error before
-            # cleanup so failed-job retention applies and the case never drops.
-            if result.ok and not result.agent_results:
-                result = CaseResult(
-                    case_id=spec.case_id,
-                    error=(
-                        f"Case {spec.case_id} finished without producing any "
-                        f"result rows."
-                    ),
-                    pool=result.pool or pool.name,
-                    container_ref=result.container_ref or handle.name,
-                    logs=result.logs,
-                    agent_version=result.agent_version,
-                    failure_category="infrastructure",
-                )
-
-            try:
-                self.backend.cleanup(handle, succeeded=result.ok)
+                self.backend.cleanup(handle, succeeded=False)
             except Exception:
                 logging.warning(
                     "Failed to clean up container for case %s",
                     spec.case_id, exc_info=True)
-            return result
+            raise
+
+        # Defense in depth: a container that exited ok with zero rows still
+        # failed to evaluate the scenario; turn it into an error before
+        # cleanup so failed-job retention applies and the case never drops.
+        if result.ok and not result.agent_results:
+            result = CaseResult(
+                case_id=spec.case_id,
+                error=(
+                    f"Case {spec.case_id} finished without producing any "
+                    f"result rows."
+                ),
+                pool=result.pool or pool.name,
+                container_ref=result.container_ref or handle.name,
+                logs=result.logs,
+                agent_version=result.agent_version,
+                failure_category="infrastructure",
+            )
+
+        try:
+            self.backend.cleanup(handle, succeeded=result.ok)
+        except Exception:
+            logging.warning(
+                "Failed to clean up container for case %s",
+                spec.case_id, exc_info=True)
+        return result
 
     def _case_timeout(self, scenario: dict) -> Optional[float]:
         scenario_timeout = get_eval_case_timeout(scenario)
@@ -446,15 +584,15 @@ class ContainerAgentEvaluator:
     def _session_dir(self) -> Optional[str]:
         """Where this run's `env_files/` live, mirroring the CLI generators.
 
-        Under the gRPC server each session gets `/tmp_sessions/<id>`; a local
-        run keeps them next to the sandbox home in `.venv`.
+        Under the gRPC server each session gets `<SESSION_RESOURCES_PATH>/<id>`;
+        a local run keeps them next to the sandbox home in `.venv`.
         """
         if sys.argv and sys.argv[0].endswith("eval_server.py"):
             session_id = (
                 self.config.get("session_id") or rpc_id_var.get() or "default"
             )
             validate_session_id(session_id)
-            return os.path.join("/tmp_sessions", session_id)
+            return os.path.join(SESSION_RESOURCES_PATH, session_id)
         local = os.path.abspath(".venv")
         return local if os.path.isdir(local) else None
 

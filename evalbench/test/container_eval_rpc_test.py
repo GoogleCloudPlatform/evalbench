@@ -29,6 +29,7 @@ from container.backend import (
 )
 from container.config import ContainerizationConfig
 from container.pool_router import reset_shared_slots
+from evaluator.containeragentevaluator import reset_dispatch_executor
 
 
 class Cluster(ContainerBackend):
@@ -141,8 +142,12 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         from evalproto import eval_service_pb2_grpc
         from util import get_SessionManager
 
-        # Pool slots and backends are process-wide.
-        for reset in (reset_shared_slots, reset_shared_backends):
+        # Pool slots, backends and dispatch pool are process-wide.
+        for reset in (
+            reset_shared_slots,
+            reset_shared_backends,
+            reset_dispatch_executor,
+        ):
             reset()
             self.addCleanup(reset)
 
@@ -264,6 +269,26 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cluster.abandoned, ["a"])
         # The pool has one slot, so b was queued. It never reached the cluster.
         self.assertEqual(cluster.submitted, ["a"])
+        self.assertEqual(self.reported, [])
+
+    async def test_cancelling_a_multi_slot_rpc_stops_running_cases_and_queues_none(
+        self,
+    ):
+        cluster = self._cluster(hold_cases=True)
+        config = copy.deepcopy(self.config)
+        config["containerization"]["worker_pools"][0]["max_concurrent"] = 2
+        await self._configure(config)
+        call = self.stub.Eval(
+            _requests(["a", "b", "c"]), metadata=self.metadata)
+        await self._until(
+            lambda: len(cluster.submitted) == 2, "both slots are running")
+
+        self.assertTrue(call.cancel())
+
+        await self._until(lambda: cluster.closed, "the evaluation has ended")
+        self.assertEqual(sorted(cluster.cancelled), ["a", "b"])
+        self.assertEqual(sorted(cluster.abandoned), ["a", "b"])
+        self.assertEqual(sorted(cluster.submitted), ["a", "b"])
         self.assertEqual(self.reported, [])
 
     async def test_a_deadline_of_the_caller_stops_its_case_too(self):
