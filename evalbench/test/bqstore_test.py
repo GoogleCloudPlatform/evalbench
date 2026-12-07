@@ -36,6 +36,7 @@ from reporting.bqstore import (
     _is_transient_insert_error,
     _iter_streaming_batches,
     _serialized_row_bytes,
+    _split_dataframe,
 )
 from reporting.report import STORETYPE
 import requests
@@ -661,7 +662,7 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertEqual(json.loads(row["json_str_col"]), {"k": 2})
         self.assertEqual(json.loads(row["dict_str"]), {"nested": "v"})
         self.assertNotIn("inf_float", row)
-        self.assertEqual(row["meta"], {"COUNT": 42, "tag": "ok"})
+        self.assertEqual(row["meta"], {"count": 42, "tag": "ok"})
         # Naive DATETIME in the same column as a tz-offset string must not be shifted.
         self.assertEqual(rows[1]["dt_offset"], "2026-11-18T03:15:00.000000")
         self.assertNotIn("big_int_str", rows[1])
@@ -1069,6 +1070,240 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         batch2_rows = self.mock_client.insert_rows_json.call_args_list[2].args[1]
         self.assertEqual(batch1_retry[0]["metric_score"], 96)
         self.assertEqual(batch2_rows[0]["metric_score"], 88)
+
+    @patch("reporting.bqstore.time.sleep")
+    def test_write_mode_load_fallback_and_validation(self, mock_sleep):
+        with self.assertRaisesRegex(ValueError, "write_mode"):
+            BigQueryReporter(
+                {"gcp_project_id": "test-project", "write_mode": "invalid"},
+                job_id="job-bad-mode",
+                run_time=self.run_time,
+            )
+
+        load_reporter = BigQueryReporter(
+            {"gcp_project_id": "test-project", "write_mode": "load"},
+            job_id="job-load",
+            run_time=self.run_time,
+        )
+        self.assertEqual(load_reporter.write_mode, "load")
+        self.assertEqual(self.reporter.write_mode, "streaming")
+
+        mock_job = MagicMock()
+        self.mock_client.load_table_from_dataframe.side_effect = [
+            ServiceUnavailable("503 retry"),
+            mock_job,
+            mock_job,
+        ]
+        summary_df = pd.DataFrame([
+            {
+                "metric_name": "goal_completion",
+                "metric_score": "95.6",
+                "correct_results_count": "N/A",
+                "pass_rate": 0.5,
+                "legacy_ratio": 10.0,
+            }
+        ])
+        load_reporter.store(summary_df, STORETYPE.SUMMARY)
+        load_reporter.store_run_stats(
+            pd.DataFrame([{"scenario_id": "s1", "3p-score": 1.0}])
+        )
+
+        self.mock_client.insert_rows_json.assert_not_called()
+        self.assertEqual(self.mock_client.load_table_from_dataframe.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 1)
+        loaded_summary = self.mock_client.load_table_from_dataframe.call_args_list[1].args[0]
+        self.assertEqual(loaded_summary["metric_score"].iloc[0], 96)
+        self.assertTrue(pd.isna(loaded_summary["correct_results_count"].iloc[0]))
+        self.assertEqual(loaded_summary["pass_rate"].dtype, "float64")
+        self.assertEqual(loaded_summary["legacy_ratio"].iloc[0], "10")
+        loaded_stats_call = self.mock_client.load_table_from_dataframe.call_args_list[2]
+        self.assertEqual(
+            loaded_stats_call.args[1], "test-project.evalbench.run_stats"
+        )
+        self.assertEqual(list(loaded_stats_call.args[0].columns), ["scenario_id", "_3p_score"])
+
+    def test_coerce_json_value_recurses_into_record_and_repeated_struct(self):
+        schema = [
+            bigquery.SchemaField(
+                "meta",
+                "STRUCT",
+                fields=[
+                    bigquery.SchemaField("count", "INT64"),
+                    bigquery.SchemaField("dt", "DATETIME"),
+                    bigquery.SchemaField("day", "DATE"),
+                    bigquery.SchemaField("payload", "JSON"),
+                    bigquery.SchemaField("tags", "STRING", mode="REPEATED"),
+                    bigquery.SchemaField("empty_int", "INT64"),
+                ],
+            ),
+            bigquery.SchemaField(
+                "items",
+                "RECORD",
+                mode="REPEATED",
+                fields=[
+                    bigquery.SchemaField("num", "INT64"),
+                    bigquery.SchemaField("when", "DATETIME"),
+                ],
+            ),
+        ]
+        df = pd.DataFrame([
+            {
+                "meta": {
+                    "COUNT": 42.0,
+                    "dt": "2026-11-18T03:15:00-07:00",
+                    "day": "2026-11-18T09:00:00",
+                    "payload": {"k": 1},
+                    "tags": ["a", None, "b"],
+                    "empty_int": "  ",
+                    "unknown_sub": 123,
+                },
+                "items": [
+                    {"NUM": 7.0, "when": "2026-11-18 03:15:00"},
+                    None,
+                ],
+            }
+        ])
+        rows = _dataframe_to_json_rows(df, schema, STORETYPE.EVALS)
+        meta = rows[0]["meta"]
+        self.assertEqual(meta["count"], 42)
+        self.assertIsInstance(meta["count"], int)
+        self.assertEqual(meta["dt"], "2026-11-18T10:15:00.000000")
+        self.assertEqual(meta["day"], "2026-11-18")
+        self.assertEqual(json.loads(meta["payload"]), {"k": 1})
+        self.assertEqual(meta["tags"], ["a", "b"])
+        self.assertNotIn("empty_int", meta)
+        # Unknown subfield stays raw so BQ can report permanent missing field.
+        self.assertEqual(meta["unknown_sub"], 123)
+        self.assertEqual(
+            rows[0]["items"],
+            [{"num": 7, "when": "2026-11-18T03:15:00.000000"}],
+        )
+
+    def test_stringified_numbers_in_int64_columns(self):
+        schema = [
+            bigquery.SchemaField("metric_score", "INT64"),
+            bigquery.SchemaField("other_int", "INT64"),
+        ]
+        big_int = 9007199254740993  # 2**53 + 1
+        df = pd.DataFrame([
+            {"metric_score": "95.6", "other_int": "95.6"},
+            {"metric_score": "100.0", "other_int": f"{big_int}.0"},
+            {"metric_score": "2.5", "other_int": str(big_int)},
+            {"metric_score": "N/A", "other_int": "N/A"},
+            {"metric_score": "NaN", "other_int": "inf"},
+            {"metric_score": "1_000", "other_int": "1_000"},
+            {"metric_score": "-0.0", "other_int": "1e99999999"},
+        ])
+        rows = _dataframe_to_json_rows(df, schema, STORETYPE.SUMMARY)
+        self.assertEqual(rows[0]["metric_score"], 96)
+        self.assertEqual(rows[0]["other_int"], "95.6")
+        self.assertEqual(rows[1]["metric_score"], 100)
+        self.assertEqual(rows[1]["other_int"], big_int)
+        self.assertEqual(rows[2]["metric_score"], 2)
+        self.assertEqual(rows[2]["other_int"], str(big_int))
+        self.assertNotIn("metric_score", rows[3])
+        self.assertEqual(rows[3]["other_int"], "N/A")
+        self.assertNotIn("metric_score", rows[4])
+        self.assertEqual(rows[4]["other_int"], "inf")
+        self.assertNotIn("metric_score", rows[5])
+        self.assertEqual(rows[5]["other_int"], "1_000")
+        self.assertEqual(rows[6]["metric_score"], 0)
+        self.assertEqual(rows[6]["other_int"], "1e99999999")
+
+    @patch("reporting.bqstore.time.sleep")
+    def test_schema_refresh_resplits_re_coerced_batch_by_byte_size(
+        self, mock_sleep
+    ):
+        # Changing RECORD -> STRING escapes quotes, growing each row past half
+        # of max_bytes so the combined 2-row batch must be re-split on retry.
+        record_table = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField(
+                    "meta",
+                    "RECORD",
+                    fields=[
+                        bigquery.SchemaField("a", "STRING"),
+                        bigquery.SchemaField("b", "STRING"),
+                    ],
+                ),
+            ],
+        )
+        string_table = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField("meta", "STRING"),
+            ],
+        )
+        self.mock_client.get_table.side_effect = [record_table, string_table]
+        self.mock_client.insert_rows_json.side_effect = [
+            NotFound("recreated"),
+            [],
+            [],
+        ]
+        df = pd.DataFrame([
+            {"id": "r1", "meta": {"a": "x", "b": "y"}},
+            {"id": "r2", "meta": {"a": "p", "b": "q"}},
+        ])
+        raw_pair = _dataframe_to_json_rows(df, record_table.schema, STORETYPE.EVALS)
+        escaped_pair = _dataframe_to_json_rows(df, string_table.schema, STORETYPE.EVALS)
+        raw_total = sum(_serialized_row_bytes(r) for r in raw_pair)
+        escaped_total = sum(_serialized_row_bytes(r) for r in escaped_pair)
+        self.assertGreater(escaped_total, raw_total)
+
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", raw_total):
+            self.reporter.store(df, STORETYPE.EVALS)
+
+        calls = self.mock_client.insert_rows_json.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls[0].args[1]), 2)
+        orig_ids = calls[0].kwargs["row_ids"]
+        # Retried batch was split into 2 single-row requests keeping row_ids.
+        self.assertEqual(len(calls[1].args[1]), 1)
+        self.assertEqual(len(calls[2].args[1]), 1)
+        self.assertEqual(calls[1].args[1][0]["id"], "r1")
+        self.assertEqual(calls[2].args[1][0]["id"], "r2")
+        self.assertEqual(calls[1].kwargs["row_ids"], [orig_ids[0]])
+        self.assertEqual(calls[2].kwargs["row_ids"], [orig_ids[1]])
+
+    def test_chunk_size_validation_and_max_rows_per_request_cap(self):
+        for bad in (-1, 0, True, False, 1.5, "abc"):
+            with self.assertRaises(ValueError, msg=f"chunk_size={bad!r}"):
+                BigQueryReporter(
+                    {"gcp_project_id": "test-project", "chunk_size": bad},
+                    job_id="job-bad-chunk",
+                    run_time=self.run_time,
+                )
+        with self.assertRaises(ValueError):
+            list(_split_dataframe(pd.DataFrame([{"a": 1}]), -1))
+        with self.assertRaises(ValueError):
+            list(_iter_streaming_batches([{"a": 1}], max_rows=0))
+
+        # Per-request rows are capped at _MAX_STREAMING_ROWS_PER_REQUEST.
+        rows = [{"id": str(i)} for i in range(5)]
+        with patch("reporting.bqstore._MAX_STREAMING_ROWS_PER_REQUEST", 2):
+            batches = list(_iter_streaming_batches(rows, max_rows=100))
+        self.assertEqual([len(b) for b in batches], [2, 2, 1])
+
+    def test_skipped_oversized_row_error_message_scopes_to_table(self):
+        table_obj = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField("raw_json", "JSON"),
+            ],
+        )
+        self.mock_client.get_table.return_value = table_obj
+        df = pd.DataFrame([
+            {"id": "big", "raw_json": json.dumps({"blob": "z" * 400})}
+        ])
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 120):
+            with self.assertRaisesRegex(
+                RuntimeError, r"all other rows for this table were written"
+            ):
+                self.reporter.store(df, STORETYPE.EVALS)
 
 
 if __name__ == "__main__":
