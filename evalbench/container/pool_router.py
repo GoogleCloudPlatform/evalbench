@@ -117,6 +117,24 @@ class WorkerPoolRouter:
         with self._lock:
             return dict(self._in_flight)
 
+    def acquire_slot(
+        self, cancel_event: Optional[threading.Event] = None
+    ) -> WorkerPool:
+        """Reserves a slot on some pool. Pair every call with `release_slot`.
+
+        Raises `SlotWaitCancelled` if `cancel_event` is set while queued.
+        """
+        pool = self._acquire_slot(cancel_event)
+        with self._lock:
+            self._in_flight[pool.name] += 1
+        return pool
+
+    def release_slot(self, pool: WorkerPool) -> None:
+        """Releases a slot returned by `acquire_slot`."""
+        with self._lock:
+            self._in_flight[pool.name] -= 1
+        self._slots[pool.name].release()
+
     @contextmanager
     def acquire(
         self, cancel_event: Optional[threading.Event] = None
@@ -125,15 +143,11 @@ class WorkerPoolRouter:
 
         Raises `SlotWaitCancelled` if `cancel_event` is set while queued.
         """
-        pool = self._acquire_slot(cancel_event)
-        with self._lock:
-            self._in_flight[pool.name] += 1
+        pool = self.acquire_slot(cancel_event)
         try:
             yield pool
         finally:
-            with self._lock:
-                self._in_flight[pool.name] -= 1
-            self._slots[pool.name].release()
+            self.release_slot(pool)
 
     def _acquire_slot(
         self, cancel_event: Optional[threading.Event] = None
@@ -150,12 +164,16 @@ class WorkerPoolRouter:
         pool = ordered[0]
         logging.debug(
             "All worker pools are at capacity; queuing on %s", pool.name)
-        if cancel_event is None:
+        if cancel_event is None and len(ordered) == 1:
             self._slots[pool.name].acquire()
             return pool
         # Wake periodically so a cancelled RPC does not sit in the queue
-        # until a slot frees up only to submit a case nobody wants.
+        # until a slot frees up, and so a slot freeing on another pool is
+        # picked up promptly.
         while not self._slots[pool.name].acquire(timeout=_CANCEL_CHECK_SECONDS):
-            if cancel_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
                 raise SlotWaitCancelled()
+            for other in ordered[1:]:
+                if self._slots[other.name].acquire(blocking=False):
+                    return other
         return pool
