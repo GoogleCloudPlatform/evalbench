@@ -27,7 +27,12 @@ from util import get_SessionManager
 from util.scriptrunner import run_script
 import sys
 from util.sessionmgr import SESSION_RESOURCES_PATH
-from util.eval_executor import get_eval_executor
+from util.eval_executor import get_container_eval_executor, get_eval_executor
+from container.cancellation import new_rpc_token
+from container.config import (
+    containerization_requested,
+    reject_server_owned_settings,
+)
 from util.sessionmgr import validate_session_id
 from dataset.dataset import load_dataset_from_json
 
@@ -162,6 +167,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> eval_response_pb2.EvalResponse:
         resource_map = {r.address: r.address for r in request.resources}
         experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
+        try:
+            # A run config that is sent here may only set run settings.
+            reject_server_owned_settings(experiment_config)
+        except ValueError as e:
+            logging.warning(f"EvalConfig rejected the run config: {e}")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         update_google3_relative_paths(
             experiment_config, rpc_id_var.get(), resource_map)
         for resource in request.resources:
@@ -204,6 +215,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         request_iterator: AsyncIterator[eval_request_pb2.EvalInputRequest],
         context: grpc.ServicerContext,
     ) -> eval_response_pb2.EvalResponse:
+        # Set when the caller goes away. The evaluation started below inherits
+        # it through its context, and a containerized run stops its cases.
+        rpc_cancelled = new_rpc_token()
         try:
             session_id = rpc_id_var.get()
             session = SESSIONMANAGER.get_session(session_id)
@@ -229,7 +243,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
-            executor = get_eval_executor()
+            containerized = (
+                not streaming_eval
+                and config.get("orchestrator") in ("geminicli", "agent")
+                and containerization_requested(config)
+            )
+            executor = (
+                get_container_eval_executor()
+                if containerized
+                else get_eval_executor()
+            )
 
             if streaming_eval:
                 evaluator = get_streaming_orchestrator(
@@ -303,7 +326,36 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     logging.error(
                         f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
 
+            # A containerized case that produced no result has a row in the
+            # results but no scores, so the summary does not show it. The
+            # results of the other cases are stored, and the run still counts
+            # as failed, as it does on the command line.
+            incomplete_reason = getattr(evaluator, "incomplete_reason", None)
+            if containerized and incomplete_reason:
+                logging.error(
+                    f"Eval: job {job_id} is incomplete. {incomplete_reason}")
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(
+                    f"Job {job_id} is incomplete. {incomplete_reason}")
+                return eval_response_pb2.EvalResponse(session_id=session_id)
+
             return eval_response_pb2.EvalResponse(response=response, session_id=session_id)
+
+        except asyncio.CancelledError:
+            # grpc.aio cancels this coroutine when the caller cancels the RPC,
+            # its deadline passes, its connection goes away, or the server
+            # shuts down. The evaluation thread cannot be interrupted, but
+            # its case containers can: stop them, so that they do not spend
+            # tokens on results nobody will collect.
+            #
+            # A done callback is not enough for this. With grpcio 1.80,
+            # `context.cancelled()` is False in it when the caller cancels,
+            # its deadline passes or its connection goes away.
+            rpc_cancelled.set()
+            logging.warning(
+                f"Eval RPC for session {rpc_id_var.get()} was cancelled "
+                f"before it finished.")
+            raise
 
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")

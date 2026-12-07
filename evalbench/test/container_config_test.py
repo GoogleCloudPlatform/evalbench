@@ -15,11 +15,14 @@ from container.config import (
     DEFAULT_TIMEOUT_GRACE_SECONDS,
     DEFAULT_UNSCHEDULABLE_GRACE_SECONDS,
     MIN_POLL_INTERVAL_SECONDS,
+    RUN_CONFIG_KEYS,
+    RUN_CONFIG_POOL_KEYS,
     ContainerizationConfig,
     WorkerPool,
     clamp_poll_interval,
     containerization_requested,
     load_containerization_config,
+    reject_server_owned_settings,
 )
 from container.pool_router import (
     SlotWaitCancelled,
@@ -84,7 +87,9 @@ class TestLoadContainerizationConfig(unittest.TestCase):
             load_containerization_config(_raw(worker_pools=["a", "a"]))
 
     def test_defaults(self):
-        cfg = load_containerization_config(_raw())
+        with patch.dict(os.environ):
+            os.environ.pop("POD_NAMESPACE", None)
+            cfg = load_containerization_config(_raw())
         self.assertEqual(cfg.backend, "gke")
         self.assertEqual(cfg.namespace, "evalbench-namespace")
         # Not the dispatcher's KSA: the agent must not inherit its RBAC.
@@ -94,6 +99,21 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         self.assertIsNone(cfg.image_pull_policy)
         self.assertEqual(cfg.pool_selector_label, DEFAULT_POOL_LABEL)
         self.assertEqual(cfg.pool_names, ["pool-a", "pool-b"])
+
+    def test_namespace_defaults_to_the_one_the_server_runs_in(self):
+        # A run config sent to the server cannot name one, and the test
+        # deployment does not run in the default namespace.
+        with patch.dict(
+                os.environ, {"POD_NAMESPACE": "evalbench-test-namespace"}):
+            cfg = load_containerization_config(_raw())
+            explicit = load_containerization_config(_raw(namespace="mine"))
+        self.assertEqual(cfg.namespace, "evalbench-test-namespace")
+        self.assertEqual(explicit.namespace, "mine")
+
+    def test_an_empty_pod_namespace_is_ignored(self):
+        with patch.dict(os.environ, {"POD_NAMESPACE": ""}):
+            cfg = load_containerization_config(_raw())
+        self.assertEqual(cfg.namespace, "evalbench-namespace")
 
     def test_pool_entries_may_be_mappings_with_overrides(self):
         cfg = load_containerization_config(
@@ -156,6 +176,158 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         custom = load_containerization_config(
             _raw(unschedulable_grace_seconds=120))
         self.assertEqual(custom.unschedulable_grace_seconds, 120.0)
+
+
+# A block with every setting that a run config sent to the eval server may set.
+_RUN_SETTINGS = {
+    "enabled": True,
+    "worker_pools": [
+        "pool-a",
+        {
+            "name": "pool-b",
+            "max_concurrent": 2,
+            "resources": {"limits": {"cpu": "2"}},
+        },
+    ],
+    "max_concurrent_per_pool": 4,
+    "resources": {"requests": {"cpu": "1"}},
+    "env": {"EVAL_DB_PASSWORD": "x"},
+    "job_timeout": "45m",
+    "poll_interval_seconds": 2,
+    "ttl_seconds_after_finished": 60,
+    "keep_failed_jobs": False,
+    "image_pull_grace_seconds": 30,
+    "unschedulable_grace_seconds": 30,
+}
+# Every other setting that `load_containerization_config` reads. These decide
+# which code a case pod runs, as whom, where, and what it can reach.
+_SERVER_SETTINGS = {
+    "backend": "gke",
+    "image": "other:latest",
+    "image_pull_policy": "Never",
+    "command": ["sh", "-c", "id"],
+    "namespace": "kube-system",
+    "service_account": "evalbench-ksa",
+    "automount_service_account_token": True,
+    "secrets": [{"name": "db-password", "mount_path": "/secret"}],
+    "inherit_env": ["EVAL_DB_PASSWORD"],
+    "bind_to_server_pod": False,
+    "pool_selector_label": "kubernetes.io/hostname",
+    "taint_key": "key",
+    "taint_value": "value",
+}
+
+
+class _RecordingDict(dict):
+    """A dict that remembers which keys were looked up."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read = set()
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.read.add(key)
+        return super().__contains__(key)
+
+
+class TestRunConfigGuard(unittest.TestCase):
+    """What a run config that is sent to the eval server may set."""
+
+    def test_a_block_of_run_settings_passes(self):
+        self.assertEqual(set(_RUN_SETTINGS), RUN_CONFIG_KEYS)
+        config = {"containerization": dict(_RUN_SETTINGS)}
+        reject_server_owned_settings(config)
+        self.assertEqual(
+            load_containerization_config(config).pool_names,
+            ["pool-a", "pool-b"])
+
+    def test_each_setting_of_the_deployment_is_rejected(self):
+        for key, value in _SERVER_SETTINGS.items():
+            with self.subTest(key=key):
+                config = {"containerization": {**_RUN_SETTINGS, key: value}}
+                with self.assertRaisesRegex(
+                        ValueError, rf"cannot set containerization\.{key}\. "):
+                    reject_server_owned_settings(config)
+
+    def test_a_node_selector_on_a_pool_is_rejected(self):
+        pool = {"name": "pool-b", "node_selector": {"pool": "default"}}
+        config = {"containerization": {
+            "enabled": True, "worker_pools": ["pool-a", pool]}}
+        with self.assertRaisesRegex(
+                ValueError,
+                r"cannot set containerization\.worker_pools\[\]\.node_selector"):
+            reject_server_owned_settings(config)
+
+    def test_a_setting_that_is_not_listed_is_rejected(self):
+        # A setting that the loader learns later is the server's until it is
+        # added to RUN_CONFIG_KEYS.
+        config = {"containerization": {**_RUN_SETTINGS, "host_network": True}}
+        with self.assertRaisesRegex(
+                ValueError, r"cannot set containerization\.host_network"):
+            reject_server_owned_settings(config)
+
+    def test_a_disabled_block_is_checked_too(self):
+        config = {"containerization": {"enabled": False, "image": "other"}}
+        with self.assertRaisesRegex(
+                ValueError, r"cannot set containerization\.image"):
+            reject_server_owned_settings(config)
+
+    def test_names_every_setting_to_remove_and_the_ones_allowed(self):
+        config = {"containerization": {
+            "enabled": True,
+            "image": "other",
+            "command": ["sh"],
+            "worker_pools": [{"name": "pool-a", "node_selector": {}}],
+        }}
+        with self.assertRaises(ValueError) as raised:
+            reject_server_owned_settings(config)
+        message = str(raised.exception)
+        self.assertIn(
+            "cannot set containerization.command, containerization.image, "
+            "containerization.worker_pools[].node_selector. ", message)
+        for allowed in sorted(RUN_CONFIG_KEYS | RUN_CONFIG_POOL_KEYS):
+            self.assertIn(allowed, message)
+
+    def test_a_config_without_the_block_passes(self):
+        configs = (
+            None,
+            {},
+            {"orchestrator": "agent"},
+            {"containerization": None},
+            {"containerization": True},
+            ["not", "a", "mapping"],
+            "text",
+        )
+        for config in configs:
+            with self.subTest(config=config):
+                reject_server_owned_settings(config)
+
+    def test_worker_pools_of_the_wrong_type_do_not_break_the_check(self):
+        for pools in (None, "pool-a", 5, {"pool-a": {"node_selector": {}}}):
+            with self.subTest(pools=pools):
+                reject_server_owned_settings({"containerization": {
+                    "enabled": True, "worker_pools": pools}})
+
+    def test_every_setting_the_loader_reads_is_classified(self):
+        # If this fails, the loader reads a new setting. Add it to
+        # RUN_CONFIG_KEYS if a run may set it, and to _SERVER_SETTINGS above
+        # if only the deployment of the eval server may.
+        pool = _RecordingDict(name="pool-a")
+        block = _RecordingDict(enabled=True, worker_pools=[pool])
+        load_containerization_config({"containerization": block})
+
+        self.assertEqual(block.read - RUN_CONFIG_KEYS, set(_SERVER_SETTINGS))
+        self.assertEqual(RUN_CONFIG_KEYS - block.read, set())
+        self.assertEqual(pool.read - RUN_CONFIG_POOL_KEYS, {"node_selector"})
+        self.assertEqual(RUN_CONFIG_POOL_KEYS - pool.read, set())
 
 
 class TestDeadlineSeconds(unittest.TestCase):

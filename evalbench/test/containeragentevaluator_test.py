@@ -1,0 +1,750 @@
+import asyncio
+import datetime
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+import unittest.mock
+
+import yaml
+
+from container.backend import (
+    CaseHandle,
+    CaseResult,
+    ContainerBackend,
+)
+from container.config import ContainerizationConfig, WorkerPool
+from container.pool_router import SlotWaitCancelled, reset_shared_slots
+from dataset.evalgeminicliinput import EvalGeminiCliRequest
+from evaluator.containeragentevaluator import ContainerAgentEvaluator
+
+
+class FakeBackend(ContainerBackend):
+    """Records submissions and returns canned results, no cluster involved."""
+
+    def __init__(self, config, results=None, fail_case_ids=()):
+        super().__init__(config)
+        self.prepared_configs = []
+        self.submissions = []
+        self.submitted_configs = []
+        self.wait_timeouts = []
+        self.cleanups = []
+        self.cancel_events = []
+        self.closed = False
+        self._results = results or {}
+        self._fail_case_ids = set(fail_case_ids)
+        self._lock = threading.Lock()
+
+    def prepare(self, config):
+        with self._lock:
+            self.prepared_configs.append(config)
+
+    def submit(self, spec, pool, deadline_seconds, config=None):
+        with self._lock:
+            self.submissions.append((spec, pool.name, deadline_seconds))
+            self.submitted_configs.append(config)
+        return CaseHandle(
+            case_id=spec.case_id,
+            pool=pool.name,
+            name=f"job-{spec.case_id}",
+            config=config,
+        )
+
+    def wait(self, handle, timeout_seconds=None, cancel_event=None):
+        with self._lock:
+            self.cancel_events.append(cancel_event)
+            self.wait_timeouts.append(timeout_seconds)
+        if handle.case_id in self._fail_case_ids:
+            return CaseResult(
+                case_id=handle.case_id,
+                error="Case container produced no result payload.",
+                pool=handle.pool,
+                container_ref=handle.name,
+                failure_category="infrastructure",
+            )
+        return self._results.get(
+            handle.case_id,
+            CaseResult(
+                case_id=handle.case_id,
+                agent_results=[{"eval_id": handle.case_id}],
+                scoring_results=[{"id": handle.case_id, "score": 1}],
+                pool=handle.pool,
+                container_ref=handle.name,
+            ),
+        )
+
+    def cleanup(self, handle, succeeded):
+        with self._lock:
+            self.cleanups.append((handle.name, succeeded))
+
+    def close(self):
+        self.closed = True
+
+
+class BlockingBackend(FakeBackend):
+    """A case runs until its wait is cancelled, as on a real cluster."""
+
+    # Bounds a test that fails because the cancel never arrives.
+    GIVE_UP_SECONDS = 10.0
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.first_submitted = threading.Event()
+        self.cancelled_waits = []
+        self.abandoned_cleanups = []
+
+    def submit(self, spec, pool, deadline_seconds, config=None):
+        handle = super().submit(spec, pool, deadline_seconds, config=config)
+        self.first_submitted.set()
+        return handle
+
+    def wait(self, handle, timeout_seconds=None, cancel_event=None):
+        if not cancel_event.wait(self.GIVE_UP_SECONDS):
+            return super().wait(handle, timeout_seconds, cancel_event)
+        with self._lock:
+            self.cancelled_waits.append(handle.case_id)
+        # The Kubernetes backend marks a cancelled case this way, so that
+        # cleanup stops it whatever `keep_failed_jobs` says.
+        handle.abandoned = True
+        return CaseResult(
+            case_id=handle.case_id,
+            error="Cancelled: the eval RPC that started this case was "
+                  "cancelled before it finished.",
+            pool=handle.pool,
+            container_ref=handle.name,
+            failure_category="cancelled",
+        )
+
+    def cleanup(self, handle, succeeded):
+        super().cleanup(handle, succeeded)
+        if handle.abandoned:
+            with self._lock:
+                self.abandoned_cleanups.append(handle.name)
+
+
+class _EvaluatorTestBase(unittest.TestCase):
+
+    def setUp(self):
+        # Pool slots are process-wide, so a budget taken by one test would
+        # otherwise carry into the next and block it.
+        reset_shared_slots()
+        self.addCleanup(reset_shared_slots)
+
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+        self.model_path = os.path.join(self.tmp, "claude.yaml")
+        with open(self.model_path, "w") as f:
+            yaml.safe_dump({"generator": "claude_code", "model": "opus"}, f)
+
+        self.containerization = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a"), WorkerPool(name="pool-b")],
+            max_concurrent_per_pool=2,
+        )
+        self.config = {
+            "orchestrator": "agent",
+            "model_config": self.model_path,
+            "eval_case_timeout": 60,
+        }
+
+    def _evaluator(self, backend=None, config=None, containerization=None):
+        cfg = containerization or self.containerization
+        backend = backend or FakeBackend(cfg)
+        evaluator = ContainerAgentEvaluator(
+            config or self.config, cfg, backend)
+        return evaluator, backend
+
+    @staticmethod
+    def _dataset(scenario_ids):
+        payload = {
+            "scenarios": [
+                {"id": sid, "starting_prompt": f"do {sid}"}
+                for sid in scenario_ids
+            ]
+        }
+        return [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))]
+
+
+class TestGeneratorValidation(_EvaluatorTestBase):
+
+    def test_rejects_unsupported_generator(self):
+        path = os.path.join(self.tmp, "gemini.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump({"generator": "gemini_cli"}, f)
+        with self.assertRaisesRegex(ValueError, "gemini_cli"):
+            ContainerAgentEvaluator(
+                {"model_config": path}, self.containerization, FakeBackend(
+                    self.containerization))
+
+    def test_rejects_non_path_model_config(self):
+        with self.assertRaisesRegex(ValueError, "model_config"):
+            ContainerAgentEvaluator(
+                {"model_config": {"generator": "claude_code"}},
+                self.containerization,
+                FakeBackend(self.containerization),
+            )
+
+    def test_rejects_disabled_containerization(self):
+        with self.assertRaisesRegex(ValueError, "containerization.enabled"):
+            ContainerAgentEvaluator(
+                self.config, ContainerizationConfig(enabled=False))
+
+
+class TestScenarioExpansion(_EvaluatorTestBase):
+
+    def test_splits_a_bundled_evalset_into_one_case_each(self):
+        scenarios = ContainerAgentEvaluator._expand_scenarios(
+            self._dataset(["a", "b", "c"]))
+        self.assertEqual([s["id"] for s in scenarios], ["a", "b", "c"])
+
+    def test_accepts_a_bare_scenario_payload(self):
+        item = EvalGeminiCliRequest(
+            id="0", payload=json.dumps({"id": "solo", "starting_prompt": "hi"}))
+        scenarios = ContainerAgentEvaluator._expand_scenarios([item])
+        self.assertEqual([s["id"] for s in scenarios], ["solo"])
+
+    def test_accepts_an_already_decoded_payload(self):
+        item = EvalGeminiCliRequest(
+            id="0", payload={"scenarios": [{"id": "x"}]})
+        scenarios = ContainerAgentEvaluator._expand_scenarios([item])
+        self.assertEqual([s["id"] for s in scenarios], ["x"])
+
+    def test_skips_unparseable_payloads_without_failing_the_run(self):
+        good = EvalGeminiCliRequest(id="1", payload=json.dumps({"id": "ok"}))
+        bad = EvalGeminiCliRequest(id="2", payload="{not json")
+        scenarios = ContainerAgentEvaluator._expand_scenarios([bad, good])
+        self.assertEqual([s["id"] for s in scenarios], ["ok"])
+
+
+class TestEvaluate(_EvaluatorTestBase):
+
+    def test_submits_one_container_per_scenario_with_run_config(self):
+        evaluator, backend = self._evaluator()
+        evaluator.evaluate(self._dataset(["a", "b", "c"]), "job-1", _now())
+        self.assertEqual(backend.prepared_configs, [self.containerization])
+        self.assertEqual(len(backend.submissions), 3)
+        self.assertEqual(
+            sorted(s[0].case_id for s in backend.submissions), ["a", "b", "c"])
+        self.assertEqual(
+            backend.submitted_configs, [self.containerization] * 3)
+
+    def test_prepare_failure_aborts_before_submit_and_releases_shared_backend(self):
+        class FailingPrepareBackend(FakeBackend):
+            def prepare(self, config):
+                raise ValueError("missing service account")
+
+        shared = FailingPrepareBackend(self.containerization)
+        evaluator = ContainerAgentEvaluator(
+            self.config, self.containerization, backend=None)
+        with unittest.mock.patch(
+            "evaluator.containeragentevaluator.acquire_shared_backend",
+            return_value=shared,
+        ), unittest.mock.patch(
+            "evaluator.containeragentevaluator.release_shared_backend",
+        ) as release:
+            with self.assertRaisesRegex(ValueError, "missing service account"):
+                evaluator.evaluate(self._dataset(["a", "b"]), "job-1", _now())
+        self.assertEqual(shared.submissions, [])
+        release.assert_called_once_with(shared)
+
+    def test_spreads_cases_round_robin_over_pools(self):
+        evaluator, backend = self._evaluator()
+        evaluator.evaluate(self._dataset(["a", "b", "c", "d"]), "job-1", _now())
+        pools = sorted(s[1] for s in backend.submissions)
+        self.assertEqual(pools, ["pool-a", "pool-a", "pool-b", "pool-b"])
+
+    def test_aggregates_results_from_every_container(self):
+        evaluator, backend = self._evaluator()
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b"]), "job-1", _now())
+        self.assertEqual(sorted(o["eval_id"] for o in outputs), ["a", "b"])
+        self.assertEqual(sorted(s["id"] for s in scores), ["a", "b"])
+
+    def test_passes_the_case_deadline_to_the_backend(self):
+        evaluator, backend = self._evaluator()
+        evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        _, _, deadline = backend.submissions[0]
+        # eval_case_timeout 60s + the default 10m grace.
+        self.assertEqual(deadline, 660)
+
+    def test_wait_budget_uses_clamped_poll_interval(self):
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            poll_interval_seconds=0,
+        )
+        evaluator, backend = self._evaluator(containerization=cfg)
+        evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        # Must stay strictly above deadline (660) even when poll_interval is 0.
+        self.assertGreater(backend.wait_timeouts[0], 660)
+
+    def test_scenario_timeout_overrides_the_run_timeout(self):
+        evaluator, backend = self._evaluator()
+        payload = {
+            "scenarios": [
+                {"id": "a", "starting_prompt": "x", "eval_case_timeout": "5m"}
+            ]
+        }
+        evaluator.evaluate(
+            [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))],
+            "job-1", _now())
+        self.assertEqual(backend.submissions[0][2], 300 + 600)
+
+    def test_a_failed_case_becomes_a_failure_row_not_a_silent_drop(self):
+        backend = FakeBackend(self.containerization, fail_case_ids={"b"})
+        evaluator, _ = self._evaluator(backend)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b"]), "job-1", _now())
+
+        self.assertEqual(len(outputs), 2)
+        failure = next(o for o in outputs if o["eval_id"] == "b")
+        self.assertEqual(failure["returncode"], 1)
+        self.assertIn("no result payload", failure["stderr"])
+        self.assertEqual(failure["job_id"], "job-1")
+        self.assertEqual(failure["failure_category"], "infrastructure")
+        # The healthy case still contributes its score; the failed one does not.
+        self.assertEqual([s["id"] for s in scores], ["a"])
+
+    def test_a_run_with_a_result_for_every_case_is_complete(self):
+        evaluator, _ = self._evaluator()
+        evaluator.evaluate(self._dataset(["a", "b"]), "job-1", _now())
+        self.assertIsNone(evaluator.incomplete_reason)
+
+    def test_a_case_without_a_result_makes_the_run_incomplete(self):
+        backend = FakeBackend(self.containerization, fail_case_ids={"b"})
+        evaluator, _ = self._evaluator(backend)
+        evaluator.evaluate(self._dataset(["a", "b", "c"]), "job-1", _now())
+        self.assertEqual(
+            evaluator.incomplete_reason,
+            "1 of 3 eval case(s) produced no result (infrastructure: 1). "
+            "First: b: Case container produced no result payload.")
+
+    def test_incomplete_reason_counts_the_cases_of_each_category(self):
+        results = {
+            # A case that reports its own error has no category.
+            "a": CaseResult(
+                case_id="a",
+                error="\nValueError: boom\nTraceback (most recent call last):"),
+            "b": CaseResult(
+                case_id="b", error="unschedulable",
+                failure_category="capacity"),
+            "c": CaseResult(
+                case_id="c", error="killed", timed_out=True,
+                failure_category="timeout"),
+            "d": CaseResult(
+                case_id="d", error="evicted", failure_category="capacity"),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results))
+        evaluator.evaluate(
+            self._dataset(["a", "b", "c", "d", "e"]), "job-1", _now())
+        self.assertEqual(
+            evaluator.incomplete_reason,
+            "4 of 5 eval case(s) produced no result (capacity: 2, "
+            "case error: 1, timeout: 1). First: a: ValueError: boom")
+
+    def test_incomplete_reason_keeps_a_long_error_short(self):
+        # The reason goes into the status details of the Eval RPC.
+        results = {"a": CaseResult(case_id="a", error="x" * 5000)}
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results))
+        evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        self.assertLess(len(evaluator.incomplete_reason), 400)
+
+    def test_a_successful_result_with_zero_rows_is_treated_as_failure(self):
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[],
+                scoring_results=[],
+                agent_version="claude@2.1.0",
+            )
+        }
+        backend = FakeBackend(self.containerization, results=results)
+        evaluator, _ = self._evaluator(backend)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a"]), "job-1", _now())
+
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0]["returncode"], 1)
+        self.assertIn("without producing any result rows", outputs[0]["stderr"])
+        self.assertEqual(outputs[0]["failure_category"], "infrastructure")
+        self.assertEqual(scores, [])
+        # Cleanup must treat it as failed so failed-job retention keeps it.
+        self.assertEqual(backend.cleanups, [("job-a", False)])
+        self.assertEqual(evaluator.agent_version, "claude@2.1.0")
+
+    def test_cleans_up_every_container(self):
+        backend = FakeBackend(self.containerization, fail_case_ids={"b"})
+        evaluator, _ = self._evaluator(backend)
+        evaluator.evaluate(self._dataset(["a", "b"]), "job-1", _now())
+        self.assertEqual(
+            sorted(backend.cleanups), [("job-a", True), ("job-b", False)])
+
+    def test_empty_dataset_short_circuits(self):
+        evaluator, backend = self._evaluator()
+        outputs, scores = evaluator.evaluate([], "job-1", _now())
+        self.assertEqual((outputs, scores), ([], []))
+        self.assertEqual(backend.submissions, [])
+        self.assertEqual(backend.prepared_configs, [])
+
+    def test_specs_carry_the_inlined_model_config(self):
+        evaluator, backend = self._evaluator()
+        evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        spec = backend.submissions[0][0]
+        self.assertEqual(spec.job_id, "job-1")
+        self.assertIn("generator: claude_code", "".join(spec.model_files.values()))
+        self.assertNotIn("containerization", spec.config)
+
+    def test_a_backend_that_raises_does_not_sink_the_run(self):
+        class ExplodingBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                if handle.case_id == "b":
+                    raise RuntimeError("api down")
+                return super().wait(handle, timeout_seconds)
+
+        backend = ExplodingBackend(self.containerization)
+        evaluator, _ = self._evaluator(backend)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b"]), "job-1", _now())
+
+        self.assertEqual(len(outputs), 2)
+        failure = next(o for o in outputs if o["eval_id"] == "b")
+        self.assertIn("api down", failure["stderr"])
+        self.assertEqual([s["id"] for s in scores], ["a"])
+
+
+class TestMultiTrial(_EvaluatorTestBase):
+
+    def test_expands_each_trial_into_its_own_container_and_sets_expected_trials(self):
+        config = {**self.config, "num_trials": 3}
+        payload = {
+            "scenarios": [
+                {"id": "s1", "starting_prompt": "p1"},
+                {"id": "s2", "starting_prompt": "p2", "num_trials": 2},
+                {"id": "s3", "starting_prompt": "p3", "num_trials": 5},
+            ]
+        }
+        evaluator, backend = self._evaluator(config=config)
+        with self.assertLogs(level="WARNING") as logs:
+            evaluator.evaluate(
+                [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))],
+                "job-1", _now())
+
+        self.assertIn("above the run value 3", "\n".join(logs.output))
+        self.assertIn("run at the same time", "\n".join(logs.output))
+        self.assertEqual(evaluator.expected_trials, {"s1": 3, "s2": 2, "s3": 3})
+        self.assertIsNone(evaluator.incomplete_reason)
+        submitted_ids = sorted(s[0].case_id for s in backend.submissions)
+        self.assertEqual(submitted_ids, [
+            "s1_trial_0", "s1_trial_1", "s1_trial_2",
+            "s2_trial_0", "s2_trial_1",
+            "s3_trial_0", "s3_trial_1", "s3_trial_2",
+        ])
+        for spec, _, _ in backend.submissions:
+            self.assertNotIn("num_trials", spec.config)
+            self.assertNotIn("num_trials", spec.scenario)
+            self.assertIn("prompt_id", spec.scenario)
+            self.assertIn("trial_index", spec.scenario)
+
+    def test_failed_trial_row_carries_prompt_id_and_trial_index(self):
+        config = {**self.config, "num_trials": 2}
+        backend = FakeBackend(
+            self.containerization, fail_case_ids={"a_trial_1"})
+        evaluator, _ = self._evaluator(backend=backend, config=config)
+        outputs, _ = evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+
+        failed = next(o for o in outputs if o["eval_id"] == "a_trial_1")
+        self.assertEqual(failed["prompt_id"], "a")
+        self.assertEqual(failed["trial_index"], 1)
+
+    def test_validates_num_trials_in_run_config_and_scenarios(self):
+        with self.assertRaisesRegex(ValueError, "num_trials"):
+            self._evaluator(config={**self.config, "num_trials": 0})
+
+        evaluator, _ = self._evaluator()
+        bad_payload = {
+            "scenarios": [{"id": "a", "starting_prompt": "x", "num_trials": 0}]
+        }
+        with self.assertRaisesRegex(ValueError, "scenario a"):
+            evaluator.evaluate(
+                [EvalGeminiCliRequest(id="0", payload=json.dumps(bad_payload))],
+                "job-1", _now())
+
+
+class TestProductionBehaviour(_EvaluatorTestBase):
+
+    def test_agent_version_comes_from_the_case_results(self):
+        results = {"a": CaseResult(case_id="a", agent_results=[{"eval_id": "a"}],
+                                   agent_version="claude@2.1.0")}
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results))
+        self.assertIsNone(evaluator.agent_version)
+        evaluator.evaluate(self._dataset(["a"]), "job", datetime.datetime.now())
+        self.assertEqual(evaluator.agent_version, "claude@2.1.0")
+
+    def test_pod_local_fake_home_paths_are_not_reported(self):
+        # The path only existed in the case pod; on this host the GCS
+        # reporter would zip whatever happens to live there.
+        results = {"a": CaseResult(case_id="a", agent_results=[
+            {"eval_id": "a", "fake_home": "/evalbench/.venv/fake_home_claude"}])}
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results))
+        outputs, _ = evaluator.evaluate(
+            self._dataset(["a"]), "job", datetime.datetime.now())
+        self.assertIsNone(outputs[0]["fake_home"])
+
+    def test_timed_out_and_capacity_failure_rows_preserve_flags(self):
+        results = {
+            "a": CaseResult(
+                case_id="a", error="killed", timed_out=True,
+                failure_category="timeout"),
+            "b": CaseResult(
+                case_id="b", error="unschedulable", timed_out=False,
+                failure_category="capacity"),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results))
+        outputs, _ = evaluator.evaluate(
+            self._dataset(["a", "b"]), "job", datetime.datetime.now())
+        by_id = {o["eval_id"]: o for o in outputs}
+        self.assertTrue(by_id["a"]["timed_out"])
+        self.assertEqual(by_id["a"]["failure_category"], "timeout")
+        self.assertFalse(by_id["b"]["timed_out"])
+        self.assertEqual(by_id["b"]["failure_category"], "capacity")
+
+    def test_waits_get_the_sessions_cancellation_token(self):
+        from container.cancellation import cancel_session
+
+        config = {**self.config, "session_id": "rpc-7"}
+        evaluator, backend = self._evaluator(config=config)
+        evaluator.evaluate(self._dataset(["a", "b"]), "job",
+                           datetime.datetime.now())
+        self.assertEqual(len(backend.cancel_events), 2)
+        token = backend.cancel_events[0]
+        self.assertIs(token, backend.cancel_events[1])
+        # The scope has closed, so a late cancel no longer reaches it.
+        self.assertEqual(cancel_session("rpc-7"), 0)
+        self.assertFalse(token.is_set())
+
+    def test_a_case_cancelled_before_submit_never_reaches_the_cluster(self):
+        evaluator, backend = self._evaluator()
+        specs = evaluator._build_specs(
+            [{"id": "a", "starting_prompt": "x"}], "job", datetime.datetime.now())
+        cancelled = threading.Event()
+        cancelled.set()
+        result = evaluator._run_one(specs[0], cancelled)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure_category, "cancelled")
+        self.assertIn("Cancelled", result.error)
+        self.assertEqual(backend.submissions, [])
+
+    def test_a_case_queued_for_a_slot_gives_up_when_cancelled(self):
+        self.containerization.worker_pools = [WorkerPool(name="only")]
+        self.containerization.max_concurrent_per_pool = 1
+        evaluator, _ = self._evaluator()
+        cancelled = threading.Event()
+        with evaluator.router.acquire():
+            threading.Timer(0.2, cancelled.set).start()
+            with self.assertRaises(SlotWaitCancelled):
+                with evaluator.router.acquire(cancelled):
+                    # Must raise before entering the block.
+                    self.fail("acquired slot despite cancellation")
+
+    def test_a_cancelled_case_is_logged_as_a_warning_not_an_error(self):
+        # Its caller went away. That is not a fault of the server.
+        results = {
+            "a": CaseResult(
+                case_id="a", error="Cancelled: the eval RPC was cancelled.",
+                failure_category="cancelled"),
+            "b": CaseResult(
+                case_id="b", error="evicted",
+                failure_category="infrastructure"),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results))
+        with self.assertLogs(level="WARNING") as logs:
+            evaluator.evaluate(self._dataset(["a", "b"]), "job", _now())
+        levels = {
+            record.args[0]: record.levelname
+            for record in logs.records
+            if str(record.msg).startswith("Eval case")
+        }
+        self.assertEqual(levels, {"a": "WARNING", "b": "ERROR"})
+
+    def test_an_interrupt_stops_the_running_case_and_submits_no_more(self):
+        # Ctrl-C on a run from the command line. Without the cancel, the run
+        # goes on until every case has run to its end.
+        self.containerization.worker_pools = [WorkerPool(name="only")]
+        self.containerization.max_concurrent_per_pool = 1
+        backend = BlockingBackend(self.containerization)
+        evaluator, _ = self._evaluator(backend)
+
+        def interrupt(_futures):
+            self.assertTrue(backend.first_submitted.wait(timeout=10))
+            raise KeyboardInterrupt()
+
+        with unittest.mock.patch(
+                "concurrent.futures.as_completed", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                evaluator.evaluate(
+                    self._dataset(["a", "b", "c"]), "job", _now())
+
+        self.assertEqual([s[0].case_id for s in backend.submissions], ["a"])
+        self.assertEqual(backend.cancelled_waits, ["a"])
+        self.assertEqual(backend.abandoned_cleanups, ["job-a"])
+
+    def test_session_dir_validates_session_id_under_eval_server(self):
+        evaluator, _ = self._evaluator(
+            config={**self.config, "session_id": "../escape"})
+        with unittest.mock.patch("sys.argv", ["eval_server.py"]):
+            with self.assertRaises(ValueError):
+                evaluator._session_dir()
+
+
+class TestOrchestratorSelection(unittest.TestCase):
+
+    def test_disabled_containerization_keeps_the_in_process_evaluator(self):
+        from evaluator.agentorchestrator import AgentOrchestrator
+
+        orchestrator = AgentOrchestrator({"model_config": "m.yaml"}, [], {})
+        with unittest.mock.patch(
+                "evaluator.agentorchestrator.AgentEvaluator") as in_process:
+            self.assertIs(orchestrator._get_evaluator(), in_process.return_value)
+
+    def test_enabled_containerization_selects_the_container_evaluator(self):
+        from evaluator.agentorchestrator import AgentOrchestrator
+
+        config = {"containerization": {
+            "enabled": True, "image": "i:t", "worker_pools": ["p"]}}
+        orchestrator = AgentOrchestrator(config, [], {})
+        with unittest.mock.patch(
+                "evaluator.containeragentevaluator.ContainerAgentEvaluator"
+        ) as container:
+            self.assertIs(orchestrator._get_evaluator(), container.return_value)
+
+    def test_orchestrator_copies_version_incomplete_and_expected_trials(self):
+        from evaluator.agentorchestrator import AgentOrchestrator
+
+        evaluator = unittest.mock.MagicMock(
+            agent_version=None,
+            incomplete_reason=None,
+            expected_trials={},
+        )
+
+        def run(*_):
+            evaluator.agent_version = "claude@2.1.0"
+            evaluator.incomplete_reason = "stopped early"
+            evaluator.expected_trials = {"a": 3}
+            return [], []
+
+        evaluator.evaluate.side_effect = run
+        orchestrator = AgentOrchestrator({}, [], {})
+        with unittest.mock.patch.object(
+                orchestrator, "_get_evaluator", return_value=evaluator):
+            orchestrator.evaluate([])
+        self.assertEqual(orchestrator.agent_version, "claude@2.1.0")
+        self.assertEqual(orchestrator.incomplete_reason, "stopped early")
+        self.assertEqual(orchestrator.expected_trials, {"a": 3})
+
+    def test_non_agent_and_streaming_orchestrators_reject_containerization(self):
+        from evaluator import get_orchestrator, get_streaming_orchestrator
+
+        cfg = {
+            "orchestrator": "oneshot",
+            "containerization": {"enabled": True, "worker_pools": ["p"]},
+        }
+        with self.assertRaisesRegex(ValueError, "oneshot"):
+            get_orchestrator(cfg, [], {})
+        with self.assertRaisesRegex(ValueError, "streaming"):
+            get_streaming_orchestrator(cfg, [], {})
+
+
+class TestEvalServiceWiring(unittest.TestCase):
+    """Which executor eval_service.py runs an Eval RPC on.
+
+    container_eval_rpc_test.py covers the RPC itself on a real server.
+    """
+
+    def _run_eval_rpc(self, config):
+        import eval_service
+        from util.context import rpc_id_var
+
+        fake_ctx = unittest.mock.MagicMock()
+
+        container_exec = unittest.mock.MagicMock()
+        inprocess_exec = unittest.mock.MagicMock()
+
+        async def _run_sync(fn, *args):
+            return fn(*args)
+
+        container_exec.run.side_effect = _run_sync
+        inprocess_exec.run.side_effect = _run_sync
+
+        orchestrator = unittest.mock.MagicMock()
+        orchestrator.process.return_value = (
+            "job-1", _now(), "r.json", "s.json", None)
+        orchestrator.expected_trials = {}
+        orchestrator.incomplete_reason = None
+
+        token = rpc_id_var.set("sess-42")
+        try:
+            with unittest.mock.patch.object(
+                eval_service.SESSIONMANAGER, "get_session",
+                return_value={"streaming_eval": False},
+            ), unittest.mock.patch.object(
+                eval_service, "load_session_configs",
+                return_value=(dict(config), [], {}, {}),
+            ), unittest.mock.patch.object(
+                eval_service, "get_container_eval_executor",
+                return_value=container_exec,
+            ), unittest.mock.patch.object(
+                eval_service, "get_eval_executor",
+                return_value=inprocess_exec,
+            ), unittest.mock.patch.object(
+                eval_service, "get_dataset_from_request",
+                new=unittest.mock.AsyncMock(return_value=[]),
+            ), unittest.mock.patch.object(
+                eval_service, "get_orchestrator",
+                return_value=orchestrator,
+            ), unittest.mock.patch.object(
+                eval_service, "get_reporters", return_value=[],
+            ), unittest.mock.patch.object(
+                eval_service, "_process_results", return_value="ok",
+            ):
+                # get_dataset_from_request is patched: nothing reads these.
+                asyncio.run(
+                    eval_service.EvalServicer().Eval(
+                        unittest.mock.sentinel.requests, fake_ctx))
+        finally:
+            rpc_id_var.reset(token)
+
+        return container_exec, inprocess_exec
+
+    def test_routes_containerized_agent_rpc_to_container_executor(self):
+        cfg = {
+            "orchestrator": "agent",
+            "containerization": {"enabled": True, "worker_pools": ["p"]},
+        }
+        container_exec, inprocess_exec = self._run_eval_rpc(cfg)
+        self.assertGreaterEqual(container_exec.run.call_count, 1)
+        inprocess_exec.run.assert_not_called()
+
+    def test_routes_in_process_rpc_to_default_executor(self):
+        cfg = {"orchestrator": "agent"}
+        container_exec, inprocess_exec = self._run_eval_rpc(cfg)
+        self.assertGreaterEqual(inprocess_exec.run.call_count, 1)
+        container_exec.run.assert_not_called()
+
+
+def _now():
+    return datetime.datetime(2026, 9, 10, 12, 0, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
