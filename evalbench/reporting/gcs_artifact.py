@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import re
 import stat
@@ -19,9 +20,17 @@ EXCLUDED_DIRS = frozenset({".venv", "__pycache__", "node_modules", "venv"})
 _UNSAFE_COMPONENT_CHARS = re.compile(r"(?:[/\\\s\x00-\x1f\x7f]|\.{2,})+")
 
 
+def _is_nan_like(value: Any) -> bool:
+    """Returns True when `value` is a NaN numeric scalar."""
+    try:
+        return math.isnan(value)
+    except (TypeError, OverflowError):
+        return False
+
+
 def _as_text(value: Any) -> str:
     """Converts a scalar value to stripped text, treating null/NA/NaN as ''."""
-    if value is None or value is pd.NA or value != value:
+    if value is None or value is pd.NA or value is pd.NaT or _is_nan_like(value):
         return ""
     return str(value).strip()
 
@@ -250,8 +259,11 @@ def zip_and_upload_dir(
             "Source directory %s is a symlink; refusing to upload.", src_dir
         )
         return None
-    if not os.path.exists(src_dir) or os.path.isfile(src_dir):
-        logging.warning("Source directory %s does not exist.", src_dir)
+    if not os.path.isdir(src_dir):
+        logging.warning(
+            "Source directory %s does not exist or is not a directory.",
+            src_dir,
+        )
         return None
 
     zip_path: Optional[str] = None

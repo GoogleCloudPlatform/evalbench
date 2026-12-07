@@ -49,12 +49,12 @@ class TestGcsReporter(unittest.TestCase):
 
     @patch('reporting.gcs_artifact.os.path.getsize')
     @patch('reporting.gcs_artifact.storage.Client')
-    @patch('reporting.gcs_artifact.os.path.exists')
+    @patch('reporting.gcs_artifact.os.path.isdir')
     @patch('reporting.gcs_artifact.zipfile.ZipFile')
     @patch('reporting.gcs_artifact.tempfile.NamedTemporaryFile')
     @patch('reporting.gcs_artifact.os.remove')
-    def test_store_isolated(self, mock_remove, mock_tempfile, mock_zipfile, mock_exists, mock_storage_client, mock_getsize):
-        mock_exists.return_value = True
+    def test_store_isolated(self, mock_remove, mock_tempfile, mock_zipfile, mock_isdir, mock_storage_client, mock_getsize):
+        mock_isdir.return_value = True
         mock_getsize.return_value = 1024
 
         # Mock temp file
@@ -85,12 +85,12 @@ class TestGcsReporter(unittest.TestCase):
 
     @patch('reporting.gcs_artifact.os.path.getsize')
     @patch('reporting.gcs_artifact.storage.Client')
-    @patch('reporting.gcs_artifact.os.path.exists')
+    @patch('reporting.gcs_artifact.os.path.isdir')
     @patch('reporting.gcs_artifact.zipfile.ZipFile')
     @patch('reporting.gcs_artifact.tempfile.NamedTemporaryFile')
     @patch('reporting.gcs_artifact.os.remove')
-    def test_store_shared(self, mock_remove, mock_tempfile, mock_zipfile, mock_exists, mock_storage_client, mock_getsize):
-        mock_exists.return_value = True
+    def test_store_shared(self, mock_remove, mock_tempfile, mock_zipfile, mock_isdir, mock_storage_client, mock_getsize):
+        mock_isdir.return_value = True
         mock_getsize.return_value = 1024
 
         # Mock temp file
@@ -186,6 +186,8 @@ class TestGcsReporter(unittest.TestCase):
             ((" /   / ", "job-1", "a"), "results/job-1/a.zip"),
             ((" / .. / . / foo ", "job-1", ".. .."), "foo/job-1/case.zip"),
             (("my runs", "job 1", "cloud sql test\t1"), "my_runs/job_1/cloud_sql_test_1.zip"),
+            ((float("nan"), pd.NA, pd.NaT), "results/job/case.zip"),
+            (("results", 10**400, "a"), f"results/{10**400}/a.zip"),
         ]
         for args, expected in cases:
             blob = artifact_blob_name(*args)
@@ -207,6 +209,8 @@ class TestGcsReporter(unittest.TestCase):
         os.symlink(host_dir, os.path.join(fake_home, "escape_dir"))
         root_link = os.path.join(host_dir, "root_link")
         os.symlink(fake_home, root_link)
+        root_fifo = os.path.join(host_dir, "root_fifo")
+        os.mkfifo(root_fifo)
 
         bucket = MagicMock(name="bucket")
         bucket.name = "test-bucket"
@@ -226,6 +230,8 @@ class TestGcsReporter(unittest.TestCase):
             root_link + "/",
             root_link + "/.",
             os.path.join(fake_home, "note.txt"),
+            root_fifo,
+            os.path.join(host_dir, "missing_dir"),
         ):
             self.assertIsNone(zip_and_upload_dir(bad_src, bucket, "r/j/a.zip"))
         bucket.blob.assert_not_called()

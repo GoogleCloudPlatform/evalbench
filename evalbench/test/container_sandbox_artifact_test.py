@@ -7,7 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from unittest import mock
+import unittest.mock
 import zipfile
 
 from container import case_runner
@@ -167,7 +167,7 @@ class TestRunCaseSandboxUpload(_SandboxTestBase):
 
         class FakeEvaluator:
             def __init__(self, config):
-                self.generator = mock.Mock(fake_home=fake_home)
+                self.generator = unittest.mock.Mock(fake_home=fake_home)
                 self.agent_version = "claude@2.1.0"
 
             def evaluate(self, items, job_id, run_time):
@@ -189,8 +189,8 @@ class TestRunCaseSandboxUpload(_SandboxTestBase):
             evaluate, case_id=case_id, generator_fake_home=generator_fake_home
         )
         with (
-            mock.patch("evaluator.agentevaluator.AgentEvaluator", fake_evaluator),
-            mock.patch("google.cloud.storage.Client") as client,
+            unittest.mock.patch("evaluator.agentevaluator.AgentEvaluator", fake_evaluator),
+            unittest.mock.patch("google.cloud.storage.Client") as client,
         ):
             client.return_value.bucket.return_value = self.bucket
             return case_runner.run_case(case_dir)
@@ -254,9 +254,9 @@ class TestRunCaseSandboxUpload(_SandboxTestBase):
         saved = (list(root_logger.handlers), root_logger.level)
         try:
             with (
-                mock.patch.object(case_runner, "_install_sigterm_handler"),
-                mock.patch("evaluator.agentevaluator.AgentEvaluator", fake_evaluator),
-                mock.patch("google.cloud.storage.Client") as client,
+                unittest.mock.patch.object(case_runner, "_install_sigterm_handler"),
+                unittest.mock.patch("evaluator.agentevaluator.AgentEvaluator", fake_evaluator),
+                unittest.mock.patch("google.cloud.storage.Client") as client,
                 contextlib.redirect_stdout(out),
                 contextlib.redirect_stderr(err),
             ):
