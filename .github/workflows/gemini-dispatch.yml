@@ -1,0 +1,214 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Central dispatcher for Gemini PR reviews on EvalBench.
+#
+# Trigger paths:
+#   1. Automatic review on same-repo, non-draft, human-authored PRs
+#      (`opened`, `ready_for_review`). Excludes forks and bots.
+#   2. Manual label trigger (`gemini-review`) on same-repo PRs (`pull_request`)
+#      or fork PRs (`pull_request_target`; adding labels requires triage access,
+#      and the review workflow checks out only the base commit).
+#   3. Manual comment trigger (`@gemini-cli /review [optional focus]`) on a PR
+#      from an OWNER, MEMBER, or COLLABORATOR.
+
+name: 'Gemini Review Dispatch'
+
+on:
+  pull_request:
+    types: ['opened', 'ready_for_review', 'labeled']
+
+  # Used only when a maintainer adds the `gemini-review` label to a fork PR
+  # (labels require triage access). SECURITY: the called workflow checks out
+  # only the base branch commit and reads the PR solely via GitHub MCP tools,
+  # with all shell tools disabled.
+  pull_request_target:
+    types: ['labeled']
+
+  # Gated below to PR comments starting with `@gemini-cli /review` from an
+  # OWNER, MEMBER, or COLLABORATOR.
+  issue_comment:
+    types: ['created']
+
+  pull_request_review_comment:
+    types: ['created']
+
+  pull_request_review:
+    types: ['submitted']
+
+defaults:
+  run:
+    shell: 'bash'
+
+jobs:
+  dispatch:
+    if: |-
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.fork == false &&
+        (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
+        github.event.pull_request.draft == false &&
+        github.event.sender.type == 'User'
+      ) || (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.event.action == 'labeled' &&
+        github.event.sender.type == 'User' &&
+        github.event.label.name == 'gemini-review'
+      ) || (
+        github.event_name == 'pull_request_target' &&
+        github.event.pull_request.head.repo.full_name != github.repository &&
+        github.event.action == 'labeled' &&
+        github.event.sender.type == 'User' &&
+        github.event.label.name == 'gemini-review'
+      ) || (
+        (
+          github.event_name == 'pull_request_review_comment' ||
+          github.event_name == 'pull_request_review' ||
+          (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+        ) &&
+        github.event.sender.type == 'User' &&
+        startsWith(github.event.comment.body || github.event.review.body || '', '@gemini-cli /review') &&
+        contains(
+          fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+          github.event.comment.author_association || github.event.review.author_association
+        )
+      )
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 5
+    permissions:
+      contents: 'read'
+      issues: 'write'
+      pull-requests: 'write'
+    outputs:
+      command: '${{ steps.extract_command.outputs.command }}'
+      additional_context: '${{ steps.extract_command.outputs.additional_context }}'
+    steps:
+      - name: 'Mint identity token'
+        id: 'mint_identity_token'
+        if: |-
+          ${{ vars.APP_ID != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '${{ vars.APP_ID }}'
+          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
+          permission-contents: 'read'
+          permission-issues: 'write'
+          permission-pull-requests: 'write'
+
+      - name: 'Extract command'
+        id: 'extract_command'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          REQUEST: '${{ github.event.comment.body || github.event.review.body || '''' }}'
+        with:
+          script: |
+            const request = (process.env.REQUEST || '').trim();
+            const payload = context.payload;
+
+            if (payload.action === 'opened' || payload.action === 'ready_for_review') {
+              core.setOutput('command', 'review');
+              core.setOutput('automatic', 'true');
+              core.setOutput('additional_context', '');
+            } else if (payload.action === 'labeled' && payload.label && payload.label.name === 'gemini-review') {
+              core.setOutput('command', 'review');
+              core.setOutput('automatic', 'false');
+              core.setOutput('additional_context', '');
+            } else {
+              const match = request.match(/^@gemini-cli\s+\/review(?:\s+([\s\S]*))?$/);
+              if (match) {
+                core.setOutput('command', 'review');
+                core.setOutput('automatic', 'false');
+                core.setOutput('additional_context', (match[1] || '').trim());
+              } else {
+                core.setOutput('command', 'ignore');
+                core.setOutput('automatic', 'false');
+                core.setOutput('additional_context', '');
+              }
+            }
+
+      - name: 'Acknowledge request'
+        if: |-
+          ${{ steps.extract_command.outputs.command == 'review' }}
+        env:
+          GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          ISSUE_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          AUTOMATIC: '${{ steps.extract_command.outputs.automatic }}'
+          ACTOR: '${{ github.actor }}'
+          REPOSITORY: '${{ github.repository }}'
+          RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+        run: |-
+          if [[ "${AUTOMATIC}" == "true" ]]; then
+            MESSAGE="🤖 Hi @${ACTOR}, I'm running an automatic EvalBench review of this pull request. You can track progress [in the logs](${RUN_URL}). To request another review later, add the \`gemini-review\` label or comment \`@gemini-cli /review\`."
+          else
+            MESSAGE="🤖 Hi @${ACTOR}, I've received your EvalBench review request and I'm working on it now! You can track progress [in the logs](${RUN_URL})."
+          fi
+          gh issue comment "${ISSUE_NUMBER}" \
+            --body "${MESSAGE}" \
+            --repo "${REPOSITORY}"
+
+  review:
+    needs: 'dispatch'
+    if: |-
+      ${{ needs.dispatch.outputs.command == 'review' }}
+    uses: './.github/workflows/gemini-review.yml'
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+      issues: 'write'
+      pull-requests: 'write'
+    with:
+      additional_context: '${{ needs.dispatch.outputs.additional_context }}'
+    secrets:
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+
+  report_failure:
+    needs:
+      - 'dispatch'
+      - 'review'
+    if: |-
+      ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.command == 'review' && needs.review.result == 'failure' }}
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 5
+    permissions:
+      contents: 'read'
+      issues: 'write'
+      pull-requests: 'write'
+    steps:
+      - name: 'Mint identity token'
+        id: 'mint_identity_token'
+        if: |-
+          ${{ vars.APP_ID != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '${{ vars.APP_ID }}'
+          private-key: '${{ secrets.APP_PRIVATE_KEY }}'
+          permission-contents: 'read'
+          permission-issues: 'write'
+          permission-pull-requests: 'write'
+
+      - name: 'Send failure comment'
+        env:
+          GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
+          ISSUE_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          ACTOR: '${{ github.actor }}'
+          REPOSITORY: '${{ github.repository }}'
+          RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+        run: |-
+          MESSAGE="🤖 Sorry @${ACTOR}, the EvalBench review run failed. Please check [the workflow logs](${RUN_URL}) for details."
+          gh issue comment "${ISSUE_NUMBER}" \
+            --body "${MESSAGE}" \
+            --repo "${REPOSITORY}"
