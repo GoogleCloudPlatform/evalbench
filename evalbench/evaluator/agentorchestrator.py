@@ -4,6 +4,7 @@ import datetime
 import logging
 import tempfile
 import json
+from container.config import load_containerization_config
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import AgentEvaluator
 from reporting.runstats import check_pass_thresholds
@@ -30,24 +31,48 @@ class AgentOrchestrator(Orchestrator):
         self.report_progress = report_progress
         # Reporting writes this to configs.csv.
         self.agent_version = None
-        # Set if the job stops before all trials ran. The results of the
-        # finished trials are still reported.
+        # Set if the job is incomplete: it stopped before all trials ran, or
+        # a containerized case produced no result. The results that exist
+        # are still reported.
         self.incomplete_reason = None
         # The number of trials that each scenario id must run in. The run
         # stats use it to find the trials that did not run.
         self.expected_trials = {}
 
     def evaluate(self, dataset: list[EvalGeminiCliRequest]):
-        logging.info("Starting agent CLI evaluation")
-        evaluator = AgentEvaluator(self.config)
-        self.agent_version = evaluator.agent_version
+        evaluator = self._get_evaluator()
         eval_outputs, scoring_results = evaluator.evaluate(
             dataset, self.job_id, self.run_time
         )
+        # Read after evaluate: the containerized evaluator only learns the
+        # version from what its case containers report.
+        self.agent_version = evaluator.agent_version
         self.incomplete_reason = evaluator.incomplete_reason
         self.expected_trials.update(evaluator.expected_trials)
         self.total_eval_outputs.extend(eval_outputs)
         self.total_scoring_results.extend(scoring_results)
+
+    def _get_evaluator(self):
+        """Picks the in-process or the containerized evaluator.
+
+        With `containerization.enabled: true` every scenario runs in its own
+        container on a dedicated worker pool instead of as a subprocess inside
+        this pod. Both evaluators return the same
+        `(eval_outputs, scoring_results)` pair, so nothing downstream changes.
+        """
+        containerization = load_containerization_config(self.config)
+        if not containerization.enabled:
+            logging.info("Starting agent CLI evaluation")
+            return AgentEvaluator(self.config)
+
+        # Imported here so a run that does not containerize never needs the
+        # Kubernetes client installed.
+        from evaluator.containeragentevaluator import ContainerAgentEvaluator
+
+        logging.info(
+            "Starting containerized agent CLI evaluation (one container per "
+            "eval case, worker pools: %s)", containerization.pool_names)
+        return ContainerAgentEvaluator(self.config, containerization)
 
     def process(self):
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json") as f:
