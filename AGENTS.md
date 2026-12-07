@@ -63,6 +63,7 @@ graph TD
 ```
 evalbench/
 ├── client/           # API clients for EvalBench services
+├── container/        # Per-case containerized execution (case spec, pool router, GKE Job backend, in-pod runner)
 ├── databases/        # Database drivers & connection pooling logic
 │   ├── alloydb.py
 │   ├── bigquery.py
@@ -74,10 +75,11 @@ evalbench/
 │   └── evalgeminicliinput.py
 ├── evalproto/        # Protobuf definitions for gRPC evaluation service
 ├── evaluator/        # The core execution engines
-│   ├── agentevaluator.py        # Gemini CLI / Claude Code multi-turn evaluator
-│   ├── agentorchestrator.py     # Multi-turn Agent orchestrator
-│   ├── evaluator.py             # Base single-turn (oneshot) evaluator
-│   └── oneshotorchestrator.py   # Base oneshot orchestrator
+│   ├── agentevaluator.py           # Gemini CLI / Claude Code multi-turn evaluator
+│   ├── agentorchestrator.py        # Multi-turn Agent orchestrator
+│   ├── containeragentevaluator.py  # Dispatches agent cases to one container each
+│   ├── evaluator.py                # Base single-turn (oneshot) evaluator
+│   └── oneshotorchestrator.py      # Base oneshot orchestrator
 ├── generators/       # Tested system adapters
 │   ├── models/
 │   │   ├── claude_code.py  # Claude Code driver
