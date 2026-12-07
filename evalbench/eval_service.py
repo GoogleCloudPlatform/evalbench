@@ -63,6 +63,19 @@ class EmptyEvalResultError(Exception):
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
 
 
+async def _run_script_off_loop(
+    script_path: str, session_dir: str, label: str
+) -> int:
+    """Runs a set-up or tear-down script on the evaluation thread pool.
+
+    run_script blocks until the script exits. A direct call from an RPC
+    handler stops the event loop, and every other RPC of the server waits.
+    """
+    ctx = contextvars.copy_context()
+    return await get_eval_executor().run(
+        ctx.run, run_script, script_path, session_dir, label)
+
+
 def _abort_handler(
     handler: Optional[grpc.RpcMethodHandler],
     code: grpc.StatusCode,
@@ -222,7 +235,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 if os.path.exists(set_up_script):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
-                    run_script(set_up_script, session_dir, "setup")
+                    await _run_script_off_loop(
+                        set_up_script, session_dir, "setup")
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
@@ -298,7 +312,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 if os.path.exists(tear_down_script):
                     logging.info(
                         f"Eval: Executing tear_down_script '{tear_down_script}'")
-                    run_script(tear_down_script, session_dir, "teardown")
+                    await _run_script_off_loop(
+                        tear_down_script, session_dir, "teardown")
                 else:
                     logging.error(
                         f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
