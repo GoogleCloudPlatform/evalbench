@@ -7,6 +7,23 @@ import pandas as pd
 # sums their scores instead of counting exact 100s, so partial credit counts.
 PARTIAL_CREDIT_METRICS = ("goal_completion",)
 
+# Metrics that measure an amount, not a 0-100 score.
+NUMERIC_METRICS = (
+    "turn_count",
+    "agent_steps",
+    "end_to_end_latency",
+    "tool_call_latency",
+    "token_consumption",
+    "tokens_processed",
+    "effective_billed_tokens",
+)
+
+# LLM scorers that the summary does not report. The run stats skip them too.
+QUALITATIVE_METRICS = ("behavioral_metrics", "parameter_analysis")
+
+# The orchestrators that run agent scenarios.
+AGENT_ORCHESTRATORS = ("agent", "geminicli")
+
 
 def _partial_credit_names(scorers: dict) -> set[str]:
     """Returns the metric names that score partial credit.
@@ -31,6 +48,14 @@ def _partial_credit_names(scorers: dict) -> set[str]:
 def _partial_credit_count(scores: pd.Series) -> float:
     """Returns 0-100 scores as a pass count, rounded to remove float noise."""
     return round(float(scores.sum()) / 100.0, 4)
+
+
+def _scored_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Returns the rows that have no agent error and no scorer error."""
+    for col in ("generated_error", "comparison_error"):
+        if col in df.columns:
+            df = df[df[col].isna() | (df[col] == "")]
+    return df
 
 
 def _is_sub_comparator(comp: str, metric_name: str) -> bool:
@@ -93,11 +118,13 @@ def analyze_one_metric(
     num_prompts: int = None,
     num_trials: int = None,
     partial_credit: bool | None = None,
+    skip_unscored: bool = False,
 ) -> dict:
     """Analyze one metric from dataframe with flexibility.
 
     `partial_credit` defaults to whether `metric_name` is in
-    PARTIAL_CREDIT_METRICS.
+    PARTIAL_CREDIT_METRICS. If `skip_unscored` is set, a row with an agent
+    error or a scorer error does not count as a pass or as a failure.
     """
     if partial_credit is None:
         partial_credit = metric_name in PARTIAL_CREDIT_METRICS
@@ -197,18 +224,16 @@ def analyze_one_metric(
             if original_df_size == 0 and num_prompts is not None:
                 original_df_size = num_prompts
         else:
+            if skip_unscored:
+                df_metric = _scored_rows(df_metric)
             original_df_size = len(df_metric)
-            if original_df_size == 0 and num_prompts is not None:
+            # If every row is unscored, the total stays 0. There is no rate.
+            if (original_df_size == 0 and num_prompts is not None
+                    and not skip_unscored):
                 original_df_size = num_prompts
 
             non_binary_metrics = [
-                "turn_count",
-                "agent_steps",
-                "end_to_end_latency",
-                "tool_call_latency",
-                "token_consumption",
-                "tokens_processed",
-                "effective_billed_tokens",
+                *NUMERIC_METRICS,
                 # 0-100 grades: matching against 100 would report every
                 # grade below it as a flat 0%.
                 "dataset_quality",
@@ -220,6 +245,12 @@ def analyze_one_metric(
                 "skills_best_practices",
             ]
             if metric_name in non_binary_metrics:
+                # Error rows score 0. Leave them out of the average.
+                if "generated_error" in df_metric.columns:
+                    df_metric = df_metric[
+                        df_metric["generated_error"].isna()
+                        | (df_metric["generated_error"] == "")
+                    ]
                 avg_val = (
                     df_metric["score"].mean()
                     if (not df_metric.empty and "score" in df_metric.columns)
@@ -295,11 +326,22 @@ def analyze_result(
         if isinstance(experiment_config, dict)
         else ""
     )
-    if orch in ("agent", "geminicli"):
+    if orch in AGENT_ORCHESTRATORS:
         if "id" in df.columns and not df["id"].isna().all():
             unique_ids = len(df["id"].dropna().unique())
             if num_prompts is None or unique_ids > num_prompts:
                 num_prompts = unique_ids
+    # An agent trial with an agent error or a scorer error is unscored. On
+    # the other paths, such an error is a failure, for example invalid SQL.
+    skip_unscored = orch in AGENT_ORCHESTRATORS
+
+    # The summary of an agent run counts each result row as one trial.
+    summary_df = df
+    if skip_unscored:
+        # Without `prompt_id`, the trials of a scenario are not merged.
+        summary_df = df.drop(columns=["prompt_id"], errors="ignore")
+        # `num_prompts` already counts every trial row.
+        num_trials = 1
 
     scorers = experiment_config["scorers"]
     num_scorers = len(scorers)
@@ -332,22 +374,23 @@ def analyze_result(
                     logging.info(f"Error: {row['comparison_error']}")
                 else:
                     logging.info("No analysis provided.")
-            if metric_name not in ["goal_completion", "skills_best_practices"]:
+            if metric_name in QUALITATIVE_METRICS:
                 continue
 
         summary = analyze_one_metric(
-            df=df,
+            df=summary_df,
             metric_name=metric_name,
             metric_score=metric_score,
             num_scorers=num_scorers,
             num_prompts=num_prompts,
             num_trials=num_trials,
             partial_credit=metric_name in partial_credit_names,
+            skip_unscored=skip_unscored,
         )
         summary_scores.append(summary)
 
     summary = analyze_one_metric(
-        df=df,
+        df=summary_df,
         metric_name="executable",
         metric_score=1,
         execution=True,
