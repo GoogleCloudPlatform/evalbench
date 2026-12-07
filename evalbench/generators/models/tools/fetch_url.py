@@ -54,14 +54,20 @@ class _TextExtractor(HTMLParser):
 def _is_blocked_ip(ip_str: str) -> bool:
     """True if ip_str is a blocked address, or is not a valid IP address.
 
-    Blocked: private, loopback, link-local, multicast, and reserved addresses.
+    Blocked: each address that is not global, and multicast addresses. This
+    includes private, loopback, link-local, reserved, and unspecified
+    addresses, and the shared address space 100.64.0.0/10 (RFC 6598).
     """
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    return (ip.is_private or ip.is_loopback or ip.is_link_local
-            or ip.is_multicast or ip.is_reserved)
+    # "::ffff:a.b.c.d" connects to the IPv4 address a.b.c.d. Check that one.
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (not ip.is_global or ip.is_private or ip.is_loopback
+            or ip.is_link_local or ip.is_multicast or ip.is_reserved
+            or ip.is_unspecified)
 
 
 def _is_blocked_host(host: str) -> bool:

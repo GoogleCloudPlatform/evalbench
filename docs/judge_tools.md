@@ -121,8 +121,10 @@ rubric judge and leave latency-sensitive judges (`behavioral_metrics`,
   network call.
 - **SSRF guard.** `fetch_url` resolves the hostname and rejects responses
   pointing at private / loopback / link-local / multicast / reserved address
-  ranges (Python's `ipaddress` classification). The same check applies to
-  each redirect target and to the address of each connection.
+  ranges, and each other address that is not global, for example the shared
+  address space `100.64.0.0/10` (Python's `ipaddress` classification). The
+  same check applies to each redirect target and to the address of each
+  connection.
 - **No proxy.** The tool ignores proxy settings such as `HTTPS_PROXY`,
   because a proxy resolves the host name itself.
 
