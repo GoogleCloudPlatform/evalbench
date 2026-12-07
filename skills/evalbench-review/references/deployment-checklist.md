@@ -120,7 +120,7 @@ Rules:
 
 Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
 `service.yaml`, `evalbench.yaml`, `hpa.yaml`, `vertical-autoscale.yaml`,
-`worker_pools.sh`, plus `mesh.yaml` / `grpc_route.yaml`, and a parallel
+`mesh.yaml`, `grpc_route.yaml`, `deploy.sh`, `clean-up.sh`, and a parallel
 `*-test.yaml` set.
 
 - **Prod and test manifests must move together.** `make deploy-test` applies
@@ -143,8 +143,9 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   `evalbench-test.yaml` inject `POD_NAME`, `POD_UID`, and `POD_NAMESPACE` via
   the Downward API so `container/k8s_backend.py` can set `ownerReferences` on
   case Jobs/ConfigMaps for garbage collection. Case pods must run under the
-  RBAC-free `evalbench-case-ksa` created by `worker_pools.sh`. Do not remove
-  those Downward API env vars or grant K8s RBAC to `evalbench-case-ksa`.
+  RBAC-free `evalbench-case-ksa` (`container/config.py`
+  `DEFAULT_SERVICE_ACCOUNT`). Do not remove those Downward API env vars or
+  grant K8s RBAC to `evalbench-case-ksa`.
 - **Health probes & ports.** The container declares 50051 (`grpc`), 8000
   (`health` — `/healthz` for startup/liveness and `/readyz` for readiness via
   `util/health.py`, since kubelet cannot probe ALTS gRPC), and 3000 (`ui`).

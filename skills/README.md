@@ -5,7 +5,7 @@ the repo rather than tucked away in tool-specific config.
 
 | Skill | What it does |
 | --- | --- |
-| [`evalbench-review/`](evalbench-review/) | Reviews a change for whether it works (tests, style, packaging), follows EvalBench architecture and security contracts, still builds and deploys, and is a well-scoped PR. Invoke locally with `/evalbench-review` or on GitHub PRs via `@gemini-cli /review` (or the `gemini-review` label). |
+| [`evalbench-review/`](evalbench-review/) | Reviews a change for whether it works (tests, style, packaging), follows EvalBench architecture and security contracts, still builds and deploys, and is a well-scoped PR. Runs automatically on GitHub PRs (or via `@gemini-cli /review` / the `gemini-review` label) and locally via `skills/evalbench-review/SKILL.md`. |
 
 ## How agents consume `evalbench-review`
 
@@ -15,13 +15,15 @@ GitHub PR reviews and local AI coding assistants:
 - **GitHub PR Review Agent (`.github/workflows/gemini-dispatch.yml` &
   `.github/workflows/gemini-review.yml`)**: Runs
   [`.gemini/commands/evalbench-review.toml`](../.gemini/commands/evalbench-review.toml),
-  which injects `AGENTS.md`, `skills/evalbench-review/SKILL.md`, and all
-  checklists under `skills/evalbench-review/references/` directly into the
-  review prompt. Any improvement to the skill immediately improves GitHub PR
-  reviews.
-- **Gemini CLI (local)**: Invoking `/evalbench-review` locally picks up
-  `.gemini/commands/evalbench-review.toml`, or you can point the agent directly
-  at `skills/evalbench-review/SKILL.md`.
+  a GitHub Actions wrapper that injects `.gemini/context.json`, `AGENTS.md`,
+  `skills/evalbench-review/SKILL.md`, and all checklists under
+  `skills/evalbench-review/references/` into the review prompt and posts inline
+  review comments via GitHub MCP tools. Any improvement to the skill immediately
+  improves GitHub PR reviews.
+- **Gemini CLI / Antigravity CLI (`agy`) (local)**: Point the agent at
+  `skills/evalbench-review/SKILL.md` (do not invoke
+  `.gemini/commands/evalbench-review.toml` locally, as it expects the GitHub
+  Actions `.gemini/context.json` file and GitHub MCP server).
 - **Claude Code (local)**: Claude Code discovers project skills under
   `.claude/skills/`. To enable a skill in your local checkout, symlink it:
 
