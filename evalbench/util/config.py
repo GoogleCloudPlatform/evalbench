@@ -116,22 +116,29 @@ _SECRET_KEY_QUALIFIERS = frozenset({
     "api", "private", "access", "secret", "ssh", "signing", "encryption",
     "client", "auth", "account",
 })
+# A word after the secret word that still names the secret value, as in
+# private_key_pem. A key such as secret_path or secret_name is a reference.
+_SECRET_VALUE_SUFFIXES = frozenset({"value", "str", "pem", "json", "b64"})
+# An acronym at the start of a camelCase key is a word: DBPassword, SSHKey.
+_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_CASE_RE = re.compile(r"([a-z0-9])([A-Z])")
-# The user name can be empty, as in redis://:password@host.
-_URL_PASSWORD_RE = re.compile(r"(://[^/\s:@]*:)[^@\s/]+(@)")
+# The user name can be empty, as in redis://:password@host. The password can
+# contain "@", so the match ends at the last "@" before "/" or a space.
+_URL_PASSWORD_RE = re.compile(r"(://[^/\s:@]*:)[^\s/]+(@)")
 # A Secret Manager resource name is a reference to a secret, not a secret.
 _SECRET_REFERENCE_RE = re.compile(
     r"^projects/[^/\s]+/secrets/[^/\s]+(/versions/[^/\s]+)?$")
 
 
 def _is_secret_key(key) -> bool:
-    """Returns True if the last words of a config key name a secret."""
-    words = [
-        word
-        for word in re.split(
-            r"[^a-z0-9]+", _CAMEL_CASE_RE.sub(r"\1_\2", str(key)).lower())
-        if word
-    ]
+    """Returns True if the last words of a config key name a secret.
+
+    A value suffix after these words does not change the result.
+    """
+    text = _CAMEL_CASE_RE.sub(r"\1_\2", _ACRONYM_RE.sub(r"\1_\2", str(key)))
+    words = [word for word in re.split(r"[^a-z0-9]+", text.lower()) if word]
+    while len(words) > 1 and words[-1] in _SECRET_VALUE_SUFFIXES:
+        words.pop()
     if not words:
         return False
     if words[-1] in _SECRET_KEY_WORDS:

@@ -39,6 +39,12 @@ class RedactSecretsTest(unittest.TestCase):
             "client_key": "k",
             "auth_key": "k",
             "service_account_key": "k",
+            "DBPassword": "pw",
+            "JWTToken": "t",
+            "SSHKey": "k",
+            "secret_value": "s",
+            "api_key_value": "k",
+            "private_key_pem": "k",
         }
 
         redacted = redact_secrets(config)
@@ -56,6 +62,10 @@ class RedactSecretsTest(unittest.TestCase):
             "key": "primary",
             "partition_key": "id",
             "user_name": "evalbench",
+            "secret_path": "/run/secrets/s",
+            "secret_name": "s",
+            "key_value": "primary",
+            "max_value": 5,
         }
 
         self.assertEqual(redact_secrets(config), config)
@@ -87,6 +97,7 @@ class RedactSecretsTest(unittest.TestCase):
         config = {
             "connection_string": "mongodb://user:pw@host:27017/db",
             "redis_url": "redis://:pw@host:6379",
+            "at_sign_url": "mongodb://user:p@ssword@host:27017/db",
             "url": "https://example.com/a:b@c",
             "endpoint": "http://host:8080/a@b",
             "image": "repo/image:tag",
@@ -95,6 +106,7 @@ class RedactSecretsTest(unittest.TestCase):
         self.assertEqual(redact_secrets(config), {
             "connection_string": f"mongodb://user:{REDACTED}@host:27017/db",
             "redis_url": f"redis://:{REDACTED}@host:6379",
+            "at_sign_url": f"mongodb://user:{REDACTED}@host:27017/db",
             "url": "https://example.com/a:b@c",
             "endpoint": "http://host:8080/a@b",
             "image": "repo/image:tag",
