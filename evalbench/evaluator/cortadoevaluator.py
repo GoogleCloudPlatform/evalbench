@@ -28,7 +28,9 @@ class CortadoEvaluator:
 
         generator_type = model_config.get("generator")
         if generator_type == "grpc_proxy":
-            self.generator = GrpcProxyModel(model_config)
+            # The RPC handler writes the session ID into the run config.
+            self.generator = GrpcProxyModel(
+                model_config, session_id=config.get("session_id"))
         else:
             raise ValueError(
                 f"CortadoEvaluator requires 'grpc_proxy' generator, got {generator_type}")
