@@ -398,7 +398,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 with_agent_version(model_config, evaluator),
                 db_configs,
                 getattr(evaluator, "expected_trials", None),
-                not config.get("summary_in_response"),
+                _should_fail_on_reporting_errors(
+                    config,
+                    has_summary=bool(config.get("summary_in_response")),
+                ),
             )
 
             logging.info(
@@ -639,6 +642,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 config,
                 with_agent_version(model_config, orchestrator),
                 db_configs,
+                None,
+                _should_fail_on_reporting_errors(config, has_summary=True),
             )
             logging.info(
                 f"Finished Interactive Job ID {job_id}. Summary: {summary}")
@@ -768,6 +773,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     with_agent_version(model_config, orchestrator),
                     db_configs,
                     getattr(orchestrator, "expected_trials", None),
+                    _should_fail_on_reporting_errors(config, has_summary=True),
                 )
                 return job_id, summary
 
@@ -896,13 +902,43 @@ def _summary_count(value) -> float | int:
     return int(count) if count.is_integer() else round(count, 2)
 
 
+def _should_fail_on_reporting_errors(config, *, has_summary: bool) -> bool:
+    """Returns whether reporting errors should fail the gRPC RPC.
+
+    Defaults to True across Eval, Interact, and AgentInteract (matching
+    evalbench.py) so callers never receive OK with missing reporting outputs.
+    Callers that receive a summary payload can opt into best-effort reporting
+    (OK + summary["reporting_errors"]) with `ignore_reporting_errors: true`.
+    """
+    if config.get("ignore_reporting_errors"):
+        if has_summary:
+            return False
+        logging.warning(
+            "ignore_reporting_errors requires summary_in_response=true on "
+            "Eval(); reporting errors will still fail this RPC."
+        )
+    return True
+
+
 def _build_reporters(
     reporting_config, job_id, run_time
 ) -> tuple[list, list[dict[str, str]]]:
     """Constructs each configured reporter with per-reporter error isolation."""
     reporters = []
     errors: list[dict[str, str]] = []
+    if reporting_config is None:
+        return reporters, errors
     if not isinstance(reporting_config, dict):
+        msg = (
+            "Invalid 'reporting' config: expected a mapping, got "
+            f"{type(reporting_config).__name__}"
+        )
+        logging.error(msg)
+        errors.append({
+            "reporter": "reporting",
+            "stage": "config",
+            "error": msg,
+        })
         return reporters, errors
     for key, cfg in reporting_config.items():
         try:
@@ -913,7 +949,11 @@ def _build_reporters(
                 key,
                 exc,
             )
-            errors.append({"reporter": str(key), "error": str(exc)})
+            errors.append({
+                "reporter": str(key),
+                "stage": "init",
+                "error": str(exc),
+            })
     return reporters, errors
 
 
@@ -923,31 +963,41 @@ def _store_reports(
 ) -> list[dict[str, str]]:
     """Writes evaluation outputs to each configured reporter.
 
-    Isolates per-reporter failures so a reporting error (such as a BigQuery
-    permission or quota failure) does not block other reporters (CSV, GCS
-    artifacts) from writing their outputs.
+    Isolates failures per reporter and per table/stage so an error on one table
+    (e.g. an unshrinkable row in EVALS) or one reporter does not prevent other
+    tables or reporters from flushing their outputs.
 
     Returns:
-      A list of {"reporter": <class_name>, "error": <message>} dicts for any
-      reporters that failed.
+      A list of {"reporter": <class_name>, "stage": <table_name>,
+      "error": <message>} dicts for any failed writes.
     """
+    writes = [
+        ("configs", lambda r: r.store(config_df, report.STORETYPE.CONFIGS)),
+        ("evals", lambda r: r.store(results_df, report.STORETYPE.EVALS)),
+        ("scores", lambda r: r.store(scores_df, report.STORETYPE.SCORES)),
+        ("summary", lambda r: r.store(summary_scores_df, report.STORETYPE.SUMMARY)),
+    ]
+    if run_stats_df is not None:
+        writes.append(("run_stats", lambda r: r.store_run_stats(run_stats_df)))
+
     errors: list[dict[str, str]] = []
     for reporter in reporters:
         name = type(reporter).__name__
-        try:
-            reporter.store(config_df, report.STORETYPE.CONFIGS)
-            reporter.store(results_df, report.STORETYPE.EVALS)
-            reporter.store(scores_df, report.STORETYPE.SCORES)
-            reporter.store(summary_scores_df, report.STORETYPE.SUMMARY)
-            if run_stats_df is not None:
-                reporter.store_run_stats(run_stats_df)
-        except Exception as exc:
-            logging.exception(
-                "Reporter %s failed while storing evaluation results: %s",
-                name,
-                exc,
-            )
-            errors.append({"reporter": name, "error": str(exc)})
+        for stage, write_fn in writes:
+            try:
+                write_fn(reporter)
+            except Exception as exc:
+                logging.exception(
+                    "Reporter %s failed while storing %s: %s",
+                    name,
+                    stage,
+                    exc,
+                )
+                errors.append({
+                    "reporter": name,
+                    "stage": stage,
+                    "error": str(exc),
+                })
     return errors
 
 
@@ -962,7 +1012,7 @@ def _process_results(
     model_config,
     db_configs,
     expected_trials=None,
-    fail_on_reporting_errors=False,
+    fail_on_reporting_errors=True,
 ):
     try:
         config_df = config_to_df(
@@ -987,12 +1037,15 @@ def _process_results(
                 scores.extend(multi_trial_scores)
     finally:
         # k8s emptyDir /tmp does not auto cleanup, so always unlink temp files.
-        if results_tf:
-            pathlib.Path(results_tf).unlink(missing_ok=True)
-        if scores_tf:
-            pathlib.Path(scores_tf).unlink(missing_ok=True)
-        if multi_trial_scores_tf:
-            pathlib.Path(multi_trial_scores_tf).unlink(missing_ok=True)
+        for temp_path in (results_tf, scores_tf, multi_trial_scores_tf):
+            if not temp_path:
+                continue
+            try:
+                pathlib.Path(temp_path).unlink(missing_ok=True)
+            except OSError as exc:
+                logging.warning(
+                    "Failed to unlink temp file %s: %s", temp_path, exc
+                )
 
     num_prompts = len(set(r.get("prompt_id")
                       for r in results if r.get("prompt_id")))
@@ -1010,7 +1063,7 @@ def _process_results(
 
     if reporters is None:
         reporters, reporting_errors = _build_reporters(
-            config.get("reporting") or {}, job_id, run_time
+            config.get("reporting"), job_id, run_time
         )
     else:
         reporting_errors = []
