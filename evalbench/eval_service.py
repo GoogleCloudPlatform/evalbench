@@ -34,7 +34,7 @@ from container.config import (
     reject_server_owned_settings,
 )
 from util.sessionmgr import validate_session_id
-from dataset.dataset import load_dataset_from_json
+from dataset.dataset import load_dataset_from_json, server_env_names
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
 # eval_agent_pb2). Ensure evalproto is in sys.path so stubs resolve cleanly.
@@ -133,6 +133,18 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         return await continuation(handler_call_details)
 
 
+def _load_client_dataset(dataset_config_json, config) -> dict:
+    """Loads the dataset of a session. The dataset comes from the client.
+
+    A ${VAR} placeholder in it can read only the variables from
+    server_env_names(). This does not depend on the command that starts the
+    server.
+    """
+    return load_dataset_from_json(
+        dataset_config_json, config, allowed_env_names=server_env_names()
+    )
+
+
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     """A gRPC servicer that handles EvalService requests."""
 
@@ -203,7 +215,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # dataset_config is optional: some orchestrators drive their work from
         # the run config itself, in which case load_dataset_from_json returns {}.
         dataset_config_json = experiment_config.get("dataset_config")
-        dataset = load_dataset_from_json(
+        dataset = _load_client_dataset(
             dataset_config_json, experiment_config)
         for _, eval_inputs in dataset.items():
             for eval_input in eval_inputs:
@@ -434,7 +446,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # Load dataset and instantiate the Orchestrator. dataset_config is
         # optional (datasetless orchestrators drive from the run config).
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = load_dataset_from_json(dataset_config_json, config)
+        dataset_dict = _load_client_dataset(dataset_config_json, config)
 
         dataset = []
         for _, item_list in dataset_dict.items():
@@ -620,7 +632,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         # Load dataset and instantiate orchestrator
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = load_dataset_from_json(dataset_config_json, config)
+        dataset_dict = _load_client_dataset(dataset_config_json, config)
 
         dataset = []
         for _, item_list in dataset_dict.items():
