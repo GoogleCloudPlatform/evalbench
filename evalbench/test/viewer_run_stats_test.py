@@ -265,8 +265,7 @@ class TestStabilityComponent(RunStatsTestCase):
 
         for expected in [
             "Stability",
-            "4 scenarios, 3 trials each. "
-            "Select a scenario to see the result of each trial.",
+            "4 scenarios, 3 trials each. Select a scenario to see the result of each trial.",
             "create-backup", "2/3", "67%", "21% to 94%", "0.89",
             "clone-instance", "3 unscored", "ERROR",
         ]:
