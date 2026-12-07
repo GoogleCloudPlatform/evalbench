@@ -90,6 +90,15 @@ uv sync
 
 The examples below use the clone and `./evalbench/run.sh`, which wraps `uv run evalbench/evalbench.py --experiment_config="$EVAL_CONFIG"`.
 
+**Release binaries.** Each [GitHub release](https://github.com/GoogleCloudPlatform/evalbench/releases) also has a standalone binary for Linux, macOS, and Windows. The archives have a provenance attestation. Older releases have none. To verify a download with the [GitHub CLI](https://cli.github.com/), give the release workflow and the tag of the release:
+
+```bash
+gh attestation verify linux.x64.evalbench.tar.gz \
+  --repo GoogleCloudPlatform/evalbench \
+  --signer-workflow GoogleCloudPlatform/evalbench/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
 ### 2. Configure GCP authentication
 
 The bundled examples use Gemini on Vertex AI — for the simulated user, LLM-based scorers, and NL2SQL generation. If gcloud is not installed already, follow the [gcloud installation guide](https://cloud.google.com/sdk/docs/install#installation_instructions), then:

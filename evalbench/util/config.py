@@ -106,6 +106,81 @@ def _load_setup_sql(sql_file_path: str):
         return []
 
 
+REDACTED = "[REDACTED]"
+_SECRET_KEY_WORDS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "token",
+    "credential", "credentials", "authorization", "cookie", "apikey",
+})
+# "key" is a secret only after one of these words, as in api_key.
+_SECRET_KEY_QUALIFIERS = frozenset({
+    "api", "private", "access", "secret", "ssh", "signing", "encryption",
+    "client", "auth", "account",
+})
+# A word after the secret word that still names the secret value, as in
+# private_key_pem. A key such as secret_path or secret_name is a reference.
+_SECRET_VALUE_SUFFIXES = frozenset({"value", "str", "pem", "json", "b64"})
+# An acronym at the start of a camelCase key is a word: DBPassword, SSHKey.
+_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_CASE_RE = re.compile(r"([a-z0-9])([A-Z])")
+# The user name can be empty, as in redis://:password@host. The password can
+# contain "@", so the match ends at the last "@" before "/" or a space.
+_URL_PASSWORD_RE = re.compile(r"(://[^/\s:@]*:)[^\s/]+(@)")
+# A Secret Manager resource name is a reference to a secret, not a secret.
+_SECRET_REFERENCE_RE = re.compile(
+    r"^projects/[^/\s]+/secrets/[^/\s]+(/versions/[^/\s]+)?$")
+
+
+def _is_secret_key(key) -> bool:
+    """Returns True if the last words of a config key name a secret.
+
+    A value suffix after these words does not change the result.
+    """
+    text = _CAMEL_CASE_RE.sub(r"\1_\2", _ACRONYM_RE.sub(r"\1_\2", str(key)))
+    words = [word for word in re.split(r"[^a-z0-9]+", text.lower()) if word]
+    while len(words) > 1 and words[-1] in _SECRET_VALUE_SUFFIXES:
+        words.pop()
+    if not words:
+        return False
+    if words[-1] in _SECRET_KEY_WORDS:
+        return True
+    return (
+        len(words) > 1
+        and words[-1] == "key"
+        and words[-2] in _SECRET_KEY_QUALIFIERS
+    )
+
+
+def _is_secret_value(value) -> bool:
+    """Returns True if the value of a secret key must be redacted.
+
+    An empty value, a boolean, and a Secret Manager reference stay.
+    """
+    if value is None or value == "" or isinstance(value, bool):
+        return False
+    return not (isinstance(value, str) and _SECRET_REFERENCE_RE.match(value))
+
+
+def redact_secrets(config):
+    """Returns a copy of a config without the values of secret keys.
+
+    The copy is for reports (configs.csv, BigQuery) and for logs. It also
+    removes the password from a URL of the form scheme://user:password@host.
+    """
+    if isinstance(config, dict):
+        return {
+            key: REDACTED
+            if _is_secret_key(key) and _is_secret_value(value)
+            else redact_secrets(value)
+            for key, value in config.items()
+        }
+    if isinstance(config, (list, tuple)):
+        return [redact_secrets(item) for item in config]
+    if isinstance(config, str):
+        return _URL_PASSWORD_RE.sub(
+            lambda match: match.group(1) + REDACTED + match.group(2), config)
+    return config
+
+
 def config_to_df(
     job_id: str,
     run_time: datetime.datetime,
@@ -114,11 +189,11 @@ def config_to_df(
     db_configs: list[dict],
 ):
     configs = []
-    config = {
+    config = redact_secrets({
         "experiment_config": experiment_config,
         "model_config": model_config,
         "db_configs": db_configs,
-    }
+    })
     df = pd.json_normalize(config, sep=".")
     d_flat = df.to_dict(orient="records")[0]
     for key in d_flat:

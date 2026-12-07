@@ -185,7 +185,19 @@ class TestSubmit(_BackendTestBase):
         self.backend.submit(self.spec, WorkerPool(name="pool-b"), 900)
         pod_spec = _job_body(self.backend).spec.template.spec
         self.assertEqual(
-            pod_spec.node_selector["cloud.google.com/gke-nodepool"], "pool-b")
+            pod_spec.node_selector, {"evalbench.io/worker-pool": "pool-b"})
+        self.assertNotIn("cloud.google.com/gke-nodepool", pod_spec.node_selector)
+
+    def test_default_selector_cannot_match_an_untainted_non_worker_pool(self):
+        # Even if a run config names the eval server's own pool, the default
+        # selector requires the worker-pool-only label that only dedicated
+        # worker pools carry.
+        self.backend.submit(self.spec, WorkerPool(name="default-pool"), 900)
+        pod_spec = _job_body(self.backend).spec.template.spec
+        self.assertEqual(
+            pod_spec.node_selector,
+            {"evalbench.io/worker-pool": "default-pool"})
+        self.assertNotIn("cloud.google.com/gke-nodepool", pod_spec.node_selector)
 
     def test_merges_per_pool_node_selector(self):
         pool = WorkerPool(name="pool-b", node_selector={"disktype": "ssd"})
@@ -193,7 +205,7 @@ class TestSubmit(_BackendTestBase):
         pod_spec = _job_body(self.backend).spec.template.spec
         self.assertEqual(pod_spec.node_selector["disktype"], "ssd")
         self.assertEqual(
-            pod_spec.node_selector["cloud.google.com/gke-nodepool"], "pool-b")
+            pod_spec.node_selector["evalbench.io/worker-pool"], "pool-b")
 
     def test_tolerates_the_dedicated_worker_taint(self):
         self.backend.submit(self.spec, WorkerPool(name="pool-a"), 900)

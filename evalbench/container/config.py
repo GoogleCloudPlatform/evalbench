@@ -9,9 +9,14 @@ import os
 
 from util.config import parse_timeout_seconds
 
-# GKE labels every node with its node pool name under this key, so a plain
-# `nodeSelector` is all that is needed to pin a Job to one worker pool.
-DEFAULT_POOL_LABEL = "cloud.google.com/gke-nodepool"
+# Dedicated worker pools created by `evalbench_service/k8s/worker_pools.sh`
+# carry this label (`evalbench.io/worker-pool=<pool>`). Selecting on a
+# worker-pool-only label -- rather than GKE's `cloud.google.com/gke-nodepool`,
+# which every node pool carries -- ensures a case pod cannot schedule onto
+# the eval server's own untainted node pool even if a run config names it in
+# `worker_pools` (a toleration permits tainted nodes; it does not block
+# untainted ones).
+DEFAULT_POOL_LABEL = "evalbench.io/worker-pool"
 
 # Worker pools created by `evalbench_service/k8s/worker_pools.sh` carry this
 # taint so that only eval-case Jobs (which tolerate it) land on them and the
@@ -83,6 +88,27 @@ DEFAULT_INHERITED_ENV = (
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_LOCATION",
 )
+
+# What a run config that is sent to the eval server may set in
+# `containerization:`: whether to containerize, on which worker pools, and how
+# much each case gets. Every other setting decides which code a case pod runs,
+# as whom, where, and what it can reach. The agent under eval runs arbitrary
+# commands in that pod, so those settings belong to whoever deploys the eval
+# server, not to whoever sends it a run. See `reject_server_owned_settings`.
+RUN_CONFIG_KEYS = frozenset({
+    "enabled",
+    "worker_pools",
+    "max_concurrent_per_pool",
+    "resources",
+    "env",
+    "job_timeout",
+    "poll_interval_seconds",
+    "ttl_seconds_after_finished",
+    "keep_failed_jobs",
+    "image_pull_grace_seconds",
+    "unschedulable_grace_seconds",
+})
+RUN_CONFIG_POOL_KEYS = frozenset({"name", "max_concurrent", "resources"})
 
 
 @dataclass
@@ -310,6 +336,46 @@ def containerization_requested(config: Optional[dict]) -> bool:
     return isinstance(raw, dict) and bool(raw.get("enabled", False))
 
 
+def reject_server_owned_settings(config: Any) -> None:
+    """Raises ValueError if a run config sets what only the server may set.
+
+    For a run config that arrives over the `EvalConfig` RPC. In
+    `containerization:` it may set `RUN_CONFIG_KEYS` and nothing else, whether
+    the block is enabled or not. A setting that is added later is therefore
+    the server's until it is listed there. A config that an operator runs
+    from the command line is their own, and is not checked.
+    """
+    raw = config.get("containerization") if isinstance(config, dict) else None
+    if not isinstance(raw, dict):
+        return
+    found = {
+        f"containerization.{key}" for key in raw if key not in RUN_CONFIG_KEYS}
+    pools = raw.get("worker_pools")
+    for pool in pools if isinstance(pools, list) else []:
+        if isinstance(pool, dict):
+            found.update(
+                f"containerization.worker_pools[].{key}"
+                for key in pool if key not in RUN_CONFIG_POOL_KEYS)
+    if found:
+        raise ValueError(
+            f"A run config sent to the eval server cannot set "
+            f"{', '.join(sorted(found))}. In `containerization:` it can set "
+            f"only {', '.join(sorted(RUN_CONFIG_KEYS))}, and in a "
+            f"`worker_pools` entry only "
+            f"{', '.join(sorted(RUN_CONFIG_POOL_KEYS))}. The deployment of "
+            f"the eval server sets the rest.")
+
+
+def _default_namespace() -> str:
+    """The namespace of the cases when the run config names none.
+
+    Under the eval server that is the server's own namespace (POD_NAMESPACE,
+    from the Deployment's downward API). The rights of the dispatcher are
+    namespaced, and a Job can only be owned by a pod in its own namespace.
+    """
+    return os.environ.get("POD_NAMESPACE") or DEFAULT_NAMESPACE
+
+
 def load_containerization_config(config: dict) -> ContainerizationConfig:
     """Reads `containerization:` out of a run config.
 
@@ -358,7 +424,7 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         enabled=True,
         backend=backend,
         image=image,
-        namespace=raw.get("namespace") or DEFAULT_NAMESPACE,
+        namespace=raw.get("namespace") or _default_namespace(),
         service_account=raw.get("service_account") or DEFAULT_SERVICE_ACCOUNT,
         worker_pools=pools,
         pool_selector_label=raw.get(
