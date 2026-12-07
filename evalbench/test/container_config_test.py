@@ -225,6 +225,13 @@ class _RecordingDict(dict):
         super().__init__(*args, **kwargs)
         self.read = set()
 
+    def __eq__(self, other):
+        if isinstance(other, _RecordingDict):
+            return dict(self) == dict(other) and self.read == other.read
+        if isinstance(other, dict):
+            return dict(self) == dict(other)
+        return NotImplemented
+
     def get(self, key, default=None):
         self.read.add(key)
         return super().get(key, default)
