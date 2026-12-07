@@ -3,11 +3,28 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
+import re
 import threading
 import time
 
 from container.config import ContainerizationConfig, WorkerPool
 from container.spec import EvalCaseSpec
+
+_GCS_URI_RE = re.compile(r"^gs://([A-Za-z0-9._-]+)/([^\s\x00-\x1f\x7f]+)$")
+
+
+def is_valid_gcs_uri(uri: Any) -> bool:
+    """Returns True if `uri` is a well-formed `gs://<bucket>/<object>` URI."""
+    if not isinstance(uri, str):
+        return False
+    match = _GCS_URI_RE.fullmatch(uri)
+    if not match:
+        return False
+    bucket, obj = match.groups()
+    if bucket in (".", ".."):
+        return False
+    return all(part and part not in (".", "..") for part in obj.split("/"))
+
 
 # The case runner brackets its JSON payload with these so the orchestrator can
 # recover the result from container logs regardless of what else the harness,
@@ -39,6 +56,10 @@ class CaseResult:
     # "startup" (the container could not start), "timeout", "cancelled" or
     # "infrastructure". None when the case itself reported the error.
     failure_category: Optional[str] = None
+    # Where the case pod uploaded its sandbox home, when
+    # `reporting.gcs_artifacts` is configured. Set on failures too: those are
+    # the cases worth debugging.
+    artifact_uri: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -52,6 +73,7 @@ class CaseResult:
             scoring_results=payload.get("scoring_results") or [],
             error=payload.get("error"),
             agent_version=payload.get("agent_version"),
+            artifact_uri=payload.get("artifact_uri"),
         )
 
 
@@ -256,4 +278,18 @@ def validate_result_payload(
     err = payload.get("error")
     if err is not None and not isinstance(err, str):
         return f"payload 'error' must be a string, got {type(err).__name__}"
+    artifact_uri = payload.get("artifact_uri")
+    if artifact_uri is not None and not is_valid_gcs_uri(artifact_uri):
+        return (
+            f"payload 'artifact_uri' must be a valid gs:// URI, "
+            f"got {artifact_uri!r}"
+        )
+    for row in payload.get("agent_results") or []:
+        if isinstance(row, dict) and row.get("artifact_uri") is not None:
+            row_uri = row["artifact_uri"]
+            if not is_valid_gcs_uri(row_uri):
+                return (
+                    f"payload row 'artifact_uri' must be a valid gs:// URI, "
+                    f"got {row_uri!r}"
+                )
     return None

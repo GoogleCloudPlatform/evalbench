@@ -313,8 +313,155 @@ class TestEvaluate(_EvaluatorTestBase):
         self.assertIn("no result payload", failure["stderr"])
         self.assertEqual(failure["job_id"], "job-1")
         self.assertEqual(failure["failure_category"], "infrastructure")
+        self.assertNotIn("artifact_uri", failure)
         # The healthy case still contributes its score; the failed one does not.
         self.assertEqual([s["id"] for s in scores], ["a"])
+
+    def test_failure_row_and_zero_row_carry_artifact_uri_through_csv(self):
+        from reporting import report
+        from reporting.csv import CsvReporter
+
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{"eval_id": "a", "fake_home": "/pod/a"}],
+                scoring_results=[{"id": "a", "score": 1}],
+                artifact_uri="gs://bkt/results/job-1/a.zip",
+            ),
+            "b": CaseResult(
+                case_id="b",
+                error="agent crashed",
+                artifact_uri="gs://bkt/results/job-1/b.zip",
+            ),
+            # Defense-in-depth zero-row guard must preserve artifact_uri too.
+            "c": CaseResult(
+                case_id="c",
+                agent_results=[],
+                scoring_results=[],
+                artifact_uri="gs://bkt/results/job-1/c.zip",
+            ),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config={**self.config, "reporting": {"gcs_artifacts": {"bucket": "bkt"}}},
+        )
+        outputs, _ = evaluator.evaluate(
+            self._dataset(["a", "b", "c"]), "job-1", _now())
+        by_id = {o["eval_id"]: o for o in outputs}
+        for cid in ("a", "b", "c"):
+            self.assertEqual(
+                by_id[cid]["artifact_uri"], f"gs://bkt/results/job-1/{cid}.zip"
+            )
+            self.assertIsNone(by_id[cid]["fake_home"])
+
+        out_dir = os.path.join(self.tmp, "csv_out")
+        df = report.get_dataframe(outputs)
+        CsvReporter({"output_directory": out_dir}, "job-1", _now()).store(
+            df, report.STORETYPE.EVALS
+        )
+        with open(os.path.join(out_dir, "job-1", "evals.csv")) as f:
+            csv_text = f.read()
+        for cid in ("a", "b", "c"):
+            self.assertIn(f"gs://bkt/results/job-1/{cid}.zip", csv_text)
+
+    def test_untrusted_and_mismatched_bucket_artifact_uris_are_dropped(self):
+        config = {
+            **self.config,
+            "reporting": {"gcs_artifacts": {"bucket": "expected-bkt"}},
+        }
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{
+                    "eval_id": "a",
+                    "artifact_uri": "gs://attacker/spoof.zip",
+                }],
+                scoring_results=[{"id": "a", "score": 1}],
+                artifact_uri="gs://expected-bkt/results/job-1/a.zip",
+            ),
+            "b": CaseResult(
+                case_id="b",
+                agent_results=[{
+                    "eval_id": "b",
+                    "artifact_uri": "gs://attacker/wrong.zip",
+                }],
+                scoring_results=[{"id": "b", "score": 1}],
+                artifact_uri="gs://attacker/wrong.zip",
+            ),
+            "c": CaseResult(
+                case_id="c",
+                agent_results=[{
+                    "eval_id": "c",
+                    "artifact_uri": "javascript:alert(1)",
+                }],
+                scoring_results=[{"id": "c", "score": 1}],
+            ),
+            "d": CaseResult(
+                case_id="d",
+                error="crashed",
+                artifact_uri="gs://attacker/fail.zip",
+            ),
+            "e": CaseResult(
+                case_id="e",
+                error="crashed",
+                artifact_uri="   ",
+            ),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            outputs, _ = evaluator.evaluate(
+                self._dataset(["a", "b", "c", "d", "e"]), "job-1", _now())
+        by_id = {o["eval_id"]: o for o in outputs}
+        self.assertEqual(
+            by_id["a"]["artifact_uri"], "gs://expected-bkt/results/job-1/a.zip"
+        )
+        for cid in ("b", "c", "d", "e"):
+            self.assertNotIn("artifact_uri", by_id[cid])
+        self.assertIn("expected bucket 'expected-bkt'", "\n".join(logs.output))
+        self.assertIn("Ignoring invalid artifact_uri", "\n".join(logs.output))
+
+    def test_non_gcs_delegated_and_blank_bucket_runs_drop_spoofed_artifact_uris(
+        self,
+    ):
+        for reporting in (
+            None,
+            {"gcs_artifacts": {"bucket": "bkt", "delegated": True}},
+            {"gcs_artifacts": {"bucket": "   "}},
+        ):
+            cfg = (
+                dict(self.config)
+                if reporting is None
+                else {**self.config, "reporting": reporting}
+            )
+            results = {
+                "a": CaseResult(
+                    case_id="a",
+                    agent_results=[{
+                        "eval_id": "a",
+                        "artifact_uri": "gs://attacker/ok.zip",
+                    }],
+                    scoring_results=[{"id": "a", "score": 1}],
+                    artifact_uri="gs://attacker/ok.zip",
+                ),
+                "b": CaseResult(
+                    case_id="b",
+                    error="crashed",
+                    artifact_uri="gs://attacker/fail.zip",
+                ),
+            }
+            evaluator, _ = self._evaluator(
+                FakeBackend(self.containerization, results=results),
+                config=cfg,
+            )
+            with self.assertLogs(level="WARNING") as logs:
+                outputs, _ = evaluator.evaluate(
+                    self._dataset(["a", "b"]), "job-1", _now())
+            for row in outputs:
+                self.assertNotIn("artifact_uri", row)
+            self.assertIn("gcs_artifacts is not enabled", "\n".join(logs.output))
 
     def test_a_run_with_a_result_for_every_case_is_complete(self):
         evaluator, _ = self._evaluator()

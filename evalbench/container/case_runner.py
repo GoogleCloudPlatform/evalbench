@@ -19,6 +19,13 @@ import os
 import signal
 import sys
 import traceback
+from typing import Optional
+
+# Bound sandbox archive size and upload time so a sparse/huge file or stalled
+# GCS upload never triggers ephemeral-storage eviction or activeDeadlineSeconds
+# before `_emit()` writes the result.
+_SANDBOX_UPLOAD_TIMEOUT_SECONDS = 60.0
+_MAX_SANDBOX_ARCHIVE_BYTES = 256 * 1024 * 1024
 
 # Match how supervisord launches eval_server.py: run by path so the package
 # root is on sys.path and the flat intra-package imports resolve.
@@ -115,11 +122,37 @@ def run_case(case_dir: str) -> dict:
     run_time = _parse_run_time(spec.run_time_iso)
     errors = _ErrorCapture()
     logging.getLogger().addHandler(errors)
+    eval_exc: Optional[Exception] = None
+    eval_tb: Optional[str] = None
+    eval_outputs: list = []
+    scoring_results: list = []
     try:
         eval_outputs, scoring_results = evaluator.evaluate(
             [item], spec.job_id, run_time)
+    except Exception as e:
+        logging.exception("case: evaluation of %s raised", spec.case_id)
+        eval_exc = e
+        eval_tb = traceback.format_exc()
     finally:
         logging.getLogger().removeHandler(errors)
+
+    sandbox_dir = getattr(evaluator.generator, "fake_home", None) or fake_home
+    if not sandbox_dir and eval_outputs and isinstance(eval_outputs[0], dict):
+        sandbox_dir = eval_outputs[0].get("fake_home")
+    artifact_uri = _publish_sandbox(config, spec, sandbox_dir, eval_outputs)
+    agent_version = getattr(evaluator, "agent_version", None)
+
+    if eval_exc is not None:
+        # A crashed case is the one someone will want to debug, so still ship
+        # whatever the agent left in its sandbox.
+        return {
+            "case_id": spec.case_id,
+            "agent_results": [],
+            "scoring_results": [],
+            "agent_version": agent_version,
+            "error": f"{type(eval_exc).__name__}: {eval_exc}\n{eval_tb}",
+            "artifact_uri": artifact_uri,
+        }
 
     # The evaluator catches an exception raised while running a scenario and
     # only logs it, returning no row. This runner always runs exactly one
@@ -138,9 +171,92 @@ def run_case(case_dir: str) -> dict:
         "scoring_results": scoring_results,
         # Resolved here, where the generator actually runs: the orchestrator
         # never instantiates one, and reporting records it per run.
-        "agent_version": evaluator.agent_version,
+        "agent_version": agent_version,
         "error": error,
+        "artifact_uri": artifact_uri,
     }
+
+
+def _gcs_artifacts_config(config: dict) -> Optional[dict]:
+    """Returns the `reporting.gcs_artifacts` block this case honours, if any.
+
+    Mirrors `reporting.get_reporters`: a `delegated` block means another
+    component owns artifact upload, so the case must not upload either.
+    """
+    reporting = config.get("reporting") if isinstance(config, dict) else None
+    gcs = reporting.get("gcs_artifacts") if isinstance(reporting, dict) else None
+    if not isinstance(gcs, dict) or gcs.get("delegated", False):
+        return None
+    bucket = gcs.get("bucket")
+    if not isinstance(bucket, str) or not bucket.strip():
+        return None
+    return gcs
+
+
+def _publish_sandbox(
+    config: dict,
+    spec: EvalCaseSpec,
+    fake_home: Optional[str],
+    eval_outputs: list,
+    bucket_factory=None,
+) -> Optional[str]:
+    """Uploads this case's sandbox home and updates rows to point at it.
+
+    Clears each row's container-local `fake_home` whether or not GCS upload
+    is configured or succeeds, so the eval server's `GcsReporter` never tries
+    to zip a pod-local path. Returns the `gs://` URI or None; never raises.
+    """
+    uri: Optional[str] = None
+    gcs = _gcs_artifacts_config(config)
+    norm_home = os.path.normpath(fake_home) if fake_home else ""
+    is_real_dir = (
+        bool(fake_home)
+        and not (os.path.islink(fake_home) or os.path.islink(norm_home))
+        and os.path.isdir(norm_home)
+    )
+    if gcs and is_real_dir:
+        try:
+            from reporting.gcs_artifact import (
+                DEFAULT_PATH_PREFIX,
+                artifact_blob_name,
+                zip_and_upload_dir,
+            )
+
+            if bucket_factory is None:
+                from google.cloud import storage
+
+                def bucket_factory(name: str):
+                    return storage.Client().bucket(name)
+
+            blob_name = artifact_blob_name(
+                gcs.get("path_prefix") or DEFAULT_PATH_PREFIX,
+                spec.job_id,
+                str(spec.case_id),
+            )
+            uri = zip_and_upload_dir(
+                norm_home,
+                bucket_factory(gcs["bucket"].strip()),
+                blob_name,
+                timeout=_SANDBOX_UPLOAD_TIMEOUT_SECONDS,
+                max_bytes=_MAX_SANDBOX_ARCHIVE_BYTES,
+            )
+        except Exception:
+            logging.exception("case: failed to publish sandbox %s", fake_home)
+            uri = None
+    elif gcs:
+        logging.warning(
+            "case: gcs_artifacts is configured but sandbox %r is missing or "
+            "not a real directory; skipping upload",
+            fake_home,
+        )
+
+    for row in eval_outputs:
+        if not isinstance(row, dict):
+            continue
+        row["fake_home"] = None
+        if uri:
+            row["artifact_uri"] = uri
+    return uri
 
 
 class _ErrorCapture(logging.Handler):
