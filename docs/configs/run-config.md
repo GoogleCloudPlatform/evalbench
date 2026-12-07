@@ -20,9 +20,6 @@ This section defines the primary resources used during evaluation, including the
 | `scenarios`      | Optional     | A list of specific scenario IDs to run (only applies to scenario-based agentic datasets like `gemini-cli-format` or `cortado-format`). Defaults to empty (runs all scenarios). |
 | `scenario_pattern` | Optional     | A glob pattern of scenario IDs to run (only applies to scenario-based agentic datasets). Defaults to None (runs all scenarios). |
 | `eval_case_timeout` | Optional     | Maximum execution duration allowed per individual scenario (e.g. `'300s'`, `'5m'`, `'1h30m'`). Applicable to scenario-based agent evaluations. |
-| `set_up_script` | Optional     | Path to a bash script that runs before the evaluation. Its first argument is the session directory (eval server) or the output directory of the job (local run). On the eval server, the run fails before the evaluation starts if the script exits with a non-zero code or exceeds `script_timeout`. |
-| `tear_down_script` | Optional     | Path to a bash script that runs after the evaluation, with the same argument. |
-| `script_timeout` | Optional     | Maximum duration of each run of `set_up_script` and `tear_down_script` (e.g. `'300s'`, `'30m'`). At the limit, EvalBench stops the script and its child processes. Defaults to `1h` on the eval server and to no limit for a local run. |
 
 ### `num_trials` examples
 
@@ -116,6 +113,30 @@ setup_directory/
 │   │   ├── table_two_data.csv
 │   │   ├── table_three_data.csv
 ```
+
+### Setup and teardown scripts
+
+`set_up_script` and `tear_down_script` run a bash script before and after the evaluation, for example to create and delete cloud resources. They do not depend on `setup_directory`.
+
+| **Key** | **Required** | **Description** |
+| ------- | ------------ | --------------- |
+| `set_up_script` | Optional | Path to a bash script that runs before the evaluation. |
+| `tear_down_script` | Optional | Path to a bash script that runs after the evaluation. |
+| `script_timeout` | Optional | Time limit for each script (e.g. `'300s'`, `'30m'`). At the limit, EvalBench stops the script and its child processes (on Windows, only the script). Defaults to no limit for a local run and to `1h` in gRPC service mode. |
+
+EvalBench runs each script as `bash <script> <directory>`. It writes the script output to `setup_execution.log` or `teardown_execution.log` in that directory. The directory and the result of a failure depend on the mode:
+
+| | **Local run** | **gRPC service mode** |
+| --- | --- | --- |
+| Directory | `<output_directory>/<job_id>` of the `csv` reporter (default `results/<job_id>`) | `/tmp_sessions/<session_id>` |
+| `set_up_script` exits with a non-zero code or reaches `script_timeout` | EvalBench logs the error and runs the evaluation. | The run fails with `FAILED_PRECONDITION`. The evaluation and `tear_down_script` do not run. |
+| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | Only after a successful run. |
+
+In both modes:
+ - If a script file does not exist, EvalBench logs an error and continues.
+ - The exit code of `tear_down_script` does not change the result of the run.
+
+In gRPC service mode, the scripts do not run with the `grpc_proxy` and `agent_grpc_proxy` generators.
 
 ## 4. Scorer Related Configurations
 
