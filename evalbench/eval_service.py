@@ -26,7 +26,7 @@ from util.config import update_google3_relative_paths, set_session_configs, conf
 from util.config import with_agent_version
 from util.config import get_script_timeout
 from util import get_SessionManager
-from util.scriptrunner import run_script
+from util.scriptrunner import run_script, TIMEOUT_RETURN_CODE
 import sys
 from util.sessionmgr import SESSION_RESOURCES_PATH
 from util.eval_executor import get_eval_executor
@@ -67,6 +67,21 @@ DEFAULT_SCRIPT_TIMEOUT_SECONDS = 3600.0
 class EmptyEvalResultError(Exception):
     """Raised when an Eval run produces no result rows — a client/config issue,
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
+
+
+class SetUpScriptError(Exception):
+    """Raised when set_up_script fails, so that the evaluation does not run on
+    a broken set-up. Translated to gRPC FAILED_PRECONDITION."""
+
+    def __init__(self, script_path: str, return_code: int, timeout_seconds: float):
+        if return_code == TIMEOUT_RETURN_CODE:
+            reason = f"timed out after {timeout_seconds:g}s (script_timeout)"
+        else:
+            reason = f"failed with return code {return_code}"
+        super().__init__(
+            f"set_up_script '{script_path}' {reason}. The evaluation did not "
+            "run. The script output is in the server log and in "
+            "setup_execution.log of the session directory.")
 
 
 async def _run_script_off_loop(
@@ -247,8 +262,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 if os.path.exists(set_up_script):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
-                    await _run_script_off_loop(
+                    return_code = await _run_script_off_loop(
                         set_up_script, session_dir, "setup", script_timeout)
+                    if return_code != 0:
+                        raise SetUpScriptError(
+                            set_up_script, return_code, script_timeout)
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
@@ -332,6 +350,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
 
             return eval_response_pb2.EvalResponse(response=response, session_id=session_id)
+
+        except SetUpScriptError as e:
+            logging.warning(f"Eval did not run: {e}")
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")

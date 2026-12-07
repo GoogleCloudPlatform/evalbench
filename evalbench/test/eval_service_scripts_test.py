@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import grpc
+
 import eval_service
 from util.context import rpc_id_var
 
@@ -84,6 +86,34 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
         # The set-up script sleeps for 1s: about 20 ticks on a free loop. A
         # loop that the script blocks gives 0 ticks in that time.
         self.assertGreaterEqual(ticks, 10)
+
+    def _assert_eval_did_not_run(self, response, reason: str):
+        self.context.set_code.assert_called_once_with(
+            grpc.StatusCode.FAILED_PRECONDITION)
+        details = self.context.set_details.call_args.args[0]
+        self.assertIn("set_up_script", details)
+        self.assertIn(reason, details)
+        self.assertEqual(response.response, "")
+        self.get_orchestrator.assert_not_called()
+
+    async def test_failed_set_up_script_stops_the_eval(self):
+        self.config["set_up_script"] = self._script(
+            "setup.sh", "echo broken\nexit 3\n")
+        response = await self._eval()
+        self._assert_eval_did_not_run(response, "failed with return code 3")
+
+    async def test_set_up_script_that_times_out_stops_the_eval(self):
+        self.config["script_timeout"] = "1s"
+        self.config["set_up_script"] = self._script("setup.sh", "sleep 300\n")
+        response = await self._eval()
+        self._assert_eval_did_not_run(response, "timed out after 1s")
+
+    async def test_failed_tear_down_script_does_not_fail_the_eval(self):
+        self.config["tear_down_script"] = self._script(
+            "teardown.sh", "exit 3\n")
+        response = await self._eval()
+        self.assertEqual(response.response, "job1")
+        self.context.set_code.assert_not_called()
 
 
 if __name__ == "__main__":
