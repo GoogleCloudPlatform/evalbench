@@ -17,11 +17,9 @@
 # Trigger paths:
 #   1. Automatic review on same-repo, non-draft, human-authored PRs
 #      (`opened`, `ready_for_review`). Excludes forks and bots.
-#   2. Manual label trigger (`gemini-review`) on same-repo PRs (`pull_request`)
-#      or fork PRs (`pull_request_target`; adding labels requires triage access,
-#      and the review workflow checks out only the base commit).
-#   3. Manual comment trigger (`@gemini-cli /review [optional focus]`) on a PR
-#      from an OWNER, MEMBER, or COLLABORATOR.
+#   2. Manual label trigger (`gemini-review`) on same-repo PRs (`pull_request`).
+#   3. Manual comment trigger (`@gemini-cli /review [optional focus]`) on any
+#      PR (including fork PRs) from an OWNER, MEMBER, or COLLABORATOR.
 
 name: 'Gemini Review Dispatch'
 
@@ -29,15 +27,8 @@ on:
   pull_request:
     types: ['opened', 'ready_for_review', 'labeled']
 
-  # Used only when a maintainer adds the `gemini-review` label to a fork PR
-  # (labels require triage access). SECURITY: the called workflow checks out
-  # only the base branch commit and reads the PR solely via GitHub MCP tools,
-  # with all shell tools disabled.
-  pull_request_target:
-    types: ['labeled']
-
   # Gated below to PR comments starting with `@gemini-cli /review` from an
-  # OWNER, MEMBER, or COLLABORATOR.
+  # OWNER, MEMBER, or COLLABORATOR (works for both same-repo and fork PRs).
   issue_comment:
     types: ['created']
 
@@ -63,12 +54,6 @@ jobs:
       ) || (
         github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.action == 'labeled' &&
-        github.event.sender.type == 'User' &&
-        github.event.label.name == 'gemini-review'
-      ) || (
-        github.event_name == 'pull_request_target' &&
-        github.event.pull_request.head.repo.full_name != github.repository &&
         github.event.action == 'labeled' &&
         github.event.sender.type == 'User' &&
         github.event.label.name == 'gemini-review'
