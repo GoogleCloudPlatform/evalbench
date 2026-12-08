@@ -14,6 +14,8 @@
 
 """Unit tests for .github/scripts/antigravity_pr_review.py."""
 
+import asyncio
+import base64
 import importlib.util
 import pathlib
 import sys
@@ -496,3 +498,100 @@ def test_readonly_github_tools_safety_and_ref_resolution():
     patch_text = tools["get_pr_file_patch"]("evalbench/foo.py")
     assert "R  11| +line11_added" in patch_text
     assert "not part of this pull request" in tools["get_pr_file_patch"]("missing.py")
+
+
+def test_is_excluded_from_reviewable_size_dotfile_safety():
+    assert review_mod.is_excluded_from_reviewable_size("./uv.lock") is True
+    assert review_mod.is_excluded_from_reviewable_size(".uv.lock") is False
+    assert review_mod.is_excluded_from_reviewable_size(".github/workflows/gemini-review.yml") is False
+
+
+def test_get_file_contents_empty_file_and_out_of_range_start_line():
+    client = review_mod.GitHubClient(
+        token="test-token",
+        repository="GoogleCloudPlatform/evalbench",
+    )
+    with mock.patch.object(
+        client,
+        "_request_json",
+        return_value={"encoding": "base64", "size": 0, "content": ""},
+    ):
+        result = client.get_file_contents("evalbench/__init__.py", "abc123")
+        assert "empty file" in result
+
+    encoded = base64.b64encode(b"line1\nline2\n").decode("ascii")
+    with mock.patch.object(
+        client,
+        "_request_json",
+        return_value={"encoding": "base64", "size": 12, "content": encoded},
+    ):
+        result = client.get_file_contents("evalbench/a.py", "abc123", start_line=10, end_line=20)
+        assert "exceeds file length 2" in result
+
+
+def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_path):
+    summary_file = tmp_path / "step_summary.md"
+    monkeypatch.setenv("REPOSITORY", "GoogleCloudPlatform/evalbench")
+    monkeypatch.setenv("PULL_REQUEST_NUMBER", "748")
+    monkeypatch.setenv("HEAD_SHA", "stale_sha_0000")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret_token")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(_REPO_ROOT))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    pr_data = {
+        "title": "Fix scorer",
+        "body": "Details",
+        "base": {"ref": "main", "sha": "base_sha_1111"},
+        "head": {"ref": "fix/scorer", "sha": "live_sha_2222"},
+    }
+    pr_files = [
+        {
+            "filename": "evalbench/foo.py",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2,
+            "patch": SAMPLE_PATCH,
+        }
+    ]
+    fake_review = review_mod.ReviewOutput(
+        verdict="Ready pending CI.",
+        classification="evalbench/scorers/",
+        inline_comments=[
+            review_mod.InlineComment(
+                path="evalbench/foo.py",
+                line=11,
+                side="RIGHT",
+                severity="high",
+                category="broken",
+                body="Handle empty input.",
+            )
+        ],
+    )
+
+    observed_env_has_token = []
+    submitted_payloads = []
+
+    async def fake_run_agent(**kwargs):
+        observed_env_has_token.append("GITHUB_TOKEN" in review_mod.os.environ)
+        return fake_review
+
+    def fake_create_review(self, pr_number, payload):
+        submitted_payloads.append((pr_number, payload))
+        return {"id": 1234, "html_url": "https://github.com/org/repo/pull/748#pullrequestreview-1234"}
+
+    with (
+        mock.patch.object(review_mod.GitHubClient, "get_pull_request", return_value=pr_data),
+        mock.patch.object(review_mod.GitHubClient, "list_pull_request_files", return_value=pr_files),
+        mock.patch.object(review_mod.GitHubClient, "create_pull_request_review", fake_create_review),
+        mock.patch.object(review_mod, "run_review_agent", side_effect=fake_run_agent),
+    ):
+        exit_code = asyncio.run(review_mod.run_from_env())
+
+    assert exit_code == 0
+    assert observed_env_has_token == [False]
+    assert len(submitted_payloads) == 1
+    assert submitted_payloads[0][0] == 748
+    assert submitted_payloads[0][1]["commit_id"] == "live_sha_2222"
+    assert submitted_payloads[0][1]["event"] == "COMMENT"
+    assert "Review ID:** `1234`" in summary_file.read_text(encoding="utf-8")

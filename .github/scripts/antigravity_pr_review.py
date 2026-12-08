@@ -225,7 +225,9 @@ class GitHubAPIError(RuntimeError):
 
 def is_excluded_from_reviewable_size(filename: str) -> bool:
     """Returns True if filename is excluded from Phase 0 hand-written counts."""
-    normalized = filename.lstrip("./")
+    normalized = filename
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
     if normalized in ("uv.lock", "CHANGELOG.md"):
         return True
     if fnmatch.fnmatch(normalized, "evalbench/evalproto/*_pb2*"):
@@ -496,6 +498,9 @@ class GitHubClient:
             names = [str(item.get("path", "")) for item in data[:100]]
             return "Directory contents:\n" + "\n".join(names)
 
+        if data.get("encoding") == "base64" and data.get("size") == 0 and not data.get("content"):
+            return f"File: {safe_path} (ref={safe_ref}, empty file)"
+
         if data.get("encoding") != "base64" or not data.get("content"):
             size = data.get("size", "unknown")
             return (
@@ -511,6 +516,11 @@ class GitHubClient:
         if total_lines == 0:
             return f"File: {safe_path} (ref={safe_ref}, empty file)"
         start_idx = max(1, start_line)
+        if start_idx > total_lines:
+            return (
+                f"File: {safe_path} (ref={safe_ref}, requested "
+                f"start_line={start_idx} exceeds file length {total_lines})"
+            )
         end_idx = min(total_lines, max(start_idx, end_line))
         slice_lines = [
             f"{idx:5d}: {lines[idx - 1]}"
@@ -1349,9 +1359,8 @@ async def run_review_agent(
         async with Agent(config) as agent:
             response = await agent.chat(prompt)
             structured = await response.structured_output()
-            text = ""
-            if structured is None:
-                text = await response.text()
+            # response.text() replays the already-buffered stream in memory.
+            text = await response.text()
             return parse_review_output(structured, fallback_text=text)
 
 
@@ -1387,9 +1396,11 @@ async def run_from_env() -> int:
     pr_data = client.get_pull_request(pr_number)
     pr_files = client.list_pull_request_files(pr_number)
 
+    # Prefer the live head SHA from pr_data so head file reads and review
+    # commit_id always match the live pr_files diff fetched above.
     head_sha = (
-        os.environ.get("HEAD_SHA", "").strip()
-        or str((pr_data.get("head") or {}).get("sha") or "")
+        str((pr_data.get("head") or {}).get("sha") or "").strip()
+        or os.environ.get("HEAD_SHA", "").strip()
     )
     base_sha = str((pr_data.get("base") or {}).get("sha") or "")
 
