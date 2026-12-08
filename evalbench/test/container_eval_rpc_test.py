@@ -7,7 +7,6 @@ its status as the test expects, not as grpc.aio does.
 """
 
 import asyncio
-import copy
 import json
 import os
 import shutil
@@ -160,11 +159,18 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             "orchestrator": "agent",
             "model_config": model_path,
             "eval_case_timeout": 60,
-            "containerization": {
-                "enabled": True,
-                "worker_pools": [{"name": "pool-a", "max_concurrent": 1}],
-            },
+            "containerization": True,
         }
+        # Worker pools and per-pool capacity are owned by the server deployment.
+        env_patcher = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "EVALBENCH_WORKER_POOLS": "pool-a",
+                "EVALBENCH_MAX_CONCURRENT_PER_POOL": "1",
+            },
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
         self.session_id = uuid.uuid4().hex
         self.metadata = [("client-rpc-id", self.session_id)]
@@ -239,6 +245,19 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             cluster.threads[0].startswith("evalbench-container-eval"),
             cluster.threads)
 
+    async def test_a_run_with_enabled_mapping_also_works(self):
+        cluster = self._cluster()
+        config = {**self.config, "containerization": {"enabled": True}}
+        self.assertEqual((await self._configure(config)).response, "ack")
+
+        response = await self.stub.Eval(
+            _requests(["a"]), metadata=self.metadata)
+
+        (job_id, eval_ids), = self.reported
+        self.assertEqual(response.response, job_id)
+        self.assertEqual(eval_ids, ["a"])
+        self.assertEqual(cluster.submitted, ["a"])
+
     async def test_a_case_without_a_result_fails_the_rpc_after_reporting(self):
         self._cluster(fail_case_ids={"b"})
         await self._configure()
@@ -275,17 +294,18 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         cluster = self._cluster(hold_cases=True)
-        config = copy.deepcopy(self.config)
-        config["containerization"]["worker_pools"][0]["max_concurrent"] = 2
-        await self._configure(config)
-        call = self.stub.Eval(
-            _requests(["a", "b", "c"]), metadata=self.metadata)
-        await self._until(
-            lambda: len(cluster.submitted) == 2, "both slots are running")
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_MAX_CONCURRENT_PER_POOL": "2"}
+        ):
+            await self._configure()
+            call = self.stub.Eval(
+                _requests(["a", "b", "c"]), metadata=self.metadata)
+            await self._until(
+                lambda: len(cluster.submitted) == 2, "both slots are running")
 
-        self.assertTrue(call.cancel())
+            self.assertTrue(call.cancel())
 
-        await self._until(lambda: cluster.closed, "the evaluation has ended")
+            await self._until(lambda: cluster.closed, "the evaluation has ended")
         self.assertEqual(sorted(cluster.cancelled), ["a", "b"])
         self.assertEqual(sorted(cluster.abandoned), ["a", "b"])
         self.assertEqual(sorted(cluster.submitted), ["a", "b"])
@@ -310,20 +330,21 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelling_an_rpc_leaves_the_others_of_its_session(self):
         cluster = self._cluster(hold_cases=True)
-        config = copy.deepcopy(self.config)
-        config["containerization"]["worker_pools"][0]["max_concurrent"] = 2
-        await self._configure(config)
-        first = self.stub.Eval(_requests(["a"]), metadata=self.metadata)
-        await self._until(lambda: cluster.submitted == ["a"], "a runs")
-        second = self.stub.Eval(_requests(["b"]), metadata=self.metadata)
-        await self._until(lambda: cluster.submitted == ["a", "b"], "b runs")
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_MAX_CONCURRENT_PER_POOL": "2"}
+        ):
+            await self._configure()
+            first = self.stub.Eval(_requests(["a"]), metadata=self.metadata)
+            await self._until(lambda: cluster.submitted == ["a"], "a runs")
+            second = self.stub.Eval(_requests(["b"]), metadata=self.metadata)
+            await self._until(lambda: cluster.submitted == ["a", "b"], "b runs")
 
-        self.assertTrue(first.cancel())
+            self.assertTrue(first.cancel())
 
-        await self._until(lambda: cluster.abandoned == ["a"], "a is stopped")
-        self.assertFalse(second.done())
-        cluster.finish_cases()
-        response = await second
+            await self._until(lambda: cluster.abandoned == ["a"], "a is stopped")
+            self.assertFalse(second.done())
+            cluster.finish_cases()
+            response = await second
         self.assertEqual(cluster.cancelled, ["a"])
         self.assertEqual(cluster.finished, ["b"])
         (job_id, eval_ids), = self.reported
@@ -332,9 +353,15 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
     async def test_eval_config_rejects_what_only_the_deployment_may_set(self):
         cluster = self._cluster()
-        config = copy.deepcopy(self.config)
-        config["containerization"].update(
-            image="other:latest", service_account="evalbench-ksa")
+        config = {
+            **self.config,
+            "containerization": {
+                "enabled": True,
+                "worker_pools": ["pool-a"],
+                "image": "other:latest",
+                "service_account": "evalbench-ksa",
+            },
+        }
 
         with self.assertRaises(grpc.aio.AioRpcError) as raised:
             await self._configure(config)
@@ -343,7 +370,8 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             raised.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         self.assertIn(
             "cannot set containerization.image, "
-            "containerization.service_account. ",
+            "containerization.service_account, "
+            "containerization.worker_pools. ",
             raised.exception.details())
         # The session did not take the config, so it cannot run it.
         with self.assertRaises(grpc.aio.AioRpcError) as raised:
