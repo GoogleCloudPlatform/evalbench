@@ -155,7 +155,7 @@ CACHE_KEY_PREFIX = "rows-v2:"
 
 def with_cache_execute(
     query: str,
-    engine_url,
+    cache_scope,
     execution_method,
     cache_client: Any,
 ) -> Tuple[Any, Any, Any]:
@@ -165,8 +165,8 @@ def with_cache_execute(
     except Exception as e:
         logging.warning(f"Failed to format query: {query} with error: {e}")
 
-    # Generate a hash of the query and database URL
-    query_hash = CACHE_KEY_PREFIX + hashlib.sha256((query + str(engine_url)).encode()).hexdigest()
+    # Generate a hash of the query and the identity of the database
+    query_hash = CACHE_KEY_PREFIX + hashlib.sha256((query + str(cache_scope)).encode()).hexdigest()
 
     # Attempt to retrieve from cache
     try:

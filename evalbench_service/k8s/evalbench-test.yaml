@@ -23,6 +23,20 @@ spec:
         env:
         - name: EVAL_DB_PASSWORD
           value: pantheon
+        # The pod's own identity, so containerized eval-case Jobs can name it
+        # as owner and be garbage-collected with it.
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         imagePullPolicy: Always
         name: evalbench-test-eval
         # go/gke-shipshape
