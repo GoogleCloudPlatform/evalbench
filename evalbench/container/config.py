@@ -89,26 +89,33 @@ DEFAULT_INHERITED_ENV = (
     "GOOGLE_CLOUD_LOCATION",
 )
 
-# What a run config that is sent to the eval server may set in
-# `containerization:`: whether to containerize, on which worker pools, and how
-# much each case gets. Every other setting decides which code a case pod runs,
-# as whom, where, and what it can reach. The agent under eval runs arbitrary
-# commands in that pod, so those settings belong to whoever deploys the eval
-# server, not to whoever sends it a run. See `reject_server_owned_settings`.
-RUN_CONFIG_KEYS = frozenset({
-    "enabled",
-    "worker_pools",
-    "max_concurrent_per_pool",
-    "resources",
-    "env",
-    "job_timeout",
-    "poll_interval_seconds",
-    "ttl_seconds_after_finished",
-    "keep_failed_jobs",
-    "image_pull_grace_seconds",
-    "unschedulable_grace_seconds",
-})
-RUN_CONFIG_POOL_KEYS = frozenset({"name", "max_concurrent", "resources"})
+# Default per-pool concurrency when neither the deployment env var
+# (`EVALBENCH_MAX_CONCURRENT_PER_POOL`) nor a local config overrides it.
+DEFAULT_MAX_CONCURRENT_PER_POOL = 8
+
+# What a run config that is sent to the eval server may set under
+# `containerization:`: only whether to enable containerization (either the
+# shorthand `containerization: true|false` or `containerization: {enabled:
+# true|false}`). Worker pools, concurrency, resources, timeouts, image,
+# namespace, service account, and every other setting belong to whoever deploys
+# the eval server, not to whoever sends it a run. See
+# `reject_server_owned_settings`.
+RUN_CONFIG_KEYS = frozenset({"enabled"})
+
+
+def _parse_positive_int(raw: Any, name: str) -> int:
+    """Parses a positive integer, rejecting booleans, floats, and <= 0."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}.")
+    try:
+        value = int(raw.strip()) if isinstance(raw, str) else raw
+    except ValueError as e:
+        raise ValueError(
+            f"{name} must be a positive integer, got {raw!r}."
+        ) from e
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}.")
+    return value
 
 
 @dataclass
@@ -124,18 +131,29 @@ class WorkerPool:
     @classmethod
     def parse(cls, raw: Any) -> "WorkerPool":
         if isinstance(raw, str):
-            return cls(name=raw)
+            name = raw.strip()
+            if not name:
+                raise ValueError(f"worker_pools entry cannot be blank: {raw!r}")
+            return cls(name=name)
         if not isinstance(raw, dict):
             raise ValueError(
                 f"worker_pools entries must be a string or a mapping, got "
                 f"{type(raw).__name__}: {raw!r}"
             )
         name = raw.get("name")
-        if not name:
-            raise ValueError(f"worker_pools entry is missing 'name': {raw!r}")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"worker_pools entry needs a non-empty string 'name': {raw!r}"
+            )
+        raw_max = raw.get("max_concurrent")
+        max_concurrent = (
+            _parse_positive_int(raw_max, "worker_pools[].max_concurrent")
+            if raw_max is not None
+            else None
+        )
         return cls(
-            name=str(name),
-            max_concurrent=raw.get("max_concurrent"),
+            name=name.strip(),
+            max_concurrent=max_concurrent,
             resources=raw.get("resources"),
             node_selector=dict(raw.get("node_selector") or {}),
         )
@@ -179,15 +197,14 @@ class SecretMount:
 class ContainerizationConfig:
     """Settings for running each eval case in its own container.
 
-    Populated from the run config::
+    In a run config sent to the eval server, a caller only opts in::
 
-        containerization:
-          enabled: true
-          worker_pools:
-            - evalbench-worker-pool-1
-            - name: evalbench-worker-pool-2
-              max_concurrent: 4
-          max_concurrent_per_pool: 8
+        containerization: true
+
+    Worker pools and concurrency come from the eval server deployment
+    (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_MAX_CONCURRENT_PER_POOL`). Local
+    CLI or programmatic configs may also pass a mapping with explicit
+    overrides.
     """
 
     enabled: bool = False
@@ -198,7 +215,7 @@ class ContainerizationConfig:
     service_account: str = DEFAULT_SERVICE_ACCOUNT
     worker_pools: list[WorkerPool] = field(default_factory=list)
     pool_selector_label: str = DEFAULT_POOL_LABEL
-    max_concurrent_per_pool: int = 8
+    max_concurrent_per_pool: int = DEFAULT_MAX_CONCURRENT_PER_POOL
     resources: dict = field(default_factory=dict)
     env: dict = field(default_factory=dict)
     # Orchestrator env vars to copy into each case container. `env` wins on a
@@ -329,41 +346,52 @@ def clamp_poll_interval(seconds: float) -> float:
 def containerization_requested(config: Optional[dict]) -> bool:
     """Whether the run config opts into containerized execution.
 
-    A cheap check for callers that only need to route (the gRPC server picks
-    an executor with it); it does not validate the block.
+    Accepts either the boolean shorthand (`containerization: true`) or the
+    mapping form (`containerization: {enabled: true}`). A cheap check for
+    callers that only need to route (the gRPC server picks an executor with
+    it); it does not validate the block.
     """
     raw = (config or {}).get("containerization")
-    return isinstance(raw, dict) and bool(raw.get("enabled", False))
+    if isinstance(raw, bool):
+        return raw
+    return isinstance(raw, dict) and raw.get("enabled") is True
 
 
 def reject_server_owned_settings(config: Any) -> None:
     """Raises ValueError if a run config sets what only the server may set.
 
-    For a run config that arrives over the `EvalConfig` RPC. In
-    `containerization:` it may set `RUN_CONFIG_KEYS` and nothing else, whether
-    the block is enabled or not. A setting that is added later is therefore
-    the server's until it is listed there. A config that an operator runs
-    from the command line is their own, and is not checked.
+    For a run config that arrives over the `EvalConfig` RPC. Under
+    `containerization`, a caller may set only `true`/`false` (or a mapping with
+    only `enabled: true|false`), whether enabled or not. Worker pools and every
+    other setting belong to the eval server deployment. A config that an
+    operator runs from the command line is their own, and is not checked.
     """
-    raw = config.get("containerization") if isinstance(config, dict) else None
-    if not isinstance(raw, dict):
+    if not isinstance(config, dict) or "containerization" not in config:
         return
+    raw = config["containerization"]
+    if raw is None or isinstance(raw, bool):
+        return
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"`containerization` must be a boolean or a mapping with "
+            f"`enabled`, got {type(raw).__name__}."
+        )
     found = {
         f"containerization.{key}" for key in raw if key not in RUN_CONFIG_KEYS}
-    pools = raw.get("worker_pools")
-    for pool in pools if isinstance(pools, list) else []:
-        if isinstance(pool, dict):
-            found.update(
-                f"containerization.worker_pools[].{key}"
-                for key in pool if key not in RUN_CONFIG_POOL_KEYS)
     if found:
         raise ValueError(
             f"A run config sent to the eval server cannot set "
-            f"{', '.join(sorted(found))}. In `containerization:` it can set "
-            f"only {', '.join(sorted(RUN_CONFIG_KEYS))}, and in a "
-            f"`worker_pools` entry only "
-            f"{', '.join(sorted(RUN_CONFIG_POOL_KEYS))}. The deployment of "
-            f"the eval server sets the rest.")
+            f"{', '.join(sorted(found))}. Set only `containerization: true` "
+            f"or `containerization: false` (or `enabled` under "
+            f"`containerization:`). Worker pools and all other "
+            f"containerization settings are managed by the eval server "
+            f"deployment."
+        )
+    if "enabled" in raw and not isinstance(raw["enabled"], bool):
+        raise ValueError(
+            f"`containerization.enabled` must be a boolean (true or false), "
+            f"got {type(raw['enabled']).__name__}."
+        )
 
 
 def _default_namespace() -> str:
@@ -376,18 +404,47 @@ def _default_namespace() -> str:
     return os.environ.get("POD_NAMESPACE") or DEFAULT_NAMESPACE
 
 
+def _pools_from_env() -> list[WorkerPool]:
+    """Reads cluster worker pool names from `EVALBENCH_WORKER_POOLS`."""
+    raw = os.environ.get("EVALBENCH_WORKER_POOLS", "")
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    return [WorkerPool(name=name) for name in names]
+
+
+def _max_concurrent_from_env() -> int:
+    """Reads per-pool concurrency from `EVALBENCH_MAX_CONCURRENT_PER_POOL`."""
+    raw = os.environ.get("EVALBENCH_MAX_CONCURRENT_PER_POOL")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_CONCURRENT_PER_POOL
+    return _parse_positive_int(raw, "EVALBENCH_MAX_CONCURRENT_PER_POOL")
+
+
 def load_containerization_config(config: dict) -> ContainerizationConfig:
     """Reads `containerization:` out of a run config.
 
-    Returns a disabled config when the block is absent, so callers can always
-    check `.enabled` instead of branching on presence.
+    Returns a disabled config when the block is absent or `false`, so callers
+    can always check `.enabled` instead of branching on presence.
     """
-    raw = (config or {}).get("containerization") or {}
-    if not isinstance(raw, dict):
+    raw = (config or {}).get("containerization")
+    if raw is None:
+        return ContainerizationConfig(enabled=False)
+    if isinstance(raw, bool):
+        if not raw:
+            return ContainerizationConfig(enabled=False)
+        raw = {"enabled": True}
+    elif not isinstance(raw, dict):
         raise ValueError(
-            f"`containerization` must be a mapping, got {type(raw).__name__}")
+            f"`containerization` must be a boolean or a mapping, got "
+            f"{type(raw).__name__}"
+        )
 
-    if not raw.get("enabled", False):
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"`containerization.enabled` must be a boolean, got "
+            f"{type(enabled).__name__}"
+        )
+    if not enabled:
         return ContainerizationConfig(enabled=False)
 
     backend = str(raw.get("backend", "gke")).lower()
@@ -397,19 +454,43 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
     # format as the orchestrator that built the spec.
     image = raw.get("image") or os.environ.get("EVALBENCH_CASE_IMAGE", "")
 
-    pools = [WorkerPool.parse(p) for p in (raw.get("worker_pools") or [])]
+    raw_pools = raw.get("worker_pools")
+    if raw_pools is not None:
+        if not isinstance(raw_pools, list):
+            raise ValueError(
+                f"containerization.worker_pools must be a list, got "
+                f"{type(raw_pools).__name__}"
+            )
+        pools = [WorkerPool.parse(p) for p in raw_pools]
+    else:
+        pools = _pools_from_env()
     if not pools:
         raise ValueError(
-            "containerization.enabled is true but `worker_pools` is empty. "
-            "List the dedicated GKE node pools to spread eval cases over; "
-            "create them with evalbench_service/k8s/worker_pools.sh."
+            "containerization is enabled but `worker_pools` is empty. "
+            "Set EVALBENCH_WORKER_POOLS on the eval server deployment "
+            "(for example, "
+            "EVALBENCH_WORKER_POOLS=evalbench-worker-pool-1,"
+            "evalbench-worker-pool-2); create pools with "
+            "evalbench_service/k8s/worker_pools.sh."
         )
     duplicates = {n for n in [p.name for p in pools]
                   if [p.name for p in pools].count(n) > 1}
     if duplicates:
+        source = (
+            "containerization.worker_pools"
+            if raw_pools is not None
+            else "EVALBENCH_WORKER_POOLS"
+        )
         raise ValueError(
-            f"containerization.worker_pools has duplicate names: "
-            f"{sorted(duplicates)}")
+            f"{source} has duplicate names: {sorted(duplicates)}")
+
+    raw_max_conc = raw.get("max_concurrent_per_pool")
+    if raw_max_conc is not None:
+        max_concurrent_per_pool = _parse_positive_int(
+            raw_max_conc, "containerization.max_concurrent_per_pool"
+        )
+    else:
+        max_concurrent_per_pool = _max_concurrent_from_env()
 
     raw_poll = float(raw.get("poll_interval_seconds", 5))
     poll_interval = clamp_poll_interval(raw_poll)
@@ -429,7 +510,7 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         worker_pools=pools,
         pool_selector_label=raw.get(
             "pool_selector_label") or DEFAULT_POOL_LABEL,
-        max_concurrent_per_pool=int(raw.get("max_concurrent_per_pool", 8)),
+        max_concurrent_per_pool=max_concurrent_per_pool,
         resources=dict(raw.get("resources") or {}),
         env=dict(raw.get("env") or {}),
         inherit_env=[
