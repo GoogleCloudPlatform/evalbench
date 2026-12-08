@@ -131,8 +131,14 @@ class SkillsBestPractices(comparator.Comparator):
                     if self._is_contained(real_home, os.path.realpath(leaf)):
                         roots.append(candidate)
                         continue
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logging.warning(
+                        "Skipping unsafe skill root %r under %r: %s",
+                        candidate,
+                        fake_home,
+                        exc,
+                    )
+                    continue
                 logging.warning("Skipping unsafe skill root %r under %r.", candidate, fake_home)
         return roots
 
