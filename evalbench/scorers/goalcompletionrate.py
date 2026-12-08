@@ -6,7 +6,9 @@ from util.rate_limit import rate_limit
 from .prompt.goalcompletion import (
     GOAL_COMPLETION_CRITERIA_SCHEMA,
     GOAL_COMPLETION_SCHEMA,
+    GOAL_COMPLETION_SUB_GOALS_SCHEMA,
     build_goal_completion_prompt,
+    build_sub_goals_prompt,
 )
 from .util import (
     extract_json,
@@ -15,6 +17,14 @@ from .util import (
     supports_json_mode,
 )
 import json
+import threading
+
+# The sub-goals that the judge made from a plan, for multi-trial runs. The key
+# is the job and the plan. A process that runs many jobs, such as the eval
+# server, drops the oldest entry above the limit.
+_PLAN_SUB_GOALS: dict[tuple, list[str]] = {}
+_PLAN_SUB_GOALS_LOCK = threading.Lock()
+_MAX_PLAN_SUB_GOALS = 10000
 
 
 def _is_met(value: Any) -> bool:
@@ -99,6 +109,10 @@ class GoalCompletionRate(comparator.Comparator):
     The score is the share of goals the agent met. By default, the judge splits
     `conversation_plan` into sub-goals. If the scenario sets the optional
     `success_criteria` list, the judge rules on those criteria instead.
+
+    In a run with more than one trial, the judge makes the sub-goals from the
+    plan alone, one time for the job. It then rules on the same sub-goals in
+    each trial, so the scores of the trials can be compared.
     """
 
     def __init__(self, config: dict, global_models):
@@ -132,6 +146,56 @@ class GoalCompletionRate(comparator.Comparator):
             model.semaphore,
             model.max_attempts,
         )
+
+    def _judge_json(self, prompt: str, schema: dict) -> Tuple[dict, str]:
+        """Returns the judge's reply as JSON data and as raw text.
+
+        A judge error or a malformed reply raises, so score.py records it in
+        comparison_error and the viewer shows it. It must not look like a
+        judged score of 0.
+        """
+        response_text = self._generate(prompt, schema)
+        if not response_text:
+            raise RuntimeError(
+                "goal_completion judge returned an empty response (see logs)")
+        if not isinstance(response_text, str):
+            raise RuntimeError("Failed to parse LLM evaluation response.")
+        try:
+            return extract_json(response_text), response_text
+        except ValueError as e:
+            raise RuntimeError(
+                f"Invalid JSON in response: {response_text[:200]}") from e
+
+    def _plan_sub_goals(self, job_id: Any, conversation_plan: str) -> list[str]:
+        """Returns the sub-goals that the judge makes from the plan alone.
+
+        The judge makes the list one time for a plan in a job. Later calls
+        return the same list.
+        """
+        key = (job_id, conversation_plan)
+        with _PLAN_SUB_GOALS_LOCK:
+            sub_goals = _PLAN_SUB_GOALS.get(key)
+        if sub_goals:
+            return sub_goals
+
+        data, response_text = self._judge_json(
+            build_sub_goals_prompt(conversation_plan),
+            GOAL_COMPLETION_SUB_GOALS_SCHEMA)
+        sub_goals = _criteria_list([
+            sg.get("goal") for sg in (data.get("sub_goals") or [])
+            if isinstance(sg, dict)])
+        if not sub_goals:
+            raise RuntimeError(
+                f"No sub-goals returned: {response_text[:200]}")
+        logging.info(
+            "goal_completion sub-goals for all trials of the plan %r: %s",
+            conversation_plan, sub_goals)
+        with _PLAN_SUB_GOALS_LOCK:
+            # If a different thread stored a list first, use that list.
+            sub_goals = _PLAN_SUB_GOALS.setdefault(key, sub_goals)
+            if len(_PLAN_SUB_GOALS) > _MAX_PLAN_SUB_GOALS:
+                del _PLAN_SUB_GOALS[next(iter(_PLAN_SUB_GOALS))]
+        return sub_goals
 
     def compare(
         self,
@@ -170,6 +234,11 @@ class GoalCompletionRate(comparator.Comparator):
         if not success_criteria and not str(conversation_plan or "").strip():
             raise ValueError("The scenario has no conversation_plan or "
                              "success_criteria to grade.")
+        # A trial of a multi-trial run has a `trial_index`.
+        from_plan = not success_criteria and "trial_index" in scenario
+        if from_plan:
+            success_criteria = self._plan_sub_goals(
+                context.get("job_id"), conversation_plan)
 
         prompt = build_goal_completion_prompt(
             conversation_plan=conversation_plan,
@@ -180,38 +249,24 @@ class GoalCompletionRate(comparator.Comparator):
                                 and _records_tool_calls(history_list)),
         )
 
-        # A judge error or a malformed reply raises, so score.py records it in
-        # comparison_error and the viewer shows it. It must not look like a
-        # judged score of 0.
-        response_text = self._generate(
+        data, response_text = self._judge_json(
             prompt,
             GOAL_COMPLETION_CRITERIA_SCHEMA if success_criteria
             else GOAL_COMPLETION_SCHEMA,
         )
-        if not response_text:
-            raise RuntimeError(
-                "goal_completion judge returned an empty response (see logs)")
-        if not isinstance(response_text, str):
-            raise RuntimeError("Failed to parse LLM evaluation response.")
-
-        try:
-            data = extract_json(response_text)
-        except ValueError as e:
-            raise RuntimeError(
-                f"Invalid JSON in response: {response_text[:200]}") from e
 
         if success_criteria:
+            label = "sub-goals" if from_plan else "success criteria"
             verdicts, missing = _match_verdicts(
                 data.get("success_criteria"), len(success_criteria))
             if missing:
                 raise RuntimeError(
-                    f"No verdict for success criteria {missing}: "
+                    f"No verdict for {label} {missing}: "
                     f"{response_text[:200]}")
             goals = [
                 (criterion, _is_met(v.get("met")), v.get("reasoning", ""))
                 for criterion, v in zip(success_criteria, verdicts)
             ]
-            label = "success criteria"
         else:
             goals = [
                 (sg.get("goal", ""), _is_met(sg.get("met")),
