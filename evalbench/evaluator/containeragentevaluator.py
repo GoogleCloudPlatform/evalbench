@@ -27,6 +27,7 @@ from container.backend import (
     CaseResult,
     ContainerBackend,
     acquire_shared_backend,
+    is_valid_gcs_uri,
     release_shared_backend,
 )
 from container.cancellation import cancellation_scope
@@ -191,12 +192,17 @@ class ContainerAgentEvaluator:
             if result.agent_version and not self.agent_version:
                 self.agent_version = result.agent_version
             if result.ok:
+                artifact_uri = self._trusted_artifact_uri(spec, result)
                 for row in result.agent_results:
                     # The sandbox path is inside the (now deleted) case pod.
                     # Left in place, the GCS artifact reporter would zip
                     # whatever sits at that path on *this* host instead.
                     if isinstance(row, dict):
                         row["fake_home"] = None
+                        if artifact_uri:
+                            row["artifact_uri"] = artifact_uri
+                        else:
+                            row.pop("artifact_uri", None)
                 eval_outputs.extend(result.agent_results)
                 scoring_results.extend(result.scoring_results)
             else:
@@ -461,6 +467,7 @@ class ContainerAgentEvaluator:
                 logs=result.logs,
                 agent_version=result.agent_version,
                 failure_category="infrastructure",
+                artifact_uri=result.artifact_uri,
             )
 
         try:
@@ -596,6 +603,60 @@ class ContainerAgentEvaluator:
         local = os.path.abspath(".venv")
         return local if os.path.isdir(local) else None
 
+    def _expected_artifact_uri(self, spec: EvalCaseSpec) -> Optional[str]:
+        reporting = (
+            self.config.get("reporting")
+            if isinstance(self.config, dict)
+            else None
+        )
+        gcs = (
+            reporting.get("gcs_artifacts")
+            if isinstance(reporting, dict)
+            else None
+        )
+        if not isinstance(gcs, dict) or gcs.get("delegated", False):
+            return None
+        bucket = gcs.get("bucket")
+        if not isinstance(bucket, str) or not bucket.strip():
+            return None
+        from reporting.gcs_artifact import (
+            DEFAULT_PATH_PREFIX,
+            artifact_blob_name,
+        )
+
+        blob_name = artifact_blob_name(
+            gcs.get("path_prefix") or DEFAULT_PATH_PREFIX,
+            spec.job_id,
+            str(spec.case_id),
+        )
+        return f"gs://{bucket.strip()}/{blob_name}"
+
+    def _trusted_artifact_uri(
+        self, spec: EvalCaseSpec, result: CaseResult
+    ) -> Optional[str]:
+        """Validates `result.artifact_uri` against this case's expected GCS URI."""
+        uri = result.artifact_uri
+        if not uri:
+            return None
+        if not is_valid_gcs_uri(uri):
+            logging.warning(
+                "Ignoring invalid artifact_uri %r for case %s",
+                uri, spec.case_id)
+            return None
+        expected_uri = self._expected_artifact_uri(spec)
+        if not expected_uri:
+            logging.warning(
+                "Ignoring unexpected artifact_uri %r for case %s: "
+                "gcs_artifacts is not enabled",
+                uri, spec.case_id)
+            return None
+        if uri != expected_uri:
+            logging.warning(
+                "Ignoring artifact_uri %r for case %s: expected %r",
+                uri, spec.case_id, expected_uri)
+            return None
+        return uri
+
     # -- failure reporting -----------------------------------------------
 
     def _failure_row(
@@ -635,6 +696,9 @@ class ContainerAgentEvaluator:
             "container_ref": result.container_ref,
             "failure_category": result.failure_category,
         }
+        artifact_uri = self._trusted_artifact_uri(spec, result)
+        if artifact_uri:
+            row["artifact_uri"] = artifact_uri
         if "trial_index" in scenario:
             row["prompt_id"] = scenario["prompt_id"]
             row["trial_index"] = scenario["trial_index"]
