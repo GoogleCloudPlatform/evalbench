@@ -11,8 +11,15 @@ RELEASE_RESULT_PREFIX="RELEASE_RESULT"
 # The steps keep their state in the release-state volume at /release. The
 # smoke gate runs the candidate image and does not mount the volume, so it
 # reads the copies from share_result_files.
+#
+# Cloud Build also shares the home directory between the steps. git, gcloud,
+# and kubectl read their config from it. So a step with the volume uses a
+# home directory in the volume.
 if [ -d /release ]; then
   RELEASE_STATE_DIR=/release
+  HOME=/release/home
+  export HOME
+  mkdir -p "$HOME"
 else
   RELEASE_STATE_DIR=/workspace
 fi

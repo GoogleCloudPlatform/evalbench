@@ -14,8 +14,9 @@
 # _DEPLOY_PROJECT, so this public file has no project names.
 #
 # The smoke gate runs the candidate image, and every step can write to
-# /workspace. So the other steps keep their helpers and their state in the
-# release-state volume at /release, and they do not read /workspace again.
+# /workspace and to the shared home directory. So the other steps keep their
+# helpers, their state, and their home directory in the release-state volume
+# at /release, and they do not read /workspace again. lib.sh sets HOME.
 #
 # Use $$ for shell variables and $$(...). Cloud Build expands a single $.
 
