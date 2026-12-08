@@ -16,6 +16,8 @@ import os
 import re
 import yaml
 
+from util.safepath import contained_path
+
 # Where the spec is mounted inside the case container.
 CASE_DIR = "/etc/evalbench-case"
 
@@ -100,8 +102,10 @@ class EvalCaseSpec:
         # N ways and tear down state other in-flight cases still need.
         child_config.pop("set_up_script", None)
         child_config.pop("tear_down_script", None)
-        # One scenario per container: in-process fan-out is meaningless here
-        # and only competes for the container's CPU.
+        # One scenario per container: in-process fan-out and multi-trial loops
+        # happen in the dispatcher (one container per trial), never inside the
+        # pod where they would re-multiply trials or compete for CPU.
+        child_config.pop("num_trials", None)
         child_config["runners"] = {
             **(child_config.get("runners") or {}), "agent_runners": 1}
 
@@ -128,6 +132,7 @@ class EvalCaseSpec:
                 f"`containerization.enabled: false`.")
 
         child_scenario = copy.deepcopy(scenario)
+        child_scenario.pop("num_trials", None)
         _rewrite_work_dir(child_scenario, case_id)
 
         env_files = _collect_env_files(child_scenario, session_dir)
@@ -415,8 +420,16 @@ def _collect_env_files(scenario: dict, session_dir: Optional[str]) -> dict[str, 
         return {}
 
     collected: dict[str, str] = {}
+    env_dir = os.path.join(session_dir, "env_files")
     for name in declared:
-        src = os.path.join(session_dir, "env_files", name)
+        # The scenario comes from the dataset, so the name is untrusted.
+        try:
+            src = contained_path(env_dir, name)
+        except ValueError as e:
+            logging.warning(
+                "Skipped an env file of containerized case %s: %s",
+                scenario.get("id"), e)
+            continue
         if not os.path.isfile(src):
             logging.warning(
                 "Declared env file not found for containerized case %s: %s",
