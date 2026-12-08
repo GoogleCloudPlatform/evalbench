@@ -152,6 +152,18 @@ class TestLoadTrials(unittest.TestCase):
         self.assertIsNone(trial["score"])
         self.assertEqual("The CLI timed out.", trial["run_error"])
 
+    def test_a_trial_tells_if_it_has_a_goal_completion_row(self):
+        # A job without the goal_completion scorer writes no such row.
+        trials = self.load([
+            _score_row("s1", 0, "turn_count", 3),
+            _score_row("s2", 0, "goal_completion", 100.0),
+            _score_row("s2", 0, "turn_count", 3),
+        ])
+
+        self.assertFalse(trials["s1"][0]["has_goal_row"])
+        self.assertIsNone(trials["s1"][0]["score"])
+        self.assertTrue(trials["s2"][0]["has_goal_row"])
+
     def test_a_trial_with_an_error_is_unscored_also_with_a_judge_score(self):
         # The job leaves this trial out of the stats in run_stats.csv.
         trial = self.load([_score_row(

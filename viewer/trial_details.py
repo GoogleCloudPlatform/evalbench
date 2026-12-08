@@ -92,6 +92,7 @@ def _trial(eval_rows: pd.DataFrame, trial_index: int) -> dict:
         "eval_id": _text(eval_rows["id"].iloc[0]),
         "trial_index": trial_index,
         "score": None if has_error else _number(goal_row.get("score")),
+        "has_goal_row": len(goal_rows) > 0,
         "goals": goals,
         "summary": summary,
         "raw_log": "" if goals or summary else log,
@@ -110,6 +111,9 @@ def load_trials(results_dir: str) -> dict[str, list[dict]]:
     - `trial_index`: the number of the trial. The first trial is 0.
     - `score`: the goal_completion score, or None for an unscored trial. A
       trial with an error is unscored, as in run_stats.csv.
+    - `has_goal_row`: False if the trial has no goal_completion row, which
+      is the result of a job without that scorer. The score is then None,
+      but the job counts the trial as scored if it has no error.
     - `goals`, `summary`: the result of `parse_judge_log`.
     - `raw_log`: the full log of the scorer if it has no goals and no
       summary, such as "No eval result context passed.". If not, an empty

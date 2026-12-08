@@ -19,6 +19,7 @@ from util.config import get_eval_case_timeout
 from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from evaluator.trialsnapshot import TrialSnapshot, check_resettable
+from util.safepath import contained_path
 from work.agentscorework import AgentScoreWork
 import json
 import subprocess
@@ -319,10 +320,18 @@ class AgentEvaluator:
         fake_home = getattr(self.generator, "fake_home", None)
         if fake_home:
             session_dir = os.path.dirname(fake_home)
+            env_dir = os.path.join(session_dir, "env_files")
             env_files = scenario.get("env_files", [])
             for env_file in env_files:
-                src_path = os.path.join(session_dir, "env_files", env_file)
-                dest_path = os.path.join(fake_home, env_file)
+                # The scenario comes from the dataset, so the name is untrusted.
+                try:
+                    src_path = contained_path(env_dir, env_file)
+                    dest_path = contained_path(fake_home, env_file)
+                except ValueError as e:
+                    logging.warning(
+                        "Skipped an env file of scenario %s: %s",
+                        scenario.get("id"), e)
+                    continue
                 if os.path.exists(src_path):
                     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                     shutil.copy2(src_path, dest_path)

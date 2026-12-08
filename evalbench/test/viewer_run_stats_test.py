@@ -265,8 +265,7 @@ class TestStabilityComponent(RunStatsTestCase):
 
         for expected in [
             "Stability",
-            "4 scenarios, 3 trials each. "
-            "Select a scenario to see the result of each trial.",
+            "4 scenarios, 3 trials each. Select a scenario to see the result of each trial.",
             "create-backup", "2/3", "67%", "21% to 94%", "0.89",
             "clone-instance", "3 unscored", "ERROR",
         ]:
@@ -401,6 +400,16 @@ class TestTrialDetails(RunStatsTestCase):
         self.assertIn("Error: Simulated user error: empty reply", texts)
         self.assertNotIn("Score 100", texts)
 
+    def test_a_trial_of_a_job_without_the_pass_metric_is_not_unscored(self):
+        # The job counts this trial as scored. It has no score to show.
+        self.write("scores.csv", [
+            dict(_score_row("create-backup", 0, 3), comparator="turn_count")])
+
+        texts = self.texts(self.render([self.flaky_key]))
+
+        self.assertIn("No goal_completion score", texts)
+        self.assertNotIn("Unscored", texts)
+
     def test_a_log_without_goals_shows_as_the_scorer_log(self):
         # Without this text, the trial shows "Score 0" and no reason.
         long_log = "x" * (run_stats._MAX_ERROR_LENGTH + 1)
@@ -508,8 +517,25 @@ class TestTrialDetails(RunStatsTestCase):
             (None, ("Unscored", run_stats._GREY)),
         ]:
             with self.subTest(score=score):
+                self.assertEqual(expected, run_stats.trial_score(
+                    {"score": score, "has_goal_row": True, "run_error": ""}))
+
+    def test_a_trial_without_a_score_is_unscored_only_if_the_job_says_so(self):
+        for has_goal_row, run_error, expected in [
+            # A goal_completion row without a score, or with a scorer error.
+            (True, "", "Unscored"),
+            # An agent error, in a job with or without the pass metric.
+            (True, "The CLI timed out.", "Unscored"),
+            (False, "The CLI timed out.", "Unscored"),
+            # A job without the pass metric counts this trial as scored.
+            (False, "", "No goal_completion score"),
+        ]:
+            with self.subTest(has_goal_row=has_goal_row, run_error=run_error):
                 self.assertEqual(
-                    expected, run_stats.trial_score({"score": score}))
+                    (expected, run_stats._GREY),
+                    run_stats.trial_score({
+                        "score": None, "has_goal_row": has_goal_row,
+                        "run_error": run_error}))
 
 
 class TestNumericMetrics(RunStatsTestCase):

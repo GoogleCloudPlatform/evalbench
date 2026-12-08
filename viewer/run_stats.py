@@ -27,8 +27,7 @@ import trial_details
 from conversations import conversation_indexes
 
 RUN_STATS_FILE = "run_stats.csv"
-# The scorer that decides if a trial passes.
-PASS_METRIC = "goal_completion"
+PASS_METRIC = trial_details.PASS_METRIC
 # A file without these columns is not a stats file.
 _REQUIRED_COLUMNS = {"scenario_id", "num_trials", "scored_trials", "status"}
 # The stats of the suite, in the row of the pass metric of summary.csv.
@@ -103,8 +102,12 @@ _SCENARIO_METRICS_TIP = (
 # page has fewer cards in each row. A flex row makes the cards of the last
 # row wider than the others.
 _METRIC_GRID = "repeat(auto-fill, minmax(max(180px, calc(25% - 12px)), 1fr))"
-# The trial details show at most this number of characters of an error.
+# The trial details show at most this number of characters of an error or
+# of a scorer log.
 _MAX_ERROR_LENGTH = 600
+# The label of a trial of a job without the pass metric. The job counts such
+# a trial as scored, so the label is not "Unscored".
+_NO_PASS_SCORE = f"No {PASS_METRIC} score"
 
 
 @me.stateclass
@@ -537,10 +540,16 @@ def trial_score(trial: dict) -> tuple[str, str]:
     for 0, and amber between them. A trial without a score is gray. The
     color does not tell if the trial passed, because the pass limit of a job
     can be below 100.
+
+    The text is "Unscored" only for a trial that the job does not count as
+    scored: a trial with an error, or with a goal_completion row that has no
+    score.
     """
     score = trial["score"]
     if score is None:
-        return "Unscored", _GREY
+        if trial["has_goal_row"] or trial["run_error"]:
+            return "Unscored", _GREY
+        return _NO_PASS_SCORE, _GREY
     if score >= 100:
         return f"Score {score:g}", _GREEN
     return f"Score {score:g}", _RED if score <= 0 else _AMBER
