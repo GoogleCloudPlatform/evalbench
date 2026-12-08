@@ -107,8 +107,9 @@ class TestEvalExecutor(unittest.TestCase):
 class TestGetEvalExecutor(unittest.TestCase):
 
     def setUp(self):
-        eval_executor._EVAL_EXECUTOR = None
-        self.addCleanup(setattr, eval_executor, "_EVAL_EXECUTOR", None)
+        for name in ("_EVAL_EXECUTOR", "_CONTAINER_EVAL_EXECUTOR"):
+            setattr(eval_executor, name, None)
+            self.addCleanup(setattr, eval_executor, name, None)
 
     def test_is_a_process_wide_singleton(self):
         first = eval_executor.get_eval_executor()
@@ -123,6 +124,20 @@ class TestGetEvalExecutor(unittest.TestCase):
             self.assertEqual(
                 eval_executor.get_eval_executor().max_workers,
                 min(32, (os.cpu_count() or 1) + 4))
+
+    def test_containerized_evaluations_get_a_separate_larger_pool(self):
+        with patch.dict(os.environ, {}, clear=True):
+            in_process = eval_executor.get_eval_executor()
+            containerized = eval_executor.get_container_eval_executor()
+        self.assertIsNot(in_process, containerized)
+        self.assertEqual(containerized.max_workers, 512)
+
+    def test_container_pool_is_sized_by_its_own_env(self):
+        with patch.dict(os.environ, {"EVALBENCH_CONTAINER_EVAL_THREADS": "300",
+                                     "EVALBENCH_EVAL_THREADS": "8"}):
+            self.assertEqual(
+                eval_executor.get_container_eval_executor().max_workers, 300)
+            self.assertEqual(eval_executor.get_eval_executor().max_workers, 8)
 
 
 if __name__ == "__main__":

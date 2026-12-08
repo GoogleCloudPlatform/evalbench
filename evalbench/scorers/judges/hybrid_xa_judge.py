@@ -38,6 +38,24 @@ def _unique_column_names(columns: list) -> list:
     return names
 
 
+def _contained_path(base: str, name: str) -> Optional[str]:
+    """Returns the resolved path of base/name, or None if it is outside base.
+
+    Same check as util.safepath.contained_path, kept here because this
+    script runs standalone with pandas as its only dependency.
+    """
+    if not name or "\x00" in name or os.path.isabs(name):
+        return None
+    real_base = os.path.realpath(base)
+    real_path = os.path.realpath(os.path.join(real_base, name))
+    if (
+        real_path == real_base
+        or os.path.commonpath([real_base, real_path]) != real_base
+    ):
+        return None
+    return real_path
+
+
 def get_sqlite_ground_truth(
     query: str,
     database: str,
@@ -45,8 +63,8 @@ def get_sqlite_ground_truth(
 ) -> list:
     """Resolves candidate SQLite database files and executes query."""
 
-    sqlite_path = os.path.join(db_dir, f"{database}.sqlite")
-    if not os.path.exists(sqlite_path):
+    sqlite_path = _contained_path(db_dir, f"{database}.sqlite")
+    if sqlite_path is None or not os.path.exists(sqlite_path):
         return []
     conn = sqlite3.connect(sqlite_path)
     try:
