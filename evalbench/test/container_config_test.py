@@ -9,6 +9,7 @@ from container.config import (
     DEFAULT_CPU_REQUEST,
     DEFAULT_EPHEMERAL_STORAGE_LIMIT,
     DEFAULT_EPHEMERAL_STORAGE_REQUEST,
+    DEFAULT_MAX_CONCURRENT_PER_POOL,
     DEFAULT_MEMORY_LIMIT,
     DEFAULT_MEMORY_REQUEST,
     DEFAULT_POOL_LABEL,
@@ -16,7 +17,6 @@ from container.config import (
     DEFAULT_UNSCHEDULABLE_GRACE_SECONDS,
     MIN_POLL_INTERVAL_SECONDS,
     RUN_CONFIG_KEYS,
-    RUN_CONFIG_POOL_KEYS,
     ContainerizationConfig,
     WorkerPool,
     clamp_poll_interval,
@@ -49,12 +49,83 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         self.assertFalse(cfg.enabled)
 
     def test_explicitly_disabled_block_needs_no_other_fields(self):
-        cfg = load_containerization_config({"containerization": {"enabled": False}})
-        self.assertFalse(cfg.enabled)
+        self.assertFalse(
+            load_containerization_config({"containerization": False}).enabled
+        )
+        self.assertFalse(
+            load_containerization_config(
+                {"containerization": {"enabled": False}}
+            ).enabled
+        )
 
-    def test_non_mapping_block_is_rejected(self):
-        with self.assertRaises(ValueError):
-            load_containerization_config({"containerization": ["enabled"]})
+    def test_non_boolean_or_non_mapping_block_is_rejected(self):
+        for bad in (["enabled"], [], "yes", "", 1, 0):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    load_containerization_config({"containerization": bad})
+
+    def test_non_boolean_enabled_value_is_rejected(self):
+        for bad in ("false", "true", 1, 0, None):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "boolean"):
+                    load_containerization_config(
+                        {"containerization": {"enabled": bad}}
+                    )
+
+    def test_boolean_shorthand_and_env_pools(self):
+        with patch.dict(
+            os.environ,
+            {
+                "EVALBENCH_WORKER_POOLS": " pool-1 , , pool-2 ",
+                "EVALBENCH_MAX_CONCURRENT_PER_POOL": "4",
+            },
+            clear=True,
+        ):
+            from_bool = load_containerization_config({"containerization": True})
+            from_map = load_containerization_config(
+                {"containerization": {"enabled": True}}
+            )
+        for cfg in (from_bool, from_map):
+            self.assertTrue(cfg.enabled)
+            self.assertEqual(cfg.pool_names, ["pool-1", "pool-2"])
+            self.assertEqual(cfg.max_concurrent_per_pool, 4)
+            self.assertEqual(cfg.total_capacity, 8)
+            self.assertTrue(cfg.uses_self_image)
+
+    def test_env_pools_reject_missing_and_duplicates(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "EVALBENCH_WORKER_POOLS"):
+                load_containerization_config({"containerization": True})
+        with patch.dict(
+            os.environ, {"EVALBENCH_WORKER_POOLS": "pool-a, pool-a"}, clear=True
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "EVALBENCH_WORKER_POOLS.*duplicate"
+            ):
+                load_containerization_config({"containerization": True})
+
+    def test_env_max_concurrent_defaults_and_validates(self):
+        with patch.dict(
+            os.environ,
+            {"EVALBENCH_WORKER_POOLS": "pool-a", "EVALBENCH_MAX_CONCURRENT_PER_POOL": ""},
+            clear=True,
+        ):
+            cfg = load_containerization_config({"containerization": True})
+        self.assertEqual(cfg.max_concurrent_per_pool, DEFAULT_MAX_CONCURRENT_PER_POOL)
+        for bad in ("0", "-3", "eight"):
+            with self.subTest(bad=bad):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "EVALBENCH_WORKER_POOLS": "pool-a",
+                        "EVALBENCH_MAX_CONCURRENT_PER_POOL": bad,
+                    },
+                    clear=True,
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "EVALBENCH_MAX_CONCURRENT_PER_POOL"
+                    ):
+                        load_containerization_config({"containerization": True})
 
     def test_unset_image_means_the_servers_own_image(self):
         raw = _raw()
@@ -71,24 +142,34 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         self.assertEqual(cfg.pull_policy_for("r/i@sha256:ab"), "Never")
 
     def test_containerization_requested(self):
+        self.assertTrue(containerization_requested({"containerization": True}))
         self.assertTrue(containerization_requested(_raw()))
+        self.assertFalse(containerization_requested({"containerization": False}))
         self.assertFalse(containerization_requested({}))
         self.assertFalse(containerization_requested(None))
         self.assertFalse(containerization_requested(
             {"containerization": {"enabled": False}}))
+        self.assertFalse(containerization_requested(
+            {"containerization": {"enabled": "false"}}))
         self.assertFalse(containerization_requested({"containerization": "yes"}))
 
     def test_enabled_without_worker_pools_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "worker_pools"):
-            load_containerization_config(_raw(worker_pools=[]))
+        with patch.dict(
+            os.environ, {"EVALBENCH_WORKER_POOLS": "env-pool"}, clear=True
+        ):
+            with self.assertRaisesRegex(ValueError, "worker_pools"):
+                load_containerization_config(_raw(worker_pools=[]))
+        with self.assertRaisesRegex(ValueError, "list"):
+            load_containerization_config(_raw(worker_pools="pool-a"))
+        with self.assertRaisesRegex(ValueError, "blank"):
+            load_containerization_config(_raw(worker_pools=["   "]))
 
     def test_duplicate_pool_names_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             load_containerization_config(_raw(worker_pools=["a", "a"]))
 
     def test_defaults(self):
-        with patch.dict(os.environ):
-            os.environ.pop("POD_NAMESPACE", None)
+        with patch.dict(os.environ, {}, clear=True):
             cfg = load_containerization_config(_raw())
         self.assertEqual(cfg.backend, "gke")
         self.assertEqual(cfg.namespace, "evalbench-namespace")
@@ -137,8 +218,27 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         self.assertEqual(cfg.total_capacity, 7)
 
     def test_pool_entry_without_name_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "name"):
-            load_containerization_config(_raw(worker_pools=[{"max_concurrent": 1}]))
+        for bad in ({"max_concurrent": 1}, {"name": "   "}, {"name": True}):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "name"):
+                    load_containerization_config(_raw(worker_pools=[bad]))
+
+    def test_invalid_max_concurrent_values_are_rejected(self):
+        for bad in (True, False, 0, -3, 2.9, "eight", [], float("inf")):
+            with self.subTest(top_level=bad):
+                with self.assertRaisesRegex(
+                    ValueError, "max_concurrent_per_pool"
+                ):
+                    load_containerization_config(
+                        _raw(max_concurrent_per_pool=bad)
+                    )
+            with self.subTest(per_pool=bad):
+                with self.assertRaisesRegex(
+                    ValueError, r"worker_pools\[\]\.max_concurrent"
+                ):
+                    load_containerization_config(
+                        _raw(worker_pools=[{"name": "p", "max_concurrent": bad}])
+                    )
 
     def test_secrets_are_parsed(self):
         cfg = load_containerization_config(
@@ -182,14 +282,12 @@ class TestLoadContainerizationConfig(unittest.TestCase):
 # A block with every setting that a run config sent to the eval server may set.
 _RUN_SETTINGS = {
     "enabled": True,
-    "worker_pools": [
-        "pool-a",
-        {
-            "name": "pool-b",
-            "max_concurrent": 2,
-            "resources": {"limits": {"cpu": "2"}},
-        },
-    ],
+}
+# Every other setting that `load_containerization_config` reads. Worker pools,
+# concurrency, resources, timeouts, and pod identity belong to whoever deploys
+# the eval server, not to whoever sends it a run.
+_SERVER_SETTINGS = {
+    "worker_pools": ["pool-a"],
     "max_concurrent_per_pool": 4,
     "resources": {"requests": {"cpu": "1"}},
     "env": {"EVAL_DB_PASSWORD": "x"},
@@ -199,10 +297,6 @@ _RUN_SETTINGS = {
     "keep_failed_jobs": False,
     "image_pull_grace_seconds": 30,
     "unschedulable_grace_seconds": 30,
-}
-# Every other setting that `load_containerization_config` reads. These decide
-# which code a case pod runs, as whom, where, and what it can reach.
-_SERVER_SETTINGS = {
     "backend": "gke",
     "image": "other:latest",
     "image_pull_policy": "Never",
@@ -249,13 +343,27 @@ class _RecordingDict(dict):
 class TestRunConfigGuard(unittest.TestCase):
     """What a run config that is sent to the eval server may set."""
 
-    def test_a_block_of_run_settings_passes(self):
+    def test_boolean_and_enabled_only_configs_pass(self):
         self.assertEqual(set(_RUN_SETTINGS), RUN_CONFIG_KEYS)
-        config = {"containerization": dict(_RUN_SETTINGS)}
-        reject_server_owned_settings(config)
-        self.assertEqual(
-            load_containerization_config(config).pool_names,
-            ["pool-a", "pool-b"])
+        with patch.dict(
+            os.environ, {"EVALBENCH_WORKER_POOLS": "pool-a,pool-b"}, clear=True
+        ):
+            for config in (
+                {"containerization": True},
+                {"containerization": dict(_RUN_SETTINGS)},
+            ):
+                reject_server_owned_settings(config)
+                self.assertEqual(
+                    load_containerization_config(config).pool_names,
+                    ["pool-a", "pool-b"],
+                )
+        for disabled in (
+            {"containerization": False},
+            {"containerization": {"enabled": False}},
+            {"containerization": {}},
+        ):
+            reject_server_owned_settings(disabled)
+            self.assertFalse(load_containerization_config(disabled).enabled)
 
     def test_each_setting_of_the_deployment_is_rejected(self):
         for key, value in _SERVER_SETTINGS.items():
@@ -264,15 +372,6 @@ class TestRunConfigGuard(unittest.TestCase):
                 with self.assertRaisesRegex(
                         ValueError, rf"cannot set containerization\.{key}\. "):
                     reject_server_owned_settings(config)
-
-    def test_a_node_selector_on_a_pool_is_rejected(self):
-        pool = {"name": "pool-b", "node_selector": {"pool": "default"}}
-        config = {"containerization": {
-            "enabled": True, "worker_pools": ["pool-a", pool]}}
-        with self.assertRaisesRegex(
-                ValueError,
-                r"cannot set containerization\.worker_pools\[\]\.node_selector"):
-            reject_server_owned_settings(config)
 
     def test_a_setting_that_is_not_listed_is_rejected(self):
         # A setting that the loader learns later is the server's until it is
@@ -283,26 +382,37 @@ class TestRunConfigGuard(unittest.TestCase):
             reject_server_owned_settings(config)
 
     def test_a_disabled_block_is_checked_too(self):
-        config = {"containerization": {"enabled": False, "image": "other"}}
+        config = {"containerization": {"enabled": False, "worker_pools": ["p"]}}
         with self.assertRaisesRegex(
-                ValueError, r"cannot set containerization\.image"):
+                ValueError, r"cannot set containerization\.worker_pools"):
             reject_server_owned_settings(config)
 
-    def test_names_every_setting_to_remove_and_the_ones_allowed(self):
+    def test_invalid_containerization_types_and_enabled_values_are_rejected(self):
+        for bad in ("yes", "", 1, 0, ["enabled"], []):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "boolean or a mapping"):
+                    reject_server_owned_settings({"containerization": bad})
+        for bad in ("false", "true", 1, 0, None):
+            with self.subTest(enabled=bad):
+                with self.assertRaisesRegex(ValueError, "boolean"):
+                    reject_server_owned_settings(
+                        {"containerization": {"enabled": bad}}
+                    )
+
+    def test_names_every_setting_to_remove(self):
         config = {"containerization": {
             "enabled": True,
             "image": "other",
             "command": ["sh"],
-            "worker_pools": [{"name": "pool-a", "node_selector": {}}],
+            "worker_pools": ["pool-a"],
         }}
         with self.assertRaises(ValueError) as raised:
             reject_server_owned_settings(config)
         message = str(raised.exception)
         self.assertIn(
             "cannot set containerization.command, containerization.image, "
-            "containerization.worker_pools[].node_selector. ", message)
-        for allowed in sorted(RUN_CONFIG_KEYS | RUN_CONFIG_POOL_KEYS):
-            self.assertIn(allowed, message)
+            "containerization.worker_pools. ", message)
+        self.assertIn("containerization: true", message)
 
     def test_a_config_without_the_block_passes(self):
         configs = (
@@ -311,6 +421,7 @@ class TestRunConfigGuard(unittest.TestCase):
             {"orchestrator": "agent"},
             {"containerization": None},
             {"containerization": True},
+            {"containerization": False},
             ["not", "a", "mapping"],
             "text",
         )
@@ -318,24 +429,15 @@ class TestRunConfigGuard(unittest.TestCase):
             with self.subTest(config=config):
                 reject_server_owned_settings(config)
 
-    def test_worker_pools_of_the_wrong_type_do_not_break_the_check(self):
-        for pools in (None, "pool-a", 5, {"pool-a": {"node_selector": {}}}):
-            with self.subTest(pools=pools):
-                reject_server_owned_settings({"containerization": {
-                    "enabled": True, "worker_pools": pools}})
-
     def test_every_setting_the_loader_reads_is_classified(self):
         # If this fails, the loader reads a new setting. Add it to
         # RUN_CONFIG_KEYS if a run may set it, and to _SERVER_SETTINGS above
         # if only the deployment of the eval server may.
-        pool = _RecordingDict(name="pool-a")
-        block = _RecordingDict(enabled=True, worker_pools=[pool])
+        block = _RecordingDict(enabled=True, worker_pools=["pool-a"])
         load_containerization_config({"containerization": block})
 
         self.assertEqual(block.read - RUN_CONFIG_KEYS, set(_SERVER_SETTINGS))
         self.assertEqual(RUN_CONFIG_KEYS - block.read, set())
-        self.assertEqual(pool.read - RUN_CONFIG_POOL_KEYS, {"node_selector"})
-        self.assertEqual(RUN_CONFIG_POOL_KEYS - pool.read, set())
 
 
 class TestDeadlineSeconds(unittest.TestCase):
