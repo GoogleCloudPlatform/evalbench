@@ -64,22 +64,20 @@ except Exception:
 
 logging.basicConfig(level=logging.INFO)
 
-# Manually enable debug mode to bypass XSRF check if needed
-# (e.g. when running in container behind a proxy)
+# Mesop rejects a cross-site POST to the UI endpoint. Keep that check on.
 if os.environ.get("MESOP_XSRF_CHECK") == "false":
-    try:
-        from mesop.runtime import runtime
-        runtime().debug_mode = True
-    except Exception as e:
-        logging.error(f"Failed to enable debug mode: {e}")
+    logging.warning(
+        "MESOP_XSRF_CHECK=false has no effect. The XSRF check stays on."
+    )
 
 try:
     import dashboard
     import conversations
+    import run_stats
 except ImportError:
     # Optional modules could not be imported; continue without them.
     logging.warning(
-        "Optional modules 'dashboard', and 'conversations' "
+        "Optional modules 'dashboard', 'conversations', and 'run_stats' "
         "could not be imported (absolute or relative)."
     )
 
@@ -248,8 +246,8 @@ def on_load(e: me.LoadEvent):
         state.selected_main_tab = "Compare"
         state.compare_tab_visible = True
         state.compare_evals = json.dumps([eval1, eval2])
-        # Trigger the AI comparison
-        state.ai_comparison = compare_evals(eval1, eval2)
+        # A page load must not start a model call. The user starts the AI
+        # comparison with the button on the Compare tab.
 
 
 def status_component():
@@ -2217,21 +2215,41 @@ def render_app_content():
                     state = me.state(State)
                     state.show_formula = not state.show_formula
 
+                run_dir_path = os.path.join(
+                    results_dir, state.selected_directory
+                )
+                # Only a run with stats across trials has a Stability tab.
+                has_stability = run_stats.has_run_stats(run_dir_path)
+                selected_tab = state.selected_tab
+                if selected_tab == "Stability" and not has_stability:
+                    # The state can keep the Stability tab from a run that
+                    # has it. Show the Dashboard tab for a run without it.
+                    selected_tab = "Dashboard"
+
+                tab_buttons = [
+                    me.ButtonToggleButton(
+                        label="Dashboard", value="Dashboard"
+                    ),
+                ]
+                if has_stability:
+                    tab_buttons.append(
+                        me.ButtonToggleButton(
+                            label="Stability", value="Stability"
+                        )
+                    )
+                tab_buttons += [
+                    me.ButtonToggleButton(
+                        label="Configs", value="Configs"
+                    ),
+                    # me.ButtonToggleButton(label="Evals", value="Evals"),
+                    # me.ButtonToggleButton(label="Scores", value="Scores"),
+                    me.ButtonToggleButton(
+                        label="Conversations", value="Conversations"
+                    ),
+                ]
                 me.button_toggle(
-                    value=state.selected_tab,
-                    buttons=[
-                        me.ButtonToggleButton(
-                            label="Dashboard", value="Dashboard"
-                        ),
-                        me.ButtonToggleButton(
-                            label="Configs", value="Configs"
-                        ),
-                        # me.ButtonToggleButton(label="Evals", value="Evals"),
-                        # me.ButtonToggleButton(label="Scores", value="Scores"),
-                        me.ButtonToggleButton(
-                            label="Conversations", value="Conversations"
-                        ),
-                    ],
+                    value=selected_tab,
+                    buttons=tab_buttons,
                     on_change=on_tab_change,
                 )
 
@@ -2283,10 +2301,8 @@ def render_app_content():
                                 me.text(k, style=me.Style(font_size="16px", color="#64748b", font_weight="600", text_transform="uppercase"))
                                 me.text(str(v), style=me.Style(font_size="20px", color="#0f172a", font_weight="500"))
 
-                if state.selected_tab == "Dashboard":
-                    dashboard.dashboard_component(
-                        os.path.join(results_dir, state.selected_directory)
-                    )
+                if selected_tab == "Dashboard":
+                    dashboard.dashboard_component(run_dir_path)
 
                     me.divider()
                     me.text("AI Summary", type="headline-5")
@@ -2342,7 +2358,22 @@ def render_app_content():
                         clean_summary = re.sub(r"^\s*\*\*General Score:\s*\d+(\.\d+)?[^*]*\*\*\s*", "", state.ai_summary)
                         me.markdown(clean_summary)
 
-                elif state.selected_tab == "Conversations":
+                elif selected_tab == "Stability":
+
+                    def make_open_conversation(target_idx: int):
+                        def handler(e: me.ClickEvent):
+                            s = me.state(State)
+                            s.conversation_index = target_idx
+                            s.selected_tab = "Conversations"
+
+                        handler.__name__ = f"open_conversation_{target_idx}"
+                        return handler
+
+                    run_stats.stability_component(
+                        run_dir_path,
+                        on_open_conversation=make_open_conversation,
+                    )
+                elif selected_tab == "Conversations":
 
                     def on_prev_conversation(e: me.ClickEvent):
                         s = me.state(State)
@@ -2368,7 +2399,7 @@ def render_app_content():
                         on_next=on_next_conversation,
                         on_select=make_select_conversation,
                     )
-                elif state.selected_tab == "Configs":
+                elif selected_tab == "Configs":
                     config_path = os.path.join(
                         results_dir, state.selected_directory, "configs.csv"
                     )
@@ -2383,7 +2414,7 @@ def render_app_content():
                         me.text(
                             f"configs.csv not found in {state.selected_directory}"
                         )
-                elif state.selected_tab == "Evals":
+                elif selected_tab == "Evals":
                     evals_path = os.path.join(
                         results_dir, state.selected_directory, "evals.csv"
                     )
@@ -2401,7 +2432,7 @@ def render_app_content():
                         me.text(
                             f"evals.csv not found in {state.selected_directory}"
                         )
-                elif state.selected_tab == "Scores":
+                elif selected_tab == "Scores":
                     scores_path = os.path.join(
                         results_dir, state.selected_directory, "scores.csv"
                     )
@@ -2465,7 +2496,13 @@ def render_app_content():
                             with me.box(style=me.Style(margin=me.Margin(bottom="16px"))):
                                 me.markdown(f'Comparing: <a href="/?job_id={comp_evals[0]}" target="_blank">{comp_evals[0]}</a> vs <a href="/?job_id={comp_evals[1]}" target="_blank">{comp_evals[1]}</a>')
 
-                            if not state.ai_comparison or state.ai_comparison == "Comparing...":
+                            if not state.ai_comparison:
+                                me.button(
+                                    "Run AI comparison",
+                                    on_click=on_compare_tab_click,
+                                    type="flat",
+                                )
+                            elif state.ai_comparison == "Comparing...":
                                 me.text("Comparing...", style=me.Style(font_weight="bold", color="#0284c7", margin=me.Margin(bottom="16px")))
                             else:
                                 with me.box(style=me.Style(
