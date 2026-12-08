@@ -18,6 +18,9 @@ def _check_server_modules(class_path: str, mod_name: str) -> None:
     name any importable class. Thus the server loads a custom class only from
     the modules in EVALBENCH_CUSTOM_CLASS_MODULES (comma-separated). A module
     in the list also permits its submodules. The default list is empty.
+
+    load_custom_class does this check two times: for the module in the class
+    path, and for the module that defines the loaded class.
     """
     if not sys.argv[0].endswith("eval_server.py"):
         return
@@ -103,4 +106,9 @@ def load_custom_class(class_path: str):
             f"Module '{mod_name}' has no attribute or class '{cls_name}'."
         )
 
-    return getattr(mod, cls_name)
+    loaded = getattr(mod, cls_name)
+    # A permitted module can import a class from a different module, for
+    # example "from subprocess import Popen". The server loads only a class
+    # that a permitted module defines.
+    _check_server_modules(class_path, getattr(loaded, "__module__", None) or "")
+    return loaded

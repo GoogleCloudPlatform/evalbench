@@ -3,9 +3,11 @@
 import collections
 import collections.abc
 import os
+import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest.mock import patch
 
@@ -58,6 +60,26 @@ class EvalServerTest(unittest.TestCase):
                            "os.path:join"):
             with self.assertRaises(PermissionError):
                 _load(class_path, _SERVER, "collections")
+
+    def test_rejects_a_class_that_a_permitted_module_only_imports(self):
+        # The module has "from subprocess import Popen" and its own class.
+        module = types.ModuleType("permitted_module")
+        module.Popen = subprocess.Popen
+        module.subprocess = subprocess
+        module.Own = type("Own", (), {"__module__": "permitted_module"})
+
+        with patch.dict(sys.modules, {"permitted_module": module}):
+            self.assertIs(
+                _load("permitted_module:Own", _SERVER, "permitted_module"),
+                module.Own)
+            for class_path in ("permitted_module:Popen",
+                               "permitted_module:subprocess"):
+                with self.assertRaises(PermissionError):
+                    _load(class_path, _SERVER, "permitted_module")
+            # A local run has no limit.
+            self.assertIs(
+                _load("permitted_module:Popen", "evalbench.py"),
+                subprocess.Popen)
 
     def test_does_not_import_a_rejected_module(self):
         with patch.object(class_loader.importlib, "import_module") as imported:
