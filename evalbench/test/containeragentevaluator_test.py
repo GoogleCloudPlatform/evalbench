@@ -6,7 +6,6 @@ import os
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 import unittest.mock
 
@@ -18,10 +17,15 @@ from container.backend import (
     ContainerBackend,
 )
 from container.config import ContainerizationConfig, WorkerPool
-from container.pool_router import SlotWaitCancelled, reset_shared_slots
+from container.pool_router import (
+    SlotWaitCancelled,
+    WorkerPoolRouter,
+    reset_shared_slots,
+)
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.containeragentevaluator import (
     ContainerAgentEvaluator,
+    _get_dispatch_executor,
     reset_dispatch_executor,
 )
 
@@ -313,8 +317,185 @@ class TestEvaluate(_EvaluatorTestBase):
         self.assertIn("no result payload", failure["stderr"])
         self.assertEqual(failure["job_id"], "job-1")
         self.assertEqual(failure["failure_category"], "infrastructure")
+        self.assertNotIn("artifact_uri", failure)
         # The healthy case still contributes its score; the failed one does not.
         self.assertEqual([s["id"] for s in scores], ["a"])
+
+    def test_failure_row_and_zero_row_carry_artifact_uri_through_csv(self):
+        from reporting import report
+        from reporting.csv import CsvReporter
+
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{"eval_id": "a", "fake_home": "/pod/a"}],
+                scoring_results=[{"id": "a", "score": 1}],
+                artifact_uri="gs://bkt/results/job-1/a.zip",
+            ),
+            "b": CaseResult(
+                case_id="b",
+                error="agent crashed",
+                artifact_uri="gs://bkt/results/job-1/b.zip",
+            ),
+            # Defense-in-depth zero-row guard must preserve artifact_uri too.
+            "c": CaseResult(
+                case_id="c",
+                agent_results=[],
+                scoring_results=[],
+                artifact_uri="gs://bkt/results/job-1/c.zip",
+            ),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config={**self.config, "reporting": {"gcs_artifacts": {"bucket": "bkt"}}},
+        )
+        outputs, _ = evaluator.evaluate(
+            self._dataset(["a", "b", "c"]), "job-1", _now())
+        by_id = {o["eval_id"]: o for o in outputs}
+        for cid in ("a", "b", "c"):
+            self.assertEqual(
+                by_id[cid]["artifact_uri"], f"gs://bkt/results/job-1/{cid}.zip"
+            )
+            self.assertIsNone(by_id[cid]["fake_home"])
+
+        out_dir = os.path.join(self.tmp, "csv_out")
+        df = report.get_dataframe(outputs)
+        CsvReporter({"output_directory": out_dir}, "job-1", _now()).store(
+            df, report.STORETYPE.EVALS
+        )
+        with open(os.path.join(out_dir, "job-1", "evals.csv")) as f:
+            csv_text = f.read()
+        for cid in ("a", "b", "c"):
+            self.assertIn(f"gs://bkt/results/job-1/{cid}.zip", csv_text)
+
+    def test_untrusted_and_mismatched_artifact_uris_are_dropped(self):
+        config = {
+            **self.config,
+            "reporting": {
+                "gcs_artifacts": {
+                    "bucket": "expected-bkt",
+                    "path_prefix": "custom/runs",
+                }
+            },
+        }
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{
+                    "eval_id": "a",
+                    "artifact_uri": "gs://attacker/spoof.zip",
+                }],
+                scoring_results=[{"id": "a", "score": 1}],
+                artifact_uri="gs://expected-bkt/custom/runs/job-1/a.zip",
+            ),
+            "b": CaseResult(
+                case_id="b",
+                agent_results=[{
+                    "eval_id": "b",
+                    "artifact_uri": "gs://attacker/wrong.zip",
+                }],
+                scoring_results=[{"id": "b", "score": 1}],
+                artifact_uri="gs://attacker/wrong.zip",
+            ),
+            "c": CaseResult(
+                case_id="c",
+                agent_results=[{
+                    "eval_id": "c",
+                    "artifact_uri": "javascript:alert(1)",
+                }],
+                scoring_results=[{"id": "c", "score": 1}],
+            ),
+            "d": CaseResult(
+                case_id="d",
+                error="crashed",
+                artifact_uri="gs://attacker/fail.zip",
+            ),
+            "e": CaseResult(
+                case_id="e",
+                error="crashed",
+                artifact_uri="   ",
+            ),
+            # Same bucket, but wrong case_id / job_id / path_prefix.
+            "f": CaseResult(
+                case_id="f",
+                agent_results=[{"eval_id": "f"}],
+                scoring_results=[{"id": "f", "score": 1}],
+                artifact_uri="gs://expected-bkt/custom/runs/job-1/a.zip",
+            ),
+            "g": CaseResult(
+                case_id="g",
+                agent_results=[{"eval_id": "g"}],
+                scoring_results=[{"id": "g", "score": 1}],
+                artifact_uri="gs://expected-bkt/custom/runs/other-job/g.zip",
+            ),
+            "h": CaseResult(
+                case_id="h",
+                error="crashed",
+                artifact_uri="gs://expected-bkt/results/job-1/h.zip",
+            ),
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            outputs, _ = evaluator.evaluate(
+                self._dataset(["a", "b", "c", "d", "e", "f", "g", "h"]),
+                "job-1",
+                _now(),
+            )
+        by_id = {o["eval_id"]: o for o in outputs}
+        self.assertEqual(
+            by_id["a"]["artifact_uri"],
+            "gs://expected-bkt/custom/runs/job-1/a.zip",
+        )
+        for cid in ("b", "c", "d", "e", "f", "g", "h"):
+            self.assertNotIn("artifact_uri", by_id[cid])
+        log_text = "\n".join(logs.output)
+        self.assertIn(
+            "expected 'gs://expected-bkt/custom/runs/job-1/f.zip'", log_text
+        )
+        self.assertIn("Ignoring invalid artifact_uri", log_text)
+
+    def test_non_gcs_delegated_and_blank_bucket_runs_drop_spoofed_artifact_uris(
+        self,
+    ):
+        for reporting in (
+            None,
+            {"gcs_artifacts": {"bucket": "bkt", "delegated": True}},
+            {"gcs_artifacts": {"bucket": "   "}},
+        ):
+            cfg = (
+                dict(self.config)
+                if reporting is None
+                else {**self.config, "reporting": reporting}
+            )
+            results = {
+                "a": CaseResult(
+                    case_id="a",
+                    agent_results=[{
+                        "eval_id": "a",
+                        "artifact_uri": "gs://attacker/ok.zip",
+                    }],
+                    scoring_results=[{"id": "a", "score": 1}],
+                    artifact_uri="gs://attacker/ok.zip",
+                ),
+                "b": CaseResult(
+                    case_id="b",
+                    error="crashed",
+                    artifact_uri="gs://attacker/fail.zip",
+                ),
+            }
+            evaluator, _ = self._evaluator(
+                FakeBackend(self.containerization, results=results),
+                config=cfg,
+            )
+            with self.assertLogs(level="WARNING") as logs:
+                outputs, _ = evaluator.evaluate(
+                    self._dataset(["a", "b"]), "job-1", _now())
+            for row in outputs:
+                self.assertNotIn("artifact_uri", row)
+            self.assertIn("gcs_artifacts is not enabled", "\n".join(logs.output))
 
     def test_a_run_with_a_result_for_every_case_is_complete(self):
         evaluator, _ = self._evaluator()
@@ -637,8 +818,6 @@ class TestProductionBehaviour(_EvaluatorTestBase):
         # a case only enters the shared dispatch pool after holding a slot,
         # live dispatch threads stay bounded by the two slots rather than
         # multiplying by the number of concurrent RPCs.
-        import evaluator.containeragentevaluator as cae
-
         cfg = ContainerizationConfig(
             enabled=True,
             image="img:latest",
@@ -646,12 +825,39 @@ class TestProductionBehaviour(_EvaluatorTestBase):
             max_concurrent_per_pool=1,
         )
 
-        class SlowBackend(FakeBackend):
-            def wait(self, handle, timeout_seconds=None, cancel_event=None):
-                time.sleep(0.02)
-                return super().wait(handle, timeout_seconds, cancel_event)
+        lock = threading.Lock()
+        in_flight = 0
+        peak_in_flight = 0
+        two_in_flight = threading.Event()
+        all_six_entered = threading.Event()
+        release_gate = threading.Event()
+        seen_routers = set()
 
-        backend = SlowBackend(cfg)
+        class GatedBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                nonlocal in_flight, peak_in_flight
+                with lock:
+                    in_flight += 1
+                    peak_in_flight = max(peak_in_flight, in_flight)
+                    if in_flight == 2:
+                        two_in_flight.set()
+                try:
+                    release_gate.wait(timeout=10)
+                    return super().wait(handle, timeout_seconds, cancel_event)
+                finally:
+                    with lock:
+                        in_flight -= 1
+
+        orig_acquire = WorkerPoolRouter.acquire_slot
+
+        def tracking_acquire(router_self, cancel_event=None):
+            with lock:
+                seen_routers.add(id(router_self))
+                if len(seen_routers) == 6:
+                    all_six_entered.set()
+            return orig_acquire(router_self, cancel_event)
+
+        backend = GatedBackend(cfg)
         start = threading.Barrier(6, timeout=10)
         results = {}
         errors = []
@@ -667,18 +873,42 @@ class TestProductionBehaviour(_EvaluatorTestBase):
             except Exception as e:
                 errors.append(e)
 
-        threads = [
-            threading.Thread(target=run_one_rpc, args=(i,)) for i in range(6)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=30)
+        with unittest.mock.patch.object(
+            WorkerPoolRouter, "acquire_slot", tracking_acquire
+        ):
+            threads = [
+                threading.Thread(target=run_one_rpc, args=(i,))
+                for i in range(6)
+            ]
+            for t in threads:
+                t.start()
+            try:
+                self.assertTrue(
+                    two_in_flight.wait(timeout=10),
+                    "expected 2 cases to enter backend.wait concurrently",
+                )
+                self.assertTrue(
+                    all_six_entered.wait(timeout=10),
+                    "expected all 6 concurrent RPCs to reach acquire_slot",
+                )
+                # While all 6 RPCs are active and both cluster slots are
+                # saturated, only 2 tasks have entered the shared executor;
+                # measuring before releasing slots avoids ThreadPoolExecutor's
+                # brief handoff race between release_slot() and worker
+                # _idle_semaphore.release().
+                threads_while_saturated = len(
+                    _get_dispatch_executor()._threads
+                )
+            finally:
+                release_gate.set()
+                for t in threads:
+                    t.join(timeout=30)
 
         self.assertEqual(errors, [])
         for i in range(6):
             self.assertEqual(results[i], [f"r{i}-c{j}" for j in range(4)])
-        executor = cae._get_dispatch_executor()
-        self.assertLessEqual(len(executor._threads), 2)
+        self.assertEqual(peak_in_flight, 2)
+        self.assertEqual(threads_while_saturated, 2)
 
     def test_interrupt_during_single_case_cleans_up_abandoned_job(self):
         # Ctrl-C on a 1-case CLI run interrupts backend.wait on the main thread;
