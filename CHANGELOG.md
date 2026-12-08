@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.23.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.22.0...v1.23.0) (2026-12-08)
+
+
+### Features
+
+* **agent:** add the suite stats across trials to summary.csv ([#715](https://github.com/GoogleCloudPlatform/evalbench/issues/715)) ([bbc7745](https://github.com/GoogleCloudPlatform/evalbench/commit/bbc7745b739b04dc6e9e7bd3a555768d458d0676))
+* **agent:** store the run stats in BigQuery ([#716](https://github.com/GoogleCloudPlatform/evalbench/issues/716)) ([c2cca07](https://github.com/GoogleCloudPlatform/evalbench/commit/c2cca07e71f2e1ec844ed94cbca20d1472c912b7))
+* **agent:** write run_stats.csv with the stats of each scenario ([#713](https://github.com/GoogleCloudPlatform/evalbench/issues/713)) ([79311db](https://github.com/GoogleCloudPlatform/evalbench/commit/79311db51f6e1993ef09515d5edd8a28bff34f1d))
+* **container:** run agent eval cases in their own containers when the run config enables it ([de8031b](https://github.com/GoogleCloudPlatform/evalbench/commit/de8031b1362076d62d716ab6184ae937efe04df0))
+* **container:** run agent eval cases in their own containers when the run config enables it ([056a05f](https://github.com/GoogleCloudPlatform/evalbench/commit/056a05f75273ec84473061b4701d600290f8dd32))
+* **container:** upload each case pod's sandbox archive to GCS ([53e0822](https://github.com/GoogleCloudPlatform/evalbench/commit/53e08227d68fc21875501a172fcf86095d8151f2))
+* **container:** upload each case pod's sandbox archive to GCS ([49fc879](https://github.com/GoogleCloudPlatform/evalbench/commit/49fc8795bbcb463cd8d933458801c8c81d39d312))
+* **viewer:** show the stats across trials on the Dashboard and Stability tabs ([#754](https://github.com/GoogleCloudPlatform/evalbench/issues/754)) ([ab54007](https://github.com/GoogleCloudPlatform/evalbench/commit/ab5400781966befa63995c1ad8d0b6ea6d190505))
+
+
+### Bug Fixes
+
+* **container:** fix PR [#757](https://github.com/GoogleCloudPlatform/evalbench/issues/757) tests, review comments, and CLA history ([6e5692e](https://github.com/GoogleCloudPlatform/evalbench/commit/6e5692e6abf52d2ff52e1da0112d2c898f21027e))
+* **container:** harden Kubernetes Job backend and fix [#695](https://github.com/GoogleCloudPlatform/evalbench/issues/695) review follow ups ([a8ebcab](https://github.com/GoogleCloudPlatform/evalbench/commit/a8ebcab9e61adcc45440f4d1d81b7fcc95836026))
+* **container:** harden Kubernetes Job backend and fix [#695](https://github.com/GoogleCloudPlatform/evalbench/issues/695) review follow-ups ([5d1b103](https://github.com/GoogleCloudPlatform/evalbench/commit/5d1b103c079549f231e033df26842893ede356c8))
+* **databases:** add the database identity to the query cache key ([#735](https://github.com/GoogleCloudPlatform/evalbench/issues/735)) ([4743ea0](https://github.com/GoogleCloudPlatform/evalbench/commit/4743ea0e1ffd0f57bf269849968a4fe089404a4c))
+* **datasets:** limit the variables that a dataset can read on the eval server ([#733](https://github.com/GoogleCloudPlatform/evalbench/issues/733)) ([21e9be9](https://github.com/GoogleCloudPlatform/evalbench/commit/21e9be91a1fc278d592f9274695acfc5cd456aa4))
+* keep dataset file names inside their base directory ([#732](https://github.com/GoogleCloudPlatform/evalbench/issues/732)) ([4ebdaac](https://github.com/GoogleCloudPlatform/evalbench/commit/4ebdaac3e0b4df9fb399032749ba2b446c734d7e))
+* **reporting:** remove secret values from the reported config ([#731](https://github.com/GoogleCloudPlatform/evalbench/issues/731)) ([2004cc6](https://github.com/GoogleCloudPlatform/evalbench/commit/2004cc6666cc06da82295f3aed765e1ae4c589e4))
+* **reporting:** stream BigQuery rows instead of per-eval load jobs ([#729](https://github.com/GoogleCloudPlatform/evalbench/issues/729)) ([3198590](https://github.com/GoogleCloudPlatform/evalbench/commit/31985902ce500b43114307c6d0a7c354988947fb))
+* **server:** send gRPC proxy requests to the session that owns them ([#736](https://github.com/GoogleCloudPlatform/evalbench/issues/736)) ([3ef62a8](https://github.com/GoogleCloudPlatform/evalbench/commit/3ef62a8a50b4568f9565d57ee8761ec9179d4e32))
+* **tools:** connect fetch_url to the address that the check saw ([#740](https://github.com/GoogleCloudPlatform/evalbench/issues/740)) ([539c31d](https://github.com/GoogleCloudPlatform/evalbench/commit/539c31df372fb39302426e75f44fd4fe71b084b0))
+* **viewer:** escape run data in the trends charts ([#742](https://github.com/GoogleCloudPlatform/evalbench/issues/742)) ([3cd0f32](https://github.com/GoogleCloudPlatform/evalbench/commit/3cd0f32128a48de1c57682fbc5420d06dc905e96))
+* **viewer:** run AI comparison on click, cache results, and cap CSV size ([#741](https://github.com/GoogleCloudPlatform/evalbench/issues/741)) ([26e242f](https://github.com/GoogleCloudPlatform/evalbench/commit/26e242f37c5c7bd754313480e1630f4fe93ee61a))
+
 ## [1.22.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.21.0...v1.22.0) (2026-11-23)
 
 

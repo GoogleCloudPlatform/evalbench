@@ -4,13 +4,19 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 import copy
 import logging
+import math
 import os
 
 from util.config import parse_timeout_seconds
 
-# GKE labels every node with its node pool name under this key, so a plain
-# `nodeSelector` is all that is needed to pin a Job to one worker pool.
-DEFAULT_POOL_LABEL = "cloud.google.com/gke-nodepool"
+# Dedicated worker pools created by `evalbench_service/k8s/worker_pools.sh`
+# carry this label (`evalbench.io/worker-pool=<pool>`). Selecting on a
+# worker-pool-only label -- rather than GKE's `cloud.google.com/gke-nodepool`,
+# which every node pool carries -- ensures a case pod cannot schedule onto
+# the eval server's own untainted node pool even if a run config names it in
+# `worker_pools` (a toleration permits tainted nodes; it does not block
+# untainted ones).
+DEFAULT_POOL_LABEL = "evalbench.io/worker-pool"
 
 # Worker pools created by `evalbench_service/k8s/worker_pools.sh` carry this
 # taint so that only eval-case Jobs (which tolerate it) land on them and the
@@ -18,11 +24,15 @@ DEFAULT_POOL_LABEL = "cloud.google.com/gke-nodepool"
 DEFAULT_TAINT_KEY = "evalbench.io/dedicated"
 DEFAULT_TAINT_VALUE = "eval-worker"
 
-# Disk a case is assumed to need: the image itself is ~900 MiB and Claude Code
-# npm-installs into a fresh sandbox per case. A node offers roughly 44 GiB of
-# allocatable ephemeral storage, so these values cap a node at ~5 concurrent
-# cases rather than letting the scheduler pack it until the kubelet starts
-# evicting. See `ContainerizationConfig.pool_resources`.
+# Default per-case resources. CPU/memory prevent a bare config from landing as
+# an unbounded BestEffort pod; memory limit equals request so cases cannot
+# burst and OOM-kill neighbours on the node. Disk accounts for the ~900 MiB
+# image plus Claude Code's per-case npm install on a node with ~44 GiB of
+# allocatable ephemeral storage. See `ContainerizationConfig.pool_resources`.
+DEFAULT_CPU_REQUEST = "1"
+DEFAULT_CPU_LIMIT = "4"
+DEFAULT_MEMORY_REQUEST = "4Gi"
+DEFAULT_MEMORY_LIMIT = "4Gi"
 DEFAULT_EPHEMERAL_STORAGE_REQUEST = "8Gi"
 DEFAULT_EPHEMERAL_STORAGE_LIMIT = "20Gi"
 
@@ -43,6 +53,13 @@ SELF_IMAGE = "self"
 # so these get a grace period; config errors such as a missing Secret or a
 # malformed image reference fail immediately.
 DEFAULT_IMAGE_PULL_GRACE_SECONDS = 300.0
+# How long a case pod may remain Unschedulable (e.g. while a scaled-to-zero
+# worker pool provisions a node) before failing fast as a scheduling error
+# rather than burning its full case deadline.
+DEFAULT_UNSCHEDULABLE_GRACE_SECONDS = 600.0
+# Lower bound for poll_interval_seconds so a misconfigured run (e.g. 0) cannot
+# spin-loop Kubernetes LIST calls.
+MIN_POLL_INTERVAL_SECONDS = 1.0
 
 # Run the case runner the same way supervisord runs eval_server.py -- by path,
 # so Python puts /evalbench/evalbench on sys.path and the flat intra-package
@@ -71,6 +88,27 @@ DEFAULT_INHERITED_ENV = (
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_LOCATION",
 )
+
+# What a run config that is sent to the eval server may set in
+# `containerization:`: whether to containerize, on which worker pools, and how
+# much each case gets. Every other setting decides which code a case pod runs,
+# as whom, where, and what it can reach. The agent under eval runs arbitrary
+# commands in that pod, so those settings belong to whoever deploys the eval
+# server, not to whoever sends it a run. See `reject_server_owned_settings`.
+RUN_CONFIG_KEYS = frozenset({
+    "enabled",
+    "worker_pools",
+    "max_concurrent_per_pool",
+    "resources",
+    "env",
+    "job_timeout",
+    "poll_interval_seconds",
+    "ttl_seconds_after_finished",
+    "keep_failed_jobs",
+    "image_pull_grace_seconds",
+    "unschedulable_grace_seconds",
+})
+RUN_CONFIG_POOL_KEYS = frozenset({"name", "max_concurrent", "resources"})
 
 
 @dataclass
@@ -190,6 +228,7 @@ class ContainerizationConfig:
     # leaving them running (and spending tokens) with nobody to report to.
     bind_to_server_pod: bool = True
     image_pull_grace_seconds: float = DEFAULT_IMAGE_PULL_GRACE_SECONDS
+    unschedulable_grace_seconds: float = DEFAULT_UNSCHEDULABLE_GRACE_SECONDS
 
     @property
     def pool_names(self) -> list[str]:
@@ -218,8 +257,9 @@ class ContainerizationConfig:
     def pool_resources(self, pool: WorkerPool) -> dict:
         """Effective resource requirements for a case on `pool`.
 
-        An explicit `ephemeral-storage` is always present in the result. It is
-        not a nicety: a case pod pulls a ~900 MiB image and then has Claude
+        A resource the run says nothing about gets a default request and
+        limit. For `ephemeral-storage` that is not a nicety: a case pod pulls
+        a ~900 MiB image and then has Claude
         Code npm-install itself into a fresh sandbox, and a node advertises
         only ~44 GiB of allocatable ephemeral storage. Without a request the
         scheduler treats that as zero and keeps packing pods until the disk
@@ -232,12 +272,26 @@ class ContainerizationConfig:
         """
         resources = pool.resources if pool.resources is not None else self.resources
         resources = copy.deepcopy(resources) if resources else {}
-        for section, default in (
-            ("requests", DEFAULT_EPHEMERAL_STORAGE_REQUEST),
-            ("limits", DEFAULT_EPHEMERAL_STORAGE_LIMIT),
-        ):
-            bucket = resources.setdefault(section, {})
-            bucket.setdefault("ephemeral-storage", default)
+        requests = resources.get("requests") or {}
+        limits = resources.get("limits") or {}
+        defaults = {
+            "cpu": (DEFAULT_CPU_REQUEST, DEFAULT_CPU_LIMIT),
+            "memory": (DEFAULT_MEMORY_REQUEST, DEFAULT_MEMORY_LIMIT),
+            "ephemeral-storage": (
+                DEFAULT_EPHEMERAL_STORAGE_REQUEST,
+                DEFAULT_EPHEMERAL_STORAGE_LIMIT,
+            ),
+        }
+        for name, (request, limit) in defaults.items():
+            # Only where the run set neither side. A default placed next to a
+            # value the run chose can put the request above the limit, which
+            # Kubernetes rejects. Left alone, a lone limit also becomes the
+            # request, and a lone request runs without a limit.
+            if name not in requests and name not in limits:
+                requests[name] = request
+                limits[name] = limit
+        resources["requests"] = requests
+        resources["limits"] = limits
         return resources
 
     def pool_capacity(self, pool: WorkerPool) -> int:
@@ -264,6 +318,14 @@ class ContainerizationConfig:
         return resolved
 
 
+def clamp_poll_interval(seconds: float) -> float:
+    """Clamps a poll interval to at least `MIN_POLL_INTERVAL_SECONDS`."""
+    value = float(seconds)
+    if not math.isfinite(value) or value < MIN_POLL_INTERVAL_SECONDS:
+        return MIN_POLL_INTERVAL_SECONDS
+    return value
+
+
 def containerization_requested(config: Optional[dict]) -> bool:
     """Whether the run config opts into containerized execution.
 
@@ -272,6 +334,46 @@ def containerization_requested(config: Optional[dict]) -> bool:
     """
     raw = (config or {}).get("containerization")
     return isinstance(raw, dict) and bool(raw.get("enabled", False))
+
+
+def reject_server_owned_settings(config: Any) -> None:
+    """Raises ValueError if a run config sets what only the server may set.
+
+    For a run config that arrives over the `EvalConfig` RPC. In
+    `containerization:` it may set `RUN_CONFIG_KEYS` and nothing else, whether
+    the block is enabled or not. A setting that is added later is therefore
+    the server's until it is listed there. A config that an operator runs
+    from the command line is their own, and is not checked.
+    """
+    raw = config.get("containerization") if isinstance(config, dict) else None
+    if not isinstance(raw, dict):
+        return
+    found = {
+        f"containerization.{key}" for key in raw if key not in RUN_CONFIG_KEYS}
+    pools = raw.get("worker_pools")
+    for pool in pools if isinstance(pools, list) else []:
+        if isinstance(pool, dict):
+            found.update(
+                f"containerization.worker_pools[].{key}"
+                for key in pool if key not in RUN_CONFIG_POOL_KEYS)
+    if found:
+        raise ValueError(
+            f"A run config sent to the eval server cannot set "
+            f"{', '.join(sorted(found))}. In `containerization:` it can set "
+            f"only {', '.join(sorted(RUN_CONFIG_KEYS))}, and in a "
+            f"`worker_pools` entry only "
+            f"{', '.join(sorted(RUN_CONFIG_POOL_KEYS))}. The deployment of "
+            f"the eval server sets the rest.")
+
+
+def _default_namespace() -> str:
+    """The namespace of the cases when the run config names none.
+
+    Under the eval server that is the server's own namespace (POD_NAMESPACE,
+    from the Deployment's downward API). The rights of the dispatcher are
+    namespaced, and a Job can only be owned by a pod in its own namespace.
+    """
+    return os.environ.get("POD_NAMESPACE") or DEFAULT_NAMESPACE
 
 
 def load_containerization_config(config: dict) -> ContainerizationConfig:
@@ -309,11 +411,20 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
             f"containerization.worker_pools has duplicate names: "
             f"{sorted(duplicates)}")
 
+    raw_poll = float(raw.get("poll_interval_seconds", 5))
+    poll_interval = clamp_poll_interval(raw_poll)
+    if poll_interval != raw_poll:
+        logging.warning(
+            "containerization.poll_interval_seconds=%r is below the minimum "
+            "%.1fs; clamping to %.1fs.",
+            raw_poll, MIN_POLL_INTERVAL_SECONDS, poll_interval,
+        )
+
     cfg = ContainerizationConfig(
         enabled=True,
         backend=backend,
         image=image,
-        namespace=raw.get("namespace") or DEFAULT_NAMESPACE,
+        namespace=raw.get("namespace") or _default_namespace(),
         service_account=raw.get("service_account") or DEFAULT_SERVICE_ACCOUNT,
         worker_pools=pools,
         pool_selector_label=raw.get(
@@ -330,7 +441,7 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         secrets=[SecretMount.parse(s) for s in (raw.get("secrets") or [])],
         command=list(raw.get("command") or DEFAULT_CASE_COMMAND),
         image_pull_policy=raw.get("image_pull_policy") or None,
-        poll_interval_seconds=float(raw.get("poll_interval_seconds", 5)),
+        poll_interval_seconds=poll_interval,
         ttl_seconds_after_finished=int(
             raw.get("ttl_seconds_after_finished", 900)),
         job_timeout_seconds=parse_timeout_seconds(raw.get("job_timeout")),
@@ -342,6 +453,9 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         bind_to_server_pod=bool(raw.get("bind_to_server_pod", True)),
         image_pull_grace_seconds=float(raw.get(
             "image_pull_grace_seconds", DEFAULT_IMAGE_PULL_GRACE_SECONDS)),
+        unschedulable_grace_seconds=float(raw.get(
+            "unschedulable_grace_seconds",
+            DEFAULT_UNSCHEDULABLE_GRACE_SECONDS)),
     )
 
     logging.info(

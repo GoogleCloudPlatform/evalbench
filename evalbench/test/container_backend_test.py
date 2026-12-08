@@ -15,6 +15,7 @@ from container.backend import (
     get_backend,
     release_shared_backend,
     reset_shared_backends,
+    validate_result_payload,
 )
 from container.config import ContainerizationConfig, WorkerPool
 
@@ -55,12 +56,14 @@ class TestCaseResult(unittest.TestCase):
             "agent_results": [{"eval_id": "a"}],
             "scoring_results": [{"id": 1}],
             "agent_version": "claude@2.1.0",
+            "artifact_uri": "gs://bkt/results/job-1/a.zip",
             "error": None,
         })
         self.assertTrue(result.ok)
         self.assertEqual(result.agent_results, [{"eval_id": "a"}])
         self.assertEqual(result.scoring_results, [{"id": 1}])
         self.assertEqual(result.agent_version, "claude@2.1.0")
+        self.assertEqual(result.artifact_uri, "gs://bkt/results/job-1/a.zip")
 
     def test_from_payload_tolerates_missing_and_null_lists(self):
         result = CaseResult.from_payload("a", {"agent_results": None})
@@ -144,6 +147,57 @@ class TestExtractResultPayload(unittest.TestCase):
             f"{RESULT_BEGIN}\n{{\"case_id\": \"second\"}}\n{RESULT_END}\n"
         )
         self.assertEqual(extract_result_payload(logs)["case_id"], "second")
+
+    def test_validate_result_payload_rejects_empty_or_mismatched_payloads(self):
+        self.assertIsNotNone(validate_result_payload({}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload(
+                {"case_id": "other", "agent_results": []}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload({"agent_results": "bad"}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload(
+                {"agent_results": [], "scoring_results": {}}, "a"))
+        self.assertIsNotNone(
+            validate_result_payload({"error": 123}, "a"))
+        for bad_uri in (
+            123,
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "http://evil.example/x.zip",
+            "file:///etc/passwd",
+            "gs://bkt/",
+            "gs://./x.zip",
+            "gs://../x.zip",
+            "gs://bkt/a/../b.zip",
+            "gs://bkt/a b.zip",
+        ):
+            self.assertIsNotNone(
+                validate_result_payload(
+                    {"agent_results": [], "artifact_uri": bad_uri}, "a"),
+                bad_uri,
+            )
+            self.assertIsNotNone(
+                validate_result_payload(
+                    {"agent_results": [{"eval_id": "a", "artifact_uri": bad_uri}]},
+                    "a",
+                ),
+                bad_uri,
+            )
+        self.assertIsNone(
+            validate_result_payload(
+                {
+                    "case_id": "a",
+                    "agent_results": [
+                        {"eval_id": "a", "artifact_uri": "gs://bkt/results/j/a.zip"}
+                    ],
+                    "artifact_uri": "gs://bkt/results/j/a.zip",
+                },
+                "a",
+            )
+        )
+        self.assertIsNone(validate_result_payload({"error": "boom"}, "a"))
 
 
 class TestSharedBackend(unittest.TestCase):
