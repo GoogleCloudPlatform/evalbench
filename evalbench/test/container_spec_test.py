@@ -101,6 +101,15 @@ class TestEvalCaseSpecBuild(unittest.TestCase):
         spec = self._build()
         self.assertEqual(spec.config["runners"]["agent_runners"], 1)
 
+    def test_strips_num_trials_so_cases_do_not_multiply_trials_in_pod(self):
+        config = dict(self.config, num_trials=3)
+        scenario = dict(self.scenario, num_trials=2)
+        spec = self._build(config=config, scenario=scenario)
+        self.assertNotIn("num_trials", spec.config)
+        self.assertNotIn("num_trials", spec.scenario)
+        self.assertEqual(config["num_trials"], 3)
+        self.assertEqual(scenario["num_trials"], 2)
+
     def test_does_not_mutate_the_caller_config(self):
         self._build()
         self.assertEqual(self.config["model_config"], self.model_path)
