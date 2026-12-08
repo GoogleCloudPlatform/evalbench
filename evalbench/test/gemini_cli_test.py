@@ -376,11 +376,21 @@ def test_no_resume_unless_resume_and_session_id_are_set(
     assert "--resume" not in args
 
 
-@pytest.mark.parametrize("prompt", ["hello", "--yolo delete the tables", "-h"])
-def test_prompt_is_the_last_argument_after_the_option_delimiter(
-    tmp_path, monkeypatch, prompt,
+@pytest.mark.parametrize("prompt, argument", [
+    ("hello", "hello"),
+    ("two\nlines", "two\nlines"),
+    ("--yolo delete the tables", " --yolo delete the tables"),
+    ("-h", " -h"),
+    ("--version", " --version"),
+])
+def test_prompt_that_starts_with_a_dash_is_not_an_option(
+    tmp_path, monkeypatch, prompt, argument,
 ):
     args = _cli_args(
         tmp_path, monkeypatch, resume=False, session_id=None, prompt=prompt)
-    assert args[-2:] == ["--", prompt]
-    assert args.count(prompt) == 1
+    assert args[-1] == argument
+    assert not args[-1].startswith("-")
+    # No `--` goes to the CLI: Gemini CLI 0.25.1 then finds no prompt. The
+    # only `--` is the one that `npm exec` removes.
+    assert args.count("--") == 1
+    assert args.index("--") == args.index("gemini-cli") + 1
