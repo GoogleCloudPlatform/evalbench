@@ -96,7 +96,8 @@ the commit body.
 ### Titles drive the release
 
 `release-please-config.json` maps Conventional Commit prefixes to changelog
-sections and version bumps:
+sections and version bumps, and `.ci/pypi.cloudbuild.yaml` publishes the
+resulting `vX.Y.Z` tag to PyPI (`google-evalbench`):
 
 | Prefix | Changelog section | Effect |
 |---|---|---|
@@ -126,10 +127,11 @@ Look for: a non-obvious constraint with no comment explaining it; a magic
 number; an abbreviation only the author knows; a function whose name describes
 its implementation rather than its effect.
 
-House exemplars of doing this right: the `mcp>=1.8,<2` and `pyOpenSSL<26.2`
-comments in `pyproject.toml` (each says what broke and what lifts the pin) and
-the `AGY_CLI_DISABLE_AUTO_UPDATE` comment in the Dockerfile (says why there's
-no matching install). Hold new non-obvious code to that bar.
+House exemplars of doing this right: the `mcp>=1.8,<2` and
+`kubernetes>=36.0.3,<37` comments in `pyproject.toml` (each says what broke or
+why it's bounded and what lifts the pin) and the `AGY_CLI_DISABLE_AUTO_UPDATE`
+comment in the Dockerfile (says why there's no matching install). Hold new
+non-obvious code to that bar.
 
 ### Simplicity — the goal accomplished in the simplest way
 
@@ -138,9 +140,12 @@ requester); an abstraction introduced for a single implementation; a
 hand-rolled version of something in `util/` or the stdlib; nested conditionals
 that flatten with an early return; a class where a function would do.
 
-Before accepting new helper code, grep `evalbench/util/` and the sibling module
-— this repo already has rate limiting, config loading, session management,
-sanitization, and script running.
+Before accepting new helper code, search `evalbench/util/` and the sibling
+module — this repo already has rate limiting (`rate_limit.py`), config loading
+(`config.py`), session/path validation (`sessionmgr.py`), safe pickle loading
+(`safe_pickle.py`), dynamic class loading (`class_loader.py`), host binding
+(`bindhost.py`), health probes (`health.py`), sanitization (`sanitizer.py`), and
+script running (`scriptrunner.py`).
 
 ### Concision — high signal-to-noise
 
