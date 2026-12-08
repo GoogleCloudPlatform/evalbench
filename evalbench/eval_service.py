@@ -28,6 +28,7 @@ from util.config import (
     redact_secrets,
 )
 from util.config import with_agent_version
+from util import class_loader
 from util import get_SessionManager
 from util.scriptrunner import run_script
 import sys
@@ -156,6 +157,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     def __init__(self) -> None:
         super().__init__()
         logging.info("EvalBench v1.0.0")
+        # The configs of a session come from the client.
+        class_loader.restrict_custom_classes()
 
     async def Ping(
         self,

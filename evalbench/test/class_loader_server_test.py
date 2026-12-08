@@ -1,4 +1,4 @@
-"""Tests for the custom classes that the eval server can load."""
+"""Tests for the custom classes that a restricted process can load."""
 
 import collections
 import collections.abc
@@ -11,20 +11,24 @@ import types
 import unittest
 from unittest.mock import patch
 
+from container import case_runner
 from databases import get_database
+from eval_service import EvalServicer
 from generators.models import get_generator
 from util import class_loader
 from util.class_loader import load_custom_class
 
-_SERVER = "/evalbench/evalbench/eval_server.py"
+# The values of `restricted` for _load.
+_LOCAL, _SERVER = False, True
 
 
-def _load(class_path, argv0, modules=None):
+def _load(class_path, restricted, modules=None):
     env = {} if modules is None else {
-        class_loader.SERVER_MODULES_SETTING: modules}
-    with patch.dict(os.environ, env), patch.object(sys, "argv", [argv0]):
+        class_loader.PERMITTED_MODULES_SETTING: modules}
+    with patch.dict(os.environ, env), \
+            patch.object(class_loader, "_restricted", restricted):
         if modules is None:
-            os.environ.pop(class_loader.SERVER_MODULES_SETTING, None)
+            os.environ.pop(class_loader.PERMITTED_MODULES_SETTING, None)
         return load_custom_class(class_path)
 
 
@@ -32,7 +36,7 @@ class LocalRunTest(unittest.TestCase):
 
     def test_loads_each_class(self):
         self.assertIs(
-            _load("collections:OrderedDict", "evalbench.py"),
+            _load("collections:OrderedDict", _LOCAL),
             collections.OrderedDict)
 
 
@@ -43,7 +47,7 @@ class EvalServerTest(unittest.TestCase):
             with self.assertRaises(PermissionError) as raised:
                 _load(class_path, _SERVER)
             self.assertIn(
-                class_loader.SERVER_MODULES_SETTING, str(raised.exception))
+                class_loader.PERMITTED_MODULES_SETTING, str(raised.exception))
 
     def test_loads_a_class_from_a_permitted_module(self):
         modules = "my_package, collections"
@@ -78,7 +82,7 @@ class EvalServerTest(unittest.TestCase):
                     _load(class_path, _SERVER, "permitted_module")
             # A local run has no limit.
             self.assertIs(
-                _load("permitted_module:Popen", "evalbench.py"),
+                _load("permitted_module:Popen", _LOCAL),
                 subprocess.Popen)
 
     def test_does_not_import_a_rejected_module(self):
@@ -99,8 +103,9 @@ class EvalServerTest(unittest.TestCase):
             global_models = {
                 "lock": threading.Lock(), "registered_models": {}}
 
-            with patch.dict(os.environ), patch.object(sys, "argv", [_SERVER]):
-                os.environ.pop(class_loader.SERVER_MODULES_SETTING, None)
+            with patch.dict(os.environ), \
+                    patch.object(class_loader, "_restricted", True):
+                os.environ.pop(class_loader.PERMITTED_MODULES_SETTING, None)
                 with self.assertRaises(PermissionError):
                     get_generator(global_models, config_path)
 
@@ -109,10 +114,67 @@ class EvalServerTest(unittest.TestCase):
     def test_connector_class_does_not_load_on_the_server(self):
         db_config = {"connector_class": "subprocess:Popen"}
 
-        with patch.dict(os.environ), patch.object(sys, "argv", [_SERVER]):
-            os.environ.pop(class_loader.SERVER_MODULES_SETTING, None)
+        with patch.dict(os.environ), \
+                patch.object(class_loader, "_restricted", True):
+            os.environ.pop(class_loader.PERMITTED_MODULES_SETTING, None)
             with self.assertRaises(PermissionError):
                 get_database(db_config, None)
+
+
+class RestrictedProcessTest(unittest.TestCase):
+    """The eval server and the case runner turn the limit on."""
+
+    def setUp(self):
+        patcher = patch.object(class_loader, "_restricted", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(class_loader.PERMITTED_MODULES_SETTING, None)
+
+    def test_eval_servicer_turns_the_limit_on_with_each_start_command(self):
+        # The limit does not depend on sys.argv. An empty sys.argv is
+        # possible in an embedded interpreter.
+        for argv in (["/evalbench/evalbench/eval_server.py"],
+                     ["/usr/local/bin/evalbench-server"],
+                     ["/app/my_eval_server.py"],
+                     []):
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), \
+                    patch.object(class_loader, "_restricted", False):
+                self.assertIs(
+                    load_custom_class("collections:OrderedDict"),
+                    collections.OrderedDict)
+
+                EvalServicer()
+
+                with self.assertRaises(PermissionError):
+                    load_custom_class("subprocess:Popen")
+
+    def test_case_runner_turns_the_limit_on_before_it_runs_the_case(self):
+        seen = []
+
+        def run_case(case_dir):
+            seen.append(class_loader._restricted)
+            with self.assertRaises(PermissionError):
+                load_custom_class("subprocess:Popen")
+            return {"case_id": "c1", "agent_results": [],
+                    "scoring_results": []}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(case_runner, "run_case", run_case), \
+                patch.object(case_runner, "_emit"), \
+                patch.object(case_runner, "_configure_logging"), \
+                patch.object(case_runner, "_install_sigterm_handler"):
+            self.assertEqual(case_runner.main(["--case_dir", tmp]), 0)
+
+        self.assertEqual(seen, [True])
+
+    def test_a_script_name_does_not_turn_the_limit_on(self):
+        with patch.object(sys, "argv", ["/evalbench/evalbench/eval_server.py"]):
+            self.assertIs(
+                load_custom_class("collections:OrderedDict"),
+                collections.OrderedDict)
 
 
 if __name__ == "__main__":

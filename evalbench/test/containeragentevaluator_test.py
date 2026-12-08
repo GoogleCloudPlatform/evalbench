@@ -190,6 +190,17 @@ class TestGeneratorValidation(_EvaluatorTestBase):
                 {"model_config": path}, self.containerization, FakeBackend(
                     self.containerization))
 
+    def test_rejects_generator_class(self):
+        # get_generator uses `generator_class` and ignores `generator`.
+        path = os.path.join(self.tmp, "custom.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump({"generator": "claude_code",
+                            "generator_class": "subprocess:Popen"}, f)
+        with self.assertRaisesRegex(ValueError, "generator_class"):
+            ContainerAgentEvaluator(
+                {"model_config": path}, self.containerization, FakeBackend(
+                    self.containerization))
+
     def test_rejects_non_path_model_config(self):
         with self.assertRaisesRegex(ValueError, "model_config"):
             ContainerAgentEvaluator(

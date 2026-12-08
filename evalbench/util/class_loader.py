@@ -7,35 +7,50 @@ import threading
 
 _SYS_PATH_LOCK = threading.Lock()
 
-# On the eval server, a custom class must be in a module of this setting.
-SERVER_MODULES_SETTING = "EVALBENCH_CUSTOM_CLASS_MODULES"
+# In a restricted process, a custom class must be in a module of this setting.
+PERMITTED_MODULES_SETTING = "EVALBENCH_CUSTOM_CLASS_MODULES"
+
+# True after restrict_custom_classes().
+_restricted = False
 
 
-def _check_server_modules(class_path: str, mod_name: str) -> None:
-    """Raises PermissionError if the eval server must not load mod_name.
+def restrict_custom_classes() -> None:
+    """Limits load_custom_class to the permitted modules, for this process.
 
-    On the eval server the config comes from the client, so a class path can
-    name any importable class. Thus the server loads a custom class only from
-    the modules in EVALBENCH_CUSTOM_CLASS_MODULES (comma-separated). A module
-    in the list also permits its submodules. The default list is empty.
+    The eval server and the case runner call this function, because their
+    configs come from a client. The limit does not depend on the command
+    that starts the process.
+    """
+    global _restricted
+    _restricted = True
+
+
+def _check_permitted_module(class_path: str, mod_name: str) -> None:
+    """Raises PermissionError if a restricted process must not load mod_name.
+
+    On the eval server and in a case container the config comes from the
+    client, so a class path can name any importable class. Thus these
+    processes load a custom class only from the modules in
+    EVALBENCH_CUSTOM_CLASS_MODULES (comma-separated). A module in the list
+    also permits its submodules. The default list is empty.
 
     load_custom_class does this check two times: for the module in the class
     path, and for the module that defines the loaded class.
     """
-    if not sys.argv[0].endswith("eval_server.py"):
+    if not _restricted:
         return
     allowed = [
         name.strip()
-        for name in os.environ.get(SERVER_MODULES_SETTING, "").split(",")
+        for name in os.environ.get(PERMITTED_MODULES_SETTING, "").split(",")
         if name.strip()
     ]
     if any(mod_name == name or mod_name.startswith(name + ".")
            for name in allowed):
         return
     raise PermissionError(
-        f"The eval server does not load the custom class '{class_path}'. "
-        f"The {SERVER_MODULES_SETTING} variable of the server sets the "
-        "permitted modules."
+        f"This process does not load the custom class '{class_path}'. "
+        f"The {PERMITTED_MODULES_SETTING} variable sets the permitted modules "
+        "of the eval server and of a case container."
     )
 
 
@@ -74,7 +89,7 @@ def load_custom_class(class_path: str):
 
     Raises:
         ValueError: If class_path format is invalid.
-        PermissionError: If the eval server does not permit the module.
+        PermissionError: If a restricted process does not permit the module.
         ImportError: If the module cannot be imported.
         AttributeError: If the class does not exist in the module.
 
@@ -92,7 +107,7 @@ def load_custom_class(class_path: str):
             " 'module.submodule.ClassName' or 'module:ClassName'."
         )
 
-    _check_server_modules(class_path, mod_name)
+    _check_permitted_module(class_path, mod_name)
 
     try:
         mod = _import_with_cwd_fallback(mod_name)
@@ -108,7 +123,7 @@ def load_custom_class(class_path: str):
 
     loaded = getattr(mod, cls_name)
     # A permitted module can import a class from a different module, for
-    # example "from subprocess import Popen". The server loads only a class
-    # that a permitted module defines.
-    _check_server_modules(class_path, getattr(loaded, "__module__", None) or "")
+    # example "from subprocess import Popen". A restricted process loads
+    # only a class that a permitted module defines.
+    _check_permitted_module(class_path, getattr(loaded, "__module__", None) or "")
     return loaded
