@@ -63,6 +63,7 @@ graph TD
 ```
 evalbench/
 ├── client/           # API clients for EvalBench services
+├── container/        # Per-case containerized execution (case spec, pool router, GKE Job backend, in-pod runner)
 ├── databases/        # Database drivers & connection pooling logic
 │   ├── alloydb.py
 │   ├── bigquery.py
@@ -74,10 +75,11 @@ evalbench/
 │   └── evalgeminicliinput.py
 ├── evalproto/        # Protobuf definitions for gRPC evaluation service
 ├── evaluator/        # The core execution engines
-│   ├── agentevaluator.py        # Gemini CLI / Claude Code multi-turn evaluator
-│   ├── agentorchestrator.py     # Multi-turn Agent orchestrator
-│   ├── evaluator.py             # Base single-turn (oneshot) evaluator
-│   └── oneshotorchestrator.py   # Base oneshot orchestrator
+│   ├── agentevaluator.py           # Gemini CLI / Claude Code multi-turn evaluator
+│   ├── agentorchestrator.py        # Multi-turn Agent orchestrator
+│   ├── containeragentevaluator.py  # Dispatches agent cases to one container each
+│   ├── evaluator.py                # Base single-turn (oneshot) evaluator
+│   └── oneshotorchestrator.py      # Base oneshot orchestrator
 ├── generators/       # Tested system adapters
 │   ├── models/
 │   │   ├── claude_code.py  # Claude Code driver
@@ -218,7 +220,7 @@ Contains the test cases.
 ```
 
 ### 4. BigQuery Reporting (Centralized Metrics)
-To upload metrics directly to Google BigQuery and create Looker Studio dashboard links, configure the `bigquery` key in your `reporting` section:
+To upload metrics directly to Google BigQuery (via streaming inserts, `tabledata.insertAll`, into `configs`, `results`, `scores`, `summary`, and `run_stats`) and create Looker Studio dashboard links, configure the `bigquery` key in your `reporting` section (see [run-config.md](docs/configs/run-config.md#5-reporting-configurations) for batching, truncation, and retry details):
 
 ```yaml
 reporting:
@@ -226,6 +228,7 @@ reporting:
     gcp_project_id: 'your-gcp-project-id'
     dataset_id: 'evalbench' # Optional, defaults to 'evalbench'
     dataset_location: 'US' # Optional, defaults to 'US'
+    chunk_size: 500 # Optional, max rows per streaming batch
 ```
 
 ---

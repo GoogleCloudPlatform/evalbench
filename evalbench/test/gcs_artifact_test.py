@@ -6,7 +6,11 @@ from unittest.mock import patch, MagicMock
 import pandas as pd
 import datetime
 from reporting.report import STORETYPE
-from reporting.gcs_artifact import GcsReporter
+from reporting.gcs_artifact import (
+    GcsReporter,
+    artifact_blob_name,
+    zip_and_upload_dir,
+)
 
 
 class TestGcsReporter(unittest.TestCase):
@@ -45,12 +49,12 @@ class TestGcsReporter(unittest.TestCase):
 
     @patch('reporting.gcs_artifact.os.path.getsize')
     @patch('reporting.gcs_artifact.storage.Client')
-    @patch('reporting.gcs_artifact.os.path.exists')
+    @patch('reporting.gcs_artifact.os.path.isdir')
     @patch('reporting.gcs_artifact.zipfile.ZipFile')
     @patch('reporting.gcs_artifact.tempfile.NamedTemporaryFile')
     @patch('reporting.gcs_artifact.os.remove')
-    def test_store_isolated(self, mock_remove, mock_tempfile, mock_zipfile, mock_exists, mock_storage_client, mock_getsize):
-        mock_exists.return_value = True
+    def test_store_isolated(self, mock_remove, mock_tempfile, mock_zipfile, mock_isdir, mock_storage_client, mock_getsize):
+        mock_isdir.return_value = True
         mock_getsize.return_value = 1024
 
         # Mock temp file
@@ -81,12 +85,12 @@ class TestGcsReporter(unittest.TestCase):
 
     @patch('reporting.gcs_artifact.os.path.getsize')
     @patch('reporting.gcs_artifact.storage.Client')
-    @patch('reporting.gcs_artifact.os.path.exists')
+    @patch('reporting.gcs_artifact.os.path.isdir')
     @patch('reporting.gcs_artifact.zipfile.ZipFile')
     @patch('reporting.gcs_artifact.tempfile.NamedTemporaryFile')
     @patch('reporting.gcs_artifact.os.remove')
-    def test_store_shared(self, mock_remove, mock_tempfile, mock_zipfile, mock_exists, mock_storage_client, mock_getsize):
-        mock_exists.return_value = True
+    def test_store_shared(self, mock_remove, mock_tempfile, mock_zipfile, mock_isdir, mock_storage_client, mock_getsize):
+        mock_isdir.return_value = True
         mock_getsize.return_value = 1024
 
         # Mock temp file
@@ -169,6 +173,181 @@ class TestGcsReporter(unittest.TestCase):
         names, _ = self._zip_names_and_data(fake_home)
 
         self.assertEqual(names, ["note.txt", "sub/kept.txt"])
+
+    def test_artifact_blob_name_sanitizes_and_preserves_normal_ids(self):
+        from container.backend import is_valid_gcs_uri
+
+        cases = [
+            (("results", "job-1", "s1_trial_0"), "results/job-1/s1_trial_0.zip"),
+            (("/team/hillclimb/", "job-1", "cuj.v2"), "team/hillclimb/job-1/cuj.v2.zip"),
+            ((None, "job-1", "fake_home"), "results/job-1/fake_home.zip"),
+            (("../escape/dir", "j/1", "../other/x\\y\x00z"), "escape/dir/j_1/_other_x_y_z.zip"),
+            (("../..", "..", ".."), "results/job/case.zip"),
+            ((" /   / ", "job-1", "a"), "results/job-1/a.zip"),
+            ((" / .. / . / foo ", "job-1", ".. .."), "foo/job-1/case.zip"),
+            (("my runs", "job 1", "cloud sql test\t1"), "my_runs/job_1/cloud_sql_test_1.zip"),
+            ((float("nan"), pd.NA, pd.NaT), "results/job/case.zip"),
+            (("results", 10**400, "a"), f"results/{10**400}/a.zip"),
+        ]
+        for args, expected in cases:
+            blob = artifact_blob_name(*args)
+            self.assertEqual(blob, expected)
+            self.assertTrue(is_valid_gcs_uri(f"gs://bkt/{blob}"), blob)
+
+    def test_zip_and_upload_dir_returns_uri_filters_and_forwards_timeout(self):
+        host_dir, fake_home = self._make_sandbox()
+        for rel, body in (
+            (os.path.join("node_modules", "pkg", "a.js"), "ignored"),
+            (".secret", "SECRET_FILE"),
+            (os.path.join(".config", "gcloud", "application_default_credentials.json"), "ADC_SECRET"),
+            (os.path.join(".claude", ".credentials.json"), "CLAUDE_SECRET"),
+        ):
+            path = os.path.join(fake_home, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(body)
+        os.symlink(host_dir, os.path.join(fake_home, "escape_dir"))
+        root_link = os.path.join(host_dir, "root_link")
+        os.symlink(fake_home, root_link)
+        root_fifo = os.path.join(host_dir, "root_fifo")
+        os.mkfifo(root_fifo)
+
+        bucket = MagicMock(name="bucket")
+        bucket.name = "test-bucket"
+        uploaded_names = []
+        uploaded_bytes = bytearray()
+
+        def capture(zip_path, **kwargs):
+            with zipfile.ZipFile(zip_path) as zf:
+                uploaded_names.extend(sorted(zf.namelist()))
+                for name in zf.namelist():
+                    uploaded_bytes.extend(zf.read(name))
+            self.assertEqual(kwargs, {"timeout": 45.0})
+
+        bucket.blob.return_value.upload_from_filename.side_effect = capture
+        for bad_src in (
+            root_link,
+            root_link + "/",
+            root_link + "/.",
+            os.path.join(fake_home, "note.txt"),
+            root_fifo,
+            os.path.join(host_dir, "missing_dir"),
+        ):
+            self.assertIsNone(zip_and_upload_dir(bad_src, bucket, "r/j/a.zip"))
+        bucket.blob.assert_not_called()
+        self.assertEqual(
+            zip_and_upload_dir(fake_home, bucket, "r/j/a.zip", timeout=45.0),
+            "gs://test-bucket/r/j/a.zip",
+        )
+        self.assertEqual(uploaded_names, ["note.txt", "sub/kept.txt"])
+        for secret in (b"SECRET_FILE", b"ADC_SECRET", b"CLAUDE_SECRET"):
+            self.assertNotIn(secret, uploaded_bytes)
+
+    def test_zip_and_upload_dir_caps_sparse_and_oversized_files(self):
+        _, fake_home = self._make_sandbox()
+        sparse = os.path.join(fake_home, "sparse.bin")
+        with open(sparse, "wb") as f:
+            f.truncate(20 * 1024 * 1024 * 1024)
+        for fname, size in (
+            ("big.bin", 2048),
+            ("half_a.bin", 600),
+            ("half_b.bin", 600),
+        ):
+            with open(os.path.join(fake_home, fname), "wb") as f:
+                f.write(b"x" * size)
+
+        bucket = MagicMock()
+        bucket.name = "test-bucket"
+        names = []
+
+        def capture(zip_path):
+            with zipfile.ZipFile(zip_path) as zf:
+                names.extend(sorted(zf.namelist()))
+
+        bucket.blob.return_value.upload_from_filename.side_effect = capture
+        with self.assertLogs(level="WARNING") as logs:
+            uri = zip_and_upload_dir(
+                fake_home, bucket, "r/j/a.zip", max_bytes=1024
+            )
+        self.assertEqual(uri, "gs://test-bucket/r/j/a.zip")
+        self.assertIn("note.txt", names)
+        self.assertIn("sub/kept.txt", names)
+        self.assertNotIn("sparse.bin", names)
+        self.assertNotIn("big.bin", names)
+        # Only one 600-byte file fits under the 1024-byte cumulative cap.
+        self.assertEqual(
+            sum(n in names for n in ("half_a.bin", "half_b.bin")), 1
+        )
+        self.assertIn("oversized", "\n".join(logs.output))
+
+    def test_zip_and_upload_dir_cleans_up_temp_zip_on_failure(self):
+        _, fake_home = self._make_sandbox()
+        seen = []
+
+        def fail_upload(zip_path):
+            seen.append(zip_path)
+            raise RuntimeError("upload failed")
+
+        bucket = MagicMock()
+        bucket.name = "test-bucket"
+        bucket.blob.return_value.upload_from_filename.side_effect = fail_upload
+        self.assertIsNone(zip_and_upload_dir(fake_home, bucket, "r/j/a.zip"))
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(os.path.exists(seen[0]))
+
+    @patch('reporting.gcs_artifact.storage.Client')
+    def test_store_skips_containerized_and_already_uploaded_rows(self, mock_client):
+        for prefix in (None, ""):
+            r = GcsReporter(
+                {"bucket": "test-bucket", "path_prefix": prefix},
+                self.job_id,
+                self.run_time,
+            )
+            self.assertEqual(r.path_prefix, "results")
+
+        reporter = GcsReporter(self.reporting_config, self.job_id, self.run_time)
+        reporter.store(
+            pd.DataFrame(columns=["eval_id", "fake_home", "artifact_uri"]),
+            STORETYPE.EVALS,
+        )
+        for dtype in (None, "string"):
+            df = pd.DataFrame.from_dict(
+                [{"eval_id": "a", "fake_home": None},
+                 {"eval_id": "b", "fake_home": None}],
+                dtype=dtype,
+            )
+            reporter.store(df, STORETYPE.EVALS)
+        for row in (
+            {"eval_id": "a", "fake_home": "/tmp/pod-path",
+             "artifact_uri": "gs://test-bucket/r/j/a.zip"},
+            {"eval_id": "a", "artifact_uri": "gs://test-bucket/r/j/a.zip"},
+        ):
+            reporter.store(
+                pd.DataFrame.from_dict([row], dtype="string"), STORETYPE.EVALS
+            )
+        mock_client.return_value.bucket.assert_not_called()
+
+    @patch('reporting.gcs_artifact.zip_and_upload_dir')
+    @patch('reporting.gcs_artifact.storage.Client')
+    def test_store_mixed_dataframe_uploads_only_pending_rows(
+        self, mock_client, mock_upload
+    ):
+        reporter = GcsReporter(self.reporting_config, self.job_id, self.run_time)
+        df = pd.DataFrame.from_dict(
+            [
+                {"eval_id": "a", "fake_home": "/tmp/pod-path",
+                 "artifact_uri": "gs://test-bucket/results/test-job-id/a.zip"},
+                {"eval_id": "b", "fake_home": "/tmp/local-b",
+                 "artifact_uri": None},
+            ],
+            dtype="string",
+        )
+        reporter.store(df, STORETYPE.EVALS)
+        mock_upload.assert_called_once_with(
+            "/tmp/local-b",
+            mock_client.return_value.bucket.return_value,
+            "results/test-job-id/fake_home.zip",
+        )
 
 
 if __name__ == '__main__':
