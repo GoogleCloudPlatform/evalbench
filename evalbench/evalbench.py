@@ -179,7 +179,8 @@ def eval(experiment_config: str):
                 scores, config, num_prompts=num_prompts, num_trials=num_trials
             )
             run_stats_df = runstats.compute_run_stats(
-                scores_df, config, job_id, run_time)
+                scores_df, config, job_id, run_time,
+                getattr(evaluator, "expected_trials", None))
             if run_stats_df is not None:
                 summary_scores_df = runstats.add_suite_stats(
                     summary_scores_df, scores_df, run_stats_df, config)

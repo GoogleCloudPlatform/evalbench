@@ -246,8 +246,8 @@ def on_load(e: me.LoadEvent):
         state.selected_main_tab = "Compare"
         state.compare_tab_visible = True
         state.compare_evals = json.dumps([eval1, eval2])
-        # Trigger the AI comparison
-        state.ai_comparison = compare_evals(eval1, eval2)
+        # A page load must not start a model call. The user starts the AI
+        # comparison with the button on the Compare tab.
 
 
 def status_component():
@@ -2358,7 +2358,7 @@ def render_app_content():
                         clean_summary = re.sub(r"^\s*\*\*General Score:\s*\d+(\.\d+)?[^*]*\*\*\s*", "", state.ai_summary)
                         me.markdown(clean_summary)
 
-                elif state.selected_tab == "Stability":
+                elif selected_tab == "Stability":
 
                     def make_open_conversation(target_idx: int):
                         def handler(e: me.ClickEvent):
@@ -2373,7 +2373,7 @@ def render_app_content():
                         run_dir_path,
                         on_open_conversation=make_open_conversation,
                     )
-                elif state.selected_tab == "Conversations":
+                elif selected_tab == "Conversations":
 
                     def on_prev_conversation(e: me.ClickEvent):
                         s = me.state(State)
@@ -2399,7 +2399,7 @@ def render_app_content():
                         on_next=on_next_conversation,
                         on_select=make_select_conversation,
                     )
-                elif state.selected_tab == "Configs":
+                elif selected_tab == "Configs":
                     config_path = os.path.join(
                         results_dir, state.selected_directory, "configs.csv"
                     )
@@ -2414,7 +2414,7 @@ def render_app_content():
                         me.text(
                             f"configs.csv not found in {state.selected_directory}"
                         )
-                elif state.selected_tab == "Evals":
+                elif selected_tab == "Evals":
                     evals_path = os.path.join(
                         results_dir, state.selected_directory, "evals.csv"
                     )
@@ -2432,7 +2432,7 @@ def render_app_content():
                         me.text(
                             f"evals.csv not found in {state.selected_directory}"
                         )
-                elif state.selected_tab == "Scores":
+                elif selected_tab == "Scores":
                     scores_path = os.path.join(
                         results_dir, state.selected_directory, "scores.csv"
                     )
@@ -2496,7 +2496,13 @@ def render_app_content():
                             with me.box(style=me.Style(margin=me.Margin(bottom="16px"))):
                                 me.markdown(f'Comparing: <a href="/?job_id={comp_evals[0]}" target="_blank">{comp_evals[0]}</a> vs <a href="/?job_id={comp_evals[1]}" target="_blank">{comp_evals[1]}</a>')
 
-                            if not state.ai_comparison or state.ai_comparison == "Comparing...":
+                            if not state.ai_comparison:
+                                me.button(
+                                    "Run AI comparison",
+                                    on_click=on_compare_tab_click,
+                                    type="flat",
+                                )
+                            elif state.ai_comparison == "Comparing...":
                                 me.text("Comparing...", style=me.Style(font_weight="bold", color="#0284c7", margin=me.Margin(bottom="16px")))
                             else:
                                 with me.box(style=me.Style(
