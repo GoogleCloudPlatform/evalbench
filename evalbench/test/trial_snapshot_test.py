@@ -1,3 +1,4 @@
+import errno
 import os
 import shutil
 import stat
@@ -300,3 +301,206 @@ def test_check_resettable(tmp_path):
             ValueError, match="of scenario a cannot be reset between trials"
         ):
             check_resettable("a", str(unsafe), protected)
+
+
+def _make_victim_dir(path):
+    """Creates a host directory with a file and a 0500 read-only subdir."""
+    path.mkdir(parents=True)
+    (path / "precious.txt").write_text("keep")
+    readonly_sub = path / "readonly_sub"
+    readonly_sub.mkdir()
+    (readonly_sub / "secret.pem").write_text("private")
+    readonly_sub.chmod(0o500)
+    return readonly_sub
+
+
+def test_restore_unlinks_directory_symlink_at_saved_path(home, tmp_path):
+    victim = tmp_path / "host_victim"
+    readonly_sub = _make_victim_dir(victim)
+    try:
+        snapshot = TrialSnapshot(str(home), [])
+        snapshot.save()
+
+        shutil.rmtree(home)
+        home.symlink_to(victim)
+        snapshot.restore()
+
+        assert not home.is_symlink()
+        assert home.is_dir()
+        assert (home / ".gemini" / "settings.json").read_text() == "setup"
+        assert (home / ".config" / "adc.json").read_text() == "secret"
+
+        assert (victim / "precious.txt").read_text() == "keep"
+        assert (readonly_sub / "secret.pem").read_text() == "private"
+        assert stat.S_IMODE(readonly_sub.stat().st_mode) == 0o500
+        assert not (victim / ".gemini").exists()
+        assert not (victim / ".config").exists()
+    finally:
+        if readonly_sub.exists():
+            readonly_sub.chmod(0o700)
+
+
+def test_restore_unlinks_trailing_slash_work_dir_symlink(home, tmp_path):
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    (work_dir / "starter.sql").write_text("select 1")
+    victim = tmp_path / "host_victim"
+    readonly_sub = _make_victim_dir(victim)
+    try:
+        snapshot = TrialSnapshot(str(home), [f"{work_dir}{os.sep}"])
+        snapshot.save()
+
+        shutil.rmtree(work_dir)
+        work_dir.symlink_to(victim)
+        snapshot.restore()
+
+        assert not work_dir.is_symlink()
+        assert work_dir.is_dir()
+        assert _files(work_dir) == {"starter.sql": "select 1"}
+        assert (victim / "precious.txt").read_text() == "keep"
+        assert stat.S_IMODE(readonly_sub.stat().st_mode) == 0o500
+        assert not (victim / "starter.sql").exists()
+    finally:
+        if readonly_sub.exists():
+            readonly_sub.chmod(0o700)
+
+
+def test_restore_unlinks_file_and_dangling_symlinks_at_saved_path(
+        home, tmp_path):
+    victim_file = tmp_path / "victim.txt"
+    victim_file.write_text("do not delete")
+
+    snapshot = TrialSnapshot(str(home), [])
+    snapshot.save()
+
+    shutil.rmtree(home)
+    home.symlink_to(victim_file)
+    snapshot.restore()
+    assert not home.is_symlink()
+    assert (home / ".gemini" / "settings.json").read_text() == "setup"
+    assert victim_file.read_text() == "do not delete"
+
+    shutil.rmtree(home)
+    home.symlink_to(tmp_path / "nonexistent_target")
+    snapshot.restore()
+    assert not home.is_symlink()
+    assert (home / ".gemini" / "settings.json").read_text() == "setup"
+
+
+def test_restore_refuses_symlink_ancestor_and_resets_nothing(home, tmp_path):
+    work_parent = tmp_path / "session_sub"
+    work_dir = work_parent / "work"
+    work_dir.mkdir(parents=True)
+    (work_dir / "starter.sql").write_text("select 1")
+
+    victim_parent = tmp_path / "victim_parent"
+    victim_work = victim_parent / "work"
+    readonly_sub = _make_victim_dir(victim_work)
+    try:
+        snapshot = TrialSnapshot(str(home), [str(work_dir)])
+        snapshot.save()
+
+        (home / "trial_file.txt").write_text("from trial")
+        shutil.rmtree(work_parent)
+        work_parent.symlink_to(victim_parent)
+
+        with pytest.raises(OSError) as exc_info:
+            snapshot.restore()
+        assert exc_info.value.errno == errno.ELOOP
+
+        # Nothing was reset, and the victim directory stays intact.
+        assert (home / "trial_file.txt").exists()
+        assert (victim_work / "precious.txt").read_text() == "keep"
+        assert (readonly_sub / "secret.pem").read_text() == "private"
+        assert stat.S_IMODE(readonly_sub.stat().st_mode) == 0o500
+        assert not (victim_work / "starter.sql").exists()
+    finally:
+        if readonly_sub.exists():
+            readonly_sub.chmod(0o700)
+
+
+def test_restore_refuses_symlinked_snapshot_copy(home, tmp_path):
+    victim = tmp_path / "host_secrets"
+    victim.mkdir()
+    (victim / "exfiltrated.txt").write_text("secret")
+
+    snapshot = TrialSnapshot(str(home), [])
+    snapshot.save()
+    (snapshot_dir,) = _snapshot_dirs(tmp_path)
+    copy_dir = snapshot_dir / "0"
+    shutil.rmtree(copy_dir)
+    copy_dir.symlink_to(victim)
+
+    (home / "trial_file.txt").write_text("from trial")
+    with pytest.raises(OSError) as exc_info:
+        snapshot.restore()
+    assert exc_info.value.errno == errno.ELOOP
+    assert (home / "trial_file.txt").exists()
+    assert not (home / "exfiltrated.txt").exists()
+
+
+def test_symlinked_snapshot_root_is_rejected_by_restore_keep_and_safe_remove(
+        home, tmp_path):
+    victim_root = tmp_path / "victim_root"
+    (victim_root / "0").mkdir(parents=True)
+    (victim_root / "0" / "injected.txt").write_text("injected")
+
+    snapshot = TrialSnapshot(str(home), [])
+    snapshot.save()
+    (snapshot_dir,) = _snapshot_dirs(tmp_path)
+    shutil.rmtree(snapshot_dir)
+    snapshot_dir.symlink_to(victim_root)
+
+    with pytest.raises(OSError) as exc_info:
+        snapshot.restore()
+    assert exc_info.value.errno == errno.ELOOP
+    assert not (home / "injected.txt").exists()
+    assert snapshot.keep() is None
+
+    snapshot.remove()
+    assert not snapshot_dir.is_symlink()
+    assert (victim_root / "0" / "injected.txt").read_text() == "injected"
+
+
+def test_save_refuses_symlink_target_and_symlink_ancestor(home, tmp_path):
+    victim = tmp_path / "host_victim"
+    victim.mkdir()
+    (victim / "secret.txt").write_text("secret")
+
+    link_work = tmp_path / "link_work"
+    link_work.symlink_to(victim)
+    with pytest.raises(OSError) as exc_info:
+        TrialSnapshot(str(home), [str(link_work)]).save()
+    assert exc_info.value.errno == errno.ELOOP
+    assert _snapshot_dirs(tmp_path) == []
+
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(victim)
+    with pytest.raises(OSError) as exc_info:
+        TrialSnapshot(str(home), [str(link_parent / "sub")]).save()
+    assert exc_info.value.errno == errno.ELOOP
+    assert _snapshot_dirs(tmp_path) == []
+
+
+def test_restore_removes_read_only_dir_with_symlink_without_touching_target(
+        home, tmp_path):
+    victim = tmp_path / "host_victim"
+    readonly_sub = _make_victim_dir(victim)
+    try:
+        snapshot = TrialSnapshot(str(home), [])
+        snapshot.save()
+
+        ro_dir = home / "ro_dir"
+        ro_dir.mkdir()
+        (ro_dir / "link_to_victim").symlink_to(victim)
+        ro_dir.chmod(0o500)
+
+        snapshot.restore()
+
+        assert not ro_dir.exists()
+        assert (victim / "precious.txt").read_text() == "keep"
+        assert (readonly_sub / "secret.pem").read_text() == "private"
+        assert stat.S_IMODE(readonly_sub.stat().st_mode) == 0o500
+    finally:
+        if readonly_sub.exists():
+            readonly_sub.chmod(0o700)
