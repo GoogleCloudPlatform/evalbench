@@ -18,6 +18,7 @@ DEFAULT_PATH_PREFIX = "results"
 EXCLUDED_DIRS = frozenset({".venv", "__pycache__", "node_modules", "venv"})
 
 _UNSAFE_COMPONENT_CHARS = re.compile(r"(?:[/\\\s\x00-\x1f\x7f]|\.{2,})+")
+_UNSAFE_BLOB_NAME_CHARS = re.compile(r"[\\\s\x00-\x1f\x7f]")
 
 
 def _is_nan_like(value: Any) -> bool:
@@ -190,7 +191,7 @@ class GcsReporter(Reporter):
 
     @staticmethod
     def _is_regular_file(path: str) -> bool:
-        """Returns True for a regular file. A symlink is not a regular file."""
+        """Returns True for a regular, non-hardlinked file."""
         return _is_regular_file(path)
 
     def _zip_and_upload(
@@ -204,6 +205,15 @@ class GcsReporter(Reporter):
         )
 
 
+def _is_safe_blob_name(blob_name: Any) -> bool:
+    """Returns True if `blob_name` is a clean relative GCS object path."""
+    if not isinstance(blob_name, str) or not blob_name:
+        return False
+    if _UNSAFE_BLOB_NAME_CHARS.search(blob_name):
+        return False
+    return all(part and part not in (".", "..") for part in blob_name.split("/"))
+
+
 def _is_symlink_path(path: str) -> bool:
     """Returns True if `path` (even with trailing '/' or '/.') is a symlink."""
     norm = os.path.normpath(path)
@@ -211,20 +221,23 @@ def _is_symlink_path(path: str) -> bool:
 
 
 def _regular_file_size(path: str) -> Optional[int]:
-    """Returns st_size for a regular file, or None for symlinks/special files.
+    """Returns st_size for a regular, non-hardlinked file, or None otherwise.
 
-    The agent under test writes the sandbox. A symlink there can point to
-    a host file, and zipfile copies the target. A FIFO blocks the read.
+    The agent under test writes the sandbox. A symlink or same-filesystem
+    hardlink there can reference a file outside the sandbox, and zipfile
+    would copy its contents. A FIFO blocks the read.
     """
     try:
         st = os.lstat(path)
     except OSError:
         return None
-    return st.st_size if stat.S_ISREG(st.st_mode) else None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+        return None
+    return st.st_size
 
 
 def _is_regular_file(path: str) -> bool:
-    """Returns True for a regular file. A symlink is not a regular file."""
+    """Returns True for a regular, non-hardlinked file."""
     return _regular_file_size(path) is not None
 
 
@@ -238,10 +251,11 @@ def zip_and_upload_dir(
 ) -> Optional[str]:
     """Zips `src_dir` and uploads it to `bucket` as `blob_name`.
 
-    Skips hidden files/directories, `EXCLUDED_DIRS`, symlinks, special files,
-    and (when `max_bytes` is set) files that would push total uncompressed
-    input past `max_bytes`. Shared by `GcsReporter` (in-process runs on the
-    eval server) and the containerized case runner (inside the case pod).
+    Skips hidden files/directories, `EXCLUDED_DIRS`, symlinks, hardlinks,
+    special files, and (when `max_bytes` is set) files that would push total
+    uncompressed input past `max_bytes`. Shared by `GcsReporter` (in-process
+    runs on the eval server) and the containerized case runner (inside the
+    case pod).
 
     Args:
         src_dir: Local directory to zip.
@@ -254,6 +268,11 @@ def zip_and_upload_dir(
         The `gs://` URI on success, or None on any failure. Never raises.
     """
     logging.info("zip_and_upload_dir: src_dir=%s, blob=%s", src_dir, blob_name)
+    if not _is_safe_blob_name(blob_name):
+        logging.warning(
+            "Unsafe GCS blob name %r; refusing to upload.", blob_name
+        )
+        return None
     if _is_symlink_path(src_dir):
         logging.warning(
             "Source directory %s is a symlink; refusing to upload.", src_dir
@@ -278,8 +297,9 @@ def zip_and_upload_dir(
         total_bytes = 0
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
             # os.walk does not enter a symlinked directory, and
-            # _regular_file_size rejects symlinks and special files. Thus each
-            # file in the zip is inside src_dir.
+            # _regular_file_size rejects symlinks, hardlinks, and special
+            # files. Thus each file in the zip is a standalone file inside
+            # src_dir.
             for root, dirs, files in os.walk(src_dir, followlinks=False):
                 # Exclude hidden directories and common heavy/cache directories
                 dirs[:] = [
@@ -309,7 +329,7 @@ def zip_and_upload_dir(
 
         if skipped:
             logging.warning(
-                "zip_and_upload_dir: skipped %d symlinks or "
+                "zip_and_upload_dir: skipped %d symlinks, hardlinks, or "
                 "special files in %s.",
                 skipped,
                 src_dir,
