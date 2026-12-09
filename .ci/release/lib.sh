@@ -25,14 +25,14 @@ else
 fi
 
 # Copies the files of the result line to /workspace for the smoke gate. No
-# other step reads the copies. --remove-destination replaces a symlink and
-# does not write through it.
+# other step reads the copies. -T --remove-destination replaces a file or
+# directory symlink and does not write through it.
 #
 # Usage: share_result_files
 share_result_files() {
   for _file in release_tag.txt release_prs.txt release_compare.txt; do
     [ -f "$RELEASE_STATE_DIR/$_file" ] \
-      && cp --remove-destination "$RELEASE_STATE_DIR/$_file" "/workspace/$_file"
+      && cp -T --remove-destination "$RELEASE_STATE_DIR/$_file" "/workspace/$_file"
   done
   return 0
 }
