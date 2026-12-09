@@ -49,6 +49,12 @@ class EvalServerTest(unittest.TestCase):
             self.assertIn(
                 class_loader.PERMITTED_MODULES_SETTING, str(raised.exception))
 
+    def test_empty_value_permits_no_class(self):
+        # The deployment files set the variable with an empty value.
+        for modules in ("", " ", ","):
+            with self.assertRaises(PermissionError):
+                _load("collections:OrderedDict", _SERVER, modules)
+
     def test_loads_a_class_from_a_permitted_module(self):
         modules = "my_package, collections"
 
