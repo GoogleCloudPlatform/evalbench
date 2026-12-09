@@ -20,8 +20,8 @@ import json
 import threading
 
 # The sub-goals that the judge made from a plan, for multi-trial runs. The key
-# is the job and the plan. A process that runs many jobs, such as the eval
-# server, drops the oldest entry above the limit.
+# is the job id and the plan. Above the limit, the oldest entry is dropped, so
+# a process that runs many jobs, such as the eval server, does not keep all.
 _PLAN_SUB_GOALS: dict[tuple, list[str]] = {}
 _PLAN_SUB_GOALS_LOCK = threading.Lock()
 _MAX_PLAN_SUB_GOALS = 10000
@@ -110,9 +110,9 @@ class GoalCompletionRate(comparator.Comparator):
     `conversation_plan` into sub-goals. If the scenario sets the optional
     `success_criteria` list, the judge rules on those criteria instead.
 
-    In a run with more than one trial, the judge makes the sub-goals from the
-    plan alone, one time for the job. It then rules on the same sub-goals in
-    each trial, so the scores of the trials can be compared.
+    In a run with more than one trial, a scenario without `success_criteria`
+    gets its sub-goals from the plan alone, one time. The judge rules on the
+    same sub-goals in each trial, so the scores of the trials can be compared.
     """
 
     def __init__(self, config: dict, global_models):

@@ -166,8 +166,9 @@ GOAL_COMPLETION_SUB_GOALS_SCHEMA = {
     "required": ["sub_goals"],
 }
 
-# Rule 3 of both prompts. The scorer uses the tool-calls rule only if
-# `include_tool_calls` is set and the history records tool calls.
+# Rule 3 of the two prompts that judge a conversation. The scorer uses the
+# tool-calls rule only if `include_tool_calls` is set and the history records
+# tool calls.
 TEXT_ONLY_EVIDENCE_RULE = """\
 3. The history may be conversation text alone. Take the agent reporting an action as done as
    evidence that it happened, and do not require or expect a record of the underlying tool
