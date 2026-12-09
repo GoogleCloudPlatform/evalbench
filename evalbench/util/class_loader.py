@@ -7,7 +7,7 @@ import threading
 
 _SYS_PATH_LOCK = threading.Lock()
 
-# In a restricted process, a custom class must be in a module of this setting.
+# Env var that lists permitted modules for restricted processes.
 PERMITTED_MODULES_SETTING = "EVALBENCH_CUSTOM_CLASS_MODULES"
 
 # True after restrict_custom_classes().
@@ -15,27 +15,24 @@ _restricted = False
 
 
 def restrict_custom_classes() -> None:
-    """Limits load_custom_class to the permitted modules, for this process.
+    """Limits load_custom_class to permitted modules for this process.
 
-    The eval server and the case runner call this function, because their
-    configs come from a client. The limit does not depend on the command
-    that starts the process.
+    The eval server and case runner call this because their configs come
+    from a client.
     """
     global _restricted
     _restricted = True
 
 
 def _check_permitted_module(class_path: str, mod_name: str) -> None:
-    """Raises PermissionError if a restricted process must not load mod_name.
+    """Raises PermissionError if a restricted process blocks mod_name.
 
-    On the eval server and in a case container the config comes from the
-    client, so a class path can name any importable class. Thus these
-    processes load a custom class only from the modules in
-    EVALBENCH_CUSTOM_CLASS_MODULES (comma-separated). A module in the list
-    also permits its submodules. The default list is empty.
+    Permitted modules come from EVALBENCH_CUSTOM_CLASS_MODULES
+    (comma-separated). Each entry also permits its submodules. Empty blocks
+    all custom classes.
 
-    load_custom_class does this check two times: for the module in the class
-    path, and for the module that defines the loaded class.
+    load_custom_class calls this twice: once for the module in class_path,
+    and once for the module that defines the loaded class.
     """
     if not _restricted:
         return

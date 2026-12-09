@@ -47,7 +47,7 @@ These settings are **required only** for the `agent_runtime` generator, which co
 - **Rate Limiting & Retries:** The `execs_per_minute` and `max_attempts` keys help control the query generation process, ensuring that you can stay below project quota limits.
 - **Custom generator class:** `generator_class` names a Python class (`module:ClassName`) that EvalBench loads in place of a built-in generator.
   - On the eval server and in a case container, the config comes from a client. There, EvalBench loads a custom class only from the modules in `EVALBENCH_CUSTOM_CLASS_MODULES` (comma-separated). A module in the list also permits its submodules. The default is empty, so these processes load no custom class.
-  - A containerized run (`containerization: true`) does not accept `generator_class`.
+  - A containerized run (`containerization: true`) does not accept `generator_class` for the agent model config.
 
 
 ## Example Configurations
