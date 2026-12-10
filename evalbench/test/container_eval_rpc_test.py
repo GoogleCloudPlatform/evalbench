@@ -380,6 +380,103 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             raised.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
         self.assertEqual(cluster.submitted, [])
 
+    async def test_kill_switch_falls_back_to_in_process_on_eval_executor(self):
+        cluster = self._cluster()
+        seen_threads = []
+
+        class _FakeInProcessEvaluator:
+            def __init__(self, config):
+                self.agent_version = "fake-cli@1.0"
+                self.incomplete_reason = None
+                self.expected_trials = {}
+
+            def evaluate(self, dataset, job_id, run_time):
+                seen_threads.append(threading.current_thread().name)
+                return (
+                    [{"eval_id": "a"}],
+                    [{"id": "a", "score": 1}],
+                )
+
+        self._patch(
+            "evaluator.agentorchestrator.AgentEvaluator",
+            side_effect=_FakeInProcessEvaluator,
+        )
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"},
+        ):
+            os.environ.pop("EVALBENCH_WORKER_POOLS", None)
+            self.assertEqual((await self._configure()).response, "ack")
+            response = await self.stub.Eval(
+                _requests(["a"]), metadata=self.metadata)
+
+        (job_id, eval_ids), = self.reported
+        self.assertEqual(response.response, job_id)
+        self.assertEqual(eval_ids, ["a"])
+        self.assertEqual(cluster.submitted, [])
+        self.assertEqual(len(seen_threads), 1)
+        self.assertTrue(
+            seen_threads[0].startswith("evalbench-eval"), seen_threads
+        )
+
+    async def test_invalid_kill_switch_fails_rpc_before_setup_script(self):
+        cluster = self._cluster()
+        marker = os.path.join(self.tmp, "setup_ran")
+        setup_script = os.path.join(self.tmp, "setup.sh")
+        with open(setup_script, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/bash\ntouch {marker}\n")
+        os.chmod(setup_script, 0o755)
+        cfg = {**self.config, "set_up_script": setup_script}
+
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "flase"}
+        ):
+            self.assertEqual((await self._configure(cfg)).response, "ack")
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await self.stub.Eval(
+                    _requests(["a"]), metadata=self.metadata)
+
+        self.assertIn(
+            "EVALBENCH_CONTAINERIZATION_ENABLED",
+            raised.exception.details(),
+        )
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(cluster.submitted, [])
+
+    async def test_in_process_rpc_succeeds_even_with_invalid_kill_switch(self):
+        cluster = self._cluster()
+
+        class _FakeInProcessEvaluator:
+            def __init__(self, config):
+                self.agent_version = "fake-cli@1.0"
+                self.incomplete_reason = None
+                self.expected_trials = {}
+
+            def evaluate(self, dataset, job_id, run_time):
+                return (
+                    [{"eval_id": "a"}],
+                    [{"id": "a", "score": 1}],
+                )
+
+        self._patch(
+            "evaluator.agentorchestrator.AgentEvaluator",
+            side_effect=_FakeInProcessEvaluator,
+        )
+        in_process_cfg = {**self.config, "containerization": False}
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "flase"}
+        ):
+            self.assertEqual(
+                (await self._configure(in_process_cfg)).response, "ack"
+            )
+            response = await self.stub.Eval(
+                _requests(["a"]), metadata=self.metadata)
+
+        (job_id, eval_ids), = self.reported
+        self.assertEqual(response.response, job_id)
+        self.assertEqual(eval_ids, ["a"])
+        self.assertEqual(cluster.submitted, [])
+
 
 if __name__ == "__main__":
     unittest.main()

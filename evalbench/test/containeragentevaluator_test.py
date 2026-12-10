@@ -1036,6 +1036,36 @@ class TestOrchestratorSelection(unittest.TestCase):
                             orchestrator._get_evaluator(), container.return_value
                         )
 
+    def test_kill_switch_falls_back_to_in_process_evaluator(self):
+        from evaluator import get_orchestrator
+        from evaluator.agentorchestrator import AgentOrchestrator
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"},
+            clear=True,
+        ):
+            for cfg_value in (True, {"enabled": True}):
+                with self.subTest(cfg_value=cfg_value):
+                    orchestrator = AgentOrchestrator(
+                        {"containerization": cfg_value}, [], {}
+                    )
+                    with unittest.mock.patch(
+                        "evaluator.agentorchestrator.AgentEvaluator"
+                    ) as in_process:
+                        self.assertIs(
+                            orchestrator._get_evaluator(),
+                            in_process.return_value,
+                        )
+
+            # Unsupported orchestrators still fail validation when disabled.
+            with self.assertRaisesRegex(ValueError, "oneshot"):
+                get_orchestrator(
+                    {"orchestrator": "oneshot", "containerization": True},
+                    [],
+                    {},
+                )
+
     def test_orchestrator_copies_version_incomplete_and_expected_trials(self):
         from evaluator.agentorchestrator import AgentOrchestrator
 
@@ -1149,6 +1179,15 @@ class TestEvalServiceWiring(unittest.TestCase):
         container_exec, inprocess_exec = self._run_eval_rpc(cfg)
         self.assertGreaterEqual(inprocess_exec.run.call_count, 1)
         container_exec.run.assert_not_called()
+
+    def test_kill_switch_routes_containerized_rpc_to_default_executor(self):
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"}
+        ):
+            cfg = {"orchestrator": "agent", "containerization": True}
+            container_exec, inprocess_exec = self._run_eval_rpc(cfg)
+            self.assertGreaterEqual(inprocess_exec.run.call_count, 1)
+            container_exec.run.assert_not_called()
 
 
 def _now():
