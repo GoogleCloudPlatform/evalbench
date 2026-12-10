@@ -112,7 +112,7 @@ steps:
       - 'EVAL_GCP_PROJECT_ID=${_EVAL_PROJECT}'
     volumes: *results_volume
 
-  # Push :cache only after verify passes so failed builds do not overwrite it.
+  # Do not overwrite :cache on failed builds. allowFailure keeps push errors non-fatal.
   - id: push-cache
     name: 'gcr.io/cloud-builders/docker'
     waitFor: ['verify']
