@@ -5,7 +5,7 @@ the repo rather than tucked away in tool-specific config.
 
 | Skill | What it does |
 | --- | --- |
-| [`evalbench-review/`](evalbench-review/) | Reviews a change for whether it works (tests, style, packaging), follows EvalBench architecture and security contracts, still builds and deploys, and is a well-scoped PR. Runs automatically on GitHub PRs (or via `@gemini-cli /review` / the `gemini-review` label) and locally via `skills/evalbench-review/SKILL.md`. |
+| [`evalbench-review/`](evalbench-review/) | Reviews a change for whether it works (tests, style, packaging), follows EvalBench architecture and security contracts, still builds and deploys, and is a well-scoped PR. Runs automatically on GitHub PRs (or via `@agy /review`, `@gemini-cli /review`, or the `gemini-review` label) and locally via `skills/evalbench-review/SKILL.md`. |
 
 ## How agents consume `evalbench-review`
 
@@ -14,16 +14,14 @@ GitHub PR reviews and local AI coding assistants:
 
 - **GitHub PR Review Agent (`.github/workflows/gemini-dispatch.yml` &
   `.github/workflows/gemini-review.yml`)**: Runs
-  [`.gemini/commands/evalbench-review.toml`](../.gemini/commands/evalbench-review.toml),
-  a GitHub Actions wrapper that injects `.gemini/context.json`, `AGENTS.md`,
-  `skills/evalbench-review/SKILL.md`, and all checklists under
-  `skills/evalbench-review/references/` into the review prompt and posts inline
-  review comments via GitHub MCP tools. Any improvement to the skill immediately
-  improves GitHub PR reviews.
+  [`.github/scripts/antigravity_pr_review.py`](../.github/scripts/antigravity_pr_review.py)
+  using the Google Antigravity Python SDK (`google-antigravity`), loading
+  `skills/evalbench-review/` natively via `skills_paths` alongside `AGENTS.md`
+  and read-only PR inspection tools, then posting validated inline comments and
+  a summary review via the GitHub REST API (`event: "COMMENT"`). Any improvement
+  to the skill immediately improves GitHub PR reviews.
 - **Gemini CLI / Antigravity CLI (`agy`) (local)**: Point the agent at
-  `skills/evalbench-review/SKILL.md` (do not invoke
-  `.gemini/commands/evalbench-review.toml` locally, as it expects the GitHub
-  Actions `.gemini/context.json` file and GitHub MCP server).
+  `skills/evalbench-review/SKILL.md`.
 - **Claude Code (local)**: Claude Code discovers project skills under
   `.claude/skills/`. To enable a skill in your local checkout, symlink it:
 
