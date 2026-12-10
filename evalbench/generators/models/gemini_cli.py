@@ -888,11 +888,18 @@ class GeminiCliGenerator(AgentCliGenerator):
         if cli_cmd.yolo:
             command.append("--yolo")
 
+        # The CLI reads a prompt that starts with `-` as an option, so such a
+        # prompt gets a space in front. The other forms do not work with each
+        # CLI version: with `--` before the prompt, Gemini CLI 0.25.1 finds
+        # no prompt, and `--prompt=` adds a deprecation warning to the reply.
+        prompt = cli_cmd.prompt
+        if prompt.startswith("-"):
+            prompt = " " + prompt
         command.extend(
             [
                 "--output-format",
                 "stream-json",
-                cli_cmd.prompt,
+                prompt,
             ]
         )
 
