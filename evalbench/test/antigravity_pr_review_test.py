@@ -595,3 +595,96 @@ def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_pa
     assert submitted_payloads[0][1]["commit_id"] == "live_sha_2222"
     assert submitted_payloads[0][1]["event"] == "COMMENT"
     assert "Review ID:** `1234`" in summary_file.read_text(encoding="utf-8")
+
+
+def test_is_restricted_filesystem_tool_args_blocks_wif_creds_and_escapes(tmp_path):
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    src_file = repo_root / "evalbench" / "main.py"
+    src_file.parent.mkdir()
+    src_file.write_text("print('ok')\n", encoding="utf-8")
+
+    gha_creds = repo_root / "gha-creds-abc123.json"
+    gha_creds.write_text('{"secret": true}\n', encoding="utf-8")
+
+    custom_adc = repo_root / "custom_adc.json"
+    custom_adc.write_text('{"token": "xyz"}\n', encoding="utf-8")
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("nope\n", encoding="utf-8")
+
+    symlink_escape = repo_root / "escape.txt"
+    symlink_escape.symlink_to(outside_file)
+
+    symlink_creds = repo_root / "alias.json"
+    symlink_creds.symlink_to(gha_creds)
+
+    cred_paths = review_mod.collect_credential_file_paths(
+        {
+            "GOOGLE_APPLICATION_CREDENTIALS": str(custom_adc),
+            "GOOGLE_GHA_CREDS_PATH": str(gha_creds),
+        }
+    )
+
+    # Allowed inside repo_root
+    assert not review_mod.is_restricted_filesystem_tool_args(
+        {"Path": str(src_file)},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert not review_mod.is_restricted_filesystem_tool_args(
+        {"SearchPath": "evalbench", "Query": "Comparator"},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+
+    # Blocked: gha-creds-* direct path, relative path, pattern, or symlink
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"Path": str(gha_creds)},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"Path": "gha-creds-abc123.json"},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"SearchDirectory": str(repo_root), "Pattern": "*gha-creds*"},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"Path": str(symlink_creds)},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+
+    # Blocked: GOOGLE_APPLICATION_CREDENTIALS custom path
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"Path": str(custom_adc)},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+
+    # Blocked: paths outside repo_root (including /tmp and symlink escapes)
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"Path": str(outside_file)},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"DirectoryPath": "/tmp"},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"Path": str(symlink_escape)},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )
+    assert review_mod.is_restricted_filesystem_tool_args(
+        {"SearchPath": str(repo_root), "Query": "token", "no_ignore": True},
+        repo_root=repo_root,
+        credential_paths=cred_paths,
+    )

@@ -43,6 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError
@@ -907,6 +908,151 @@ def build_user_prompt(
     )
 
 
+CREDENTIAL_PATH_ENV_VARS = (
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GHA_CREDS_PATH",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+)
+
+_FILESYSTEM_PATH_ARG_KEYS = frozenset({
+    "path",
+    "filepath",
+    "file_path",
+    "absolutepath",
+    "absolute_path",
+    "directorypath",
+    "directory_path",
+    "dirpath",
+    "dir_path",
+    "searchpath",
+    "search_path",
+    "searchdirectory",
+    "search_directory",
+    "targetpath",
+    "target_path",
+    "root",
+    "cwd",
+})
+
+
+def collect_credential_file_paths(
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[pathlib.Path, ...]:
+    """Resolves credential file paths from well-known GCP/WIF env vars."""
+    source = os.environ if env is None else env
+    resolved_paths: list[pathlib.Path] = []
+    for var_name in CREDENTIAL_PATH_ENV_VARS:
+        raw_value = (source.get(var_name) or "").strip()
+        if not raw_value:
+            continue
+        try:
+            resolved = pathlib.Path(raw_value).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in resolved_paths:
+            resolved_paths.append(resolved)
+    return tuple(resolved_paths)
+
+
+def _iter_string_values(value: Any) -> list[str]:
+    """Flattens nested string arguments from a tool call payload."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        result: list[str] = []
+        for item in value:
+            result.extend(_iter_string_values(item))
+        return result
+    if isinstance(value, Mapping):
+        result = []
+        for item in value.values():
+            result.extend(_iter_string_values(item))
+        return result
+    return []
+
+
+def _is_path_arg_key(key: str) -> bool:
+    normalized = key.strip().lower()
+    return normalized in _FILESYSTEM_PATH_ARG_KEYS or normalized.endswith(
+        ("path", "dir", "directory", "file")
+    )
+
+
+def _is_within_directory(target: pathlib.Path, root: pathlib.Path) -> bool:
+    return target == root or root in target.parents
+
+
+def _references_sensitive_credential_name(text: str) -> bool:
+    lowered = text.lower()
+    return "gha-creds" in lowered
+
+
+def _disables_gitignore_filter(args: Mapping[str, Any]) -> bool:
+    for key, value in args.items():
+        lowered = key.strip().lower().replace("-", "_")
+        if lowered in ("respect_gitignore", "use_gitignore", "gitignore"):
+            if value is False or (isinstance(value, str) and value.lower() == "false"):
+                return True
+        if lowered in ("include_ignored", "no_ignore", "ignore_gitignore"):
+            if value is True or (isinstance(value, str) and value.lower() == "true"):
+                return True
+    return False
+
+
+def is_restricted_filesystem_tool_args(
+    args: Mapping[str, Any],
+    *,
+    repo_root: pathlib.Path,
+    credential_paths: Sequence[pathlib.Path] = (),
+) -> bool:
+    """Returns True when filesystem tool arguments target credentials or escape repo_root."""
+    if not isinstance(args, Mapping):
+        return True
+
+    if _disables_gitignore_filter(args):
+        return True
+
+    resolved_root = repo_root.expanduser().resolve()
+    resolved_creds = tuple(p.expanduser().resolve() for p in credential_paths)
+
+    for raw_text in _iter_string_values(args):
+        if "\x00" in raw_text:
+            return True
+        if _references_sensitive_credential_name(raw_text):
+            return True
+        for cred_path in resolved_creds:
+            if str(cred_path) in raw_text:
+                return True
+
+    for key, value in args.items():
+        if not _is_path_arg_key(str(key)):
+            continue
+        for raw_path in _iter_string_values(value):
+            stripped = raw_path.strip()
+            if not stripped:
+                continue
+            try:
+                candidate = pathlib.Path(stripped).expanduser()
+                if not candidate.is_absolute():
+                    candidate = resolved_root / candidate
+                resolved = candidate.resolve()
+            except OSError:
+                return True
+
+            if not _is_within_directory(resolved, resolved_root):
+                return True
+            if any(
+                part.lower().startswith("gha-creds")
+                for part in resolved.parts
+            ):
+                return True
+            for cred_path in resolved_creds:
+                if resolved == cred_path or cred_path in resolved.parents:
+                    return True
+
+    return False
+
+
 def build_agent_config(
     *,
     repo_root: pathlib.Path,
@@ -914,6 +1060,7 @@ def build_agent_config(
     save_dir: str,
     tools: list[Any],
     auth_kwargs: dict[str, Any],
+    credential_paths: Optional[Sequence[pathlib.Path]] = None,
 ) -> Any:
     """Constructs a strictly read-only LocalAgentConfig for PR review."""
     from google.antigravity import (
@@ -926,18 +1073,46 @@ def build_agent_config(
     from google.antigravity.types import BudgetConfig
 
     skills_dir = repo_root / "skills"
-    allowed_builtin_tools = [
+    filesystem_builtin_tools = [
         BuiltinTools.VIEW_FILE,
         BuiltinTools.LIST_DIR,
         BuiltinTools.SEARCH_DIR,
         BuiltinTools.FIND_FILE,
+    ]
+    allowed_builtin_tools = [
+        *filesystem_builtin_tools,
         BuiltinTools.FINISH,
     ]
+    resolved_credential_paths = (
+        collect_credential_file_paths()
+        if credential_paths is None
+        else tuple(credential_paths)
+    )
 
-    # Workspace containment stays enabled by default when using deny_all() +
-    # specific allow() rules (no allow_all()).
+    def _deny_sensitive_or_external(args: dict[str, Any]) -> bool:
+        return is_restricted_filesystem_tool_args(
+            args,
+            repo_root=repo_root,
+            credential_paths=resolved_credential_paths,
+        )
+
+    # Specific DENY rules take precedence over specific ALLOW rules, blocking
+    # WIF credentials (`gha-creds-*`, `GOOGLE_APPLICATION_CREDENTIALS`) and any
+    # path outside `repo_root` (including `/tmp` and symlink escapes).
     policies = [
         policy.deny_all(),
+        *[
+            policy.deny(
+                tool.value,
+                when=_deny_sensitive_or_external,
+                name="deny_sensitive_or_external_paths",
+                reason=(
+                    "Access to WIF credential files or paths outside the "
+                    "checked-out repository root is denied."
+                ),
+            )
+            for tool in filesystem_builtin_tools
+        ],
         *[policy.allow(tool.value) for tool in allowed_builtin_tools],
         *[policy.allow(fn.__name__) for fn in tools],
     ]
