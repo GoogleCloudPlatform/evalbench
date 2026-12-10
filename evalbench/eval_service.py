@@ -138,6 +138,33 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         return await continuation(handler_call_details)
 
 
+_YAML_CONFIG_KEYS = frozenset({
+    "model_config",
+    "simulated_user_model_config",
+    "database_configs",
+    "endpoints_config",
+    "exceptions_config",
+})
+
+
+def _referenced_yaml_paths(config) -> set[str]:
+    """Collects resource paths referenced by keys loaded as YAML configs."""
+    paths: set[str] = set()
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if key in _YAML_CONFIG_KEYS:
+                if isinstance(value, str):
+                    paths.add(value)
+                elif isinstance(value, list):
+                    paths.update(item for item in value if isinstance(item, str))
+            else:
+                paths.update(_referenced_yaml_paths(value))
+    elif isinstance(config, list):
+        for item in config:
+            paths.update(_referenced_yaml_paths(item))
+    return paths
+
+
 def _load_client_dataset(dataset_config_json, config) -> dict:
     """Loads the dataset of a session. The dataset comes from the client.
 
@@ -183,18 +210,34 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         context,
     ) -> eval_response_pb2.EvalResponse:
         resource_map = {r.address: r.address for r in request.resources}
-        experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
+        try:
+            experiment_config = yaml.safe_load(
+                request.yaml_config.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as e:
+            logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         try:
             # A run config that is sent here may only set run settings.
             reject_server_owned_settings(experiment_config)
         except ValueError as e:
             logging.warning(f"EvalConfig rejected the run config: {e}")
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        referenced_yaml = _referenced_yaml_paths(experiment_config)
         update_google3_relative_paths(
             experiment_config, rpc_id_var.get(), resource_map)
         for resource in request.resources:
-            if resource.address.endswith(".yaml"):
-                yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
+            if (
+                resource.address.lower().endswith((".yaml", ".yml"))
+                or resource.address in referenced_yaml
+            ):
+                try:
+                    yaml_config = yaml.safe_load(
+                        resource.content.decode("utf-8"))
+                except (UnicodeDecodeError, yaml.YAMLError) as e:
+                    logging.warning(
+                        f"EvalConfig rejected invalid YAML resource "
+                        f"{resource.address!r}: {e}")
+                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
                 update_google3_relative_paths(
                     yaml_config, rpc_id_var.get(), resource_map)
                 resource.content = yaml.dump(yaml_config).encode("utf-8")
@@ -205,7 +248,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         except ValueError as e:
             logging.warning(f"EvalConfig rejected resources: {e}")
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        set_session_configs(session, experiment_config)
+        try:
+            set_session_configs(session, experiment_config, expand_env=False)
+        except yaml.YAMLError as e:
+            logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         session_id = rpc_id_var.get()
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 

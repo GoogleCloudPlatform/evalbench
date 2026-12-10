@@ -10,16 +10,33 @@ from typing import List, Optional
 
 from pyaml_env import parse_config
 import pandas as pd
+import yaml
 from .sessionmgr import SESSION_RESOURCES_PATH
 from google.protobuf import text_format
 
 logging.getLogger().setLevel(logging.INFO)
 
 
-def load_yaml_config(yaml_file):
+def _make_env_safe_loader():
+    """Returns a SafeLoader subclass so pyaml_env does not mutate the global
+    yaml.SafeLoader class."""
+    class _EnvSafeLoader(yaml.SafeLoader):
+        yaml_constructors = yaml.SafeLoader.yaml_constructors.copy()
+        yaml_implicit_resolvers = {
+            key: list(resolvers)
+            for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        }
+
+    return _EnvSafeLoader
+
+
+def load_yaml_config(yaml_file, expand_env: bool = True):
     current_directory = os.getcwd()
-    config = parse_config(os.path.join(current_directory, yaml_file))
-    return config
+    path = os.path.join(current_directory, yaml_file)
+    if not expand_env:
+        with open(path, encoding="utf-8") as conf_data:
+            return yaml.safe_load(conf_data)
+    return parse_config(path, loader=_make_env_safe_loader())
 
 
 def load_textproto(textproto_file, text_proto_object):
@@ -271,7 +288,9 @@ def get_google3_relative_path(value, session_id):
     )
 
 
-def set_session_configs(session, experiment_config: dict):
+def set_session_configs(
+    session, experiment_config: dict, expand_env: bool = True
+):
     session["config"] = experiment_config
     # Always set dataset_config so callers can subscript it unconditionally. Some
     # orchestrators (e.g. mcp_readability) drive their work from the run config
@@ -291,13 +310,13 @@ def set_session_configs(session, experiment_config: dict):
         and len(experiment_config["database_configs"])
     ):
         session["db_configs"] = breakdown_db_configs_by_dialect(
-            experiment_config["database_configs"]
+            experiment_config["database_configs"], expand_env=expand_env
         )
     else:
         session["db_configs"] = []
     if "model_config" in experiment_config and experiment_config["model_config"]:
         session["model_config"] = load_yaml_config(
-            experiment_config["model_config"])
+            experiment_config["model_config"], expand_env=expand_env)
     session["setup_config"] = {}
     if "setup_directory" in experiment_config and experiment_config["setup_directory"]:
         session["setup_config"]["setup_directory"] = experiment_config[
@@ -312,10 +331,12 @@ def generate_key(length=12):
     return "".join(key)
 
 
-def breakdown_db_configs_by_dialect(db_configs: list[dict]):
+def breakdown_db_configs_by_dialect(
+    db_configs: list[dict], expand_env: bool = True
+):
     db_configs_by_dialect = {}
     for db_config_yaml in db_configs:
-        db_config = load_yaml_config(db_config_yaml)
+        db_config = load_yaml_config(db_config_yaml, expand_env=expand_env)
         if not db_config:
             continue
         dialect = db_config.get("dialect")
