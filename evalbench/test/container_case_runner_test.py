@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import MagicMock, patch
 
 import yaml
 
@@ -229,6 +231,67 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
                 proc.wait(timeout=5)
         self.assertEqual(rc, 128 + signal.SIGTERM)
         self.assertLess(elapsed, 2.0)
+
+
+class TestPrepareWorkDir(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="evalbench-prepare-wd-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.work_root = os.path.join(self.tmp, "evalbench-work")
+
+    @staticmethod
+    def _root_generator(uid=1001, gid=1001):
+        account = pwd.struct_passwd(
+            ("claudeuser", "x", uid, gid, "", "/home/claudeuser", "/bin/bash"))
+        generator = MagicMock()
+        generator._non_root_account.return_value = account
+        return generator
+
+    def test_chowns_work_dir_under_container_root_for_non_root_generator(self):
+        from container import case_runner
+
+        work_dir = os.path.join(self.work_root, "case-1")
+        generator = self._root_generator()
+
+        with patch("generators.models.claude_code._chown_tree") as mock_chown:
+            case_runner._prepare_work_dir(
+                work_dir, generator, work_dir_root=self.work_root)
+
+        self.assertTrue(os.path.isdir(work_dir))
+        mock_chown.assert_called_once_with(work_dir, 1001, 1001)
+
+    def test_skips_chown_outside_root_on_root_itself_and_on_symlink(self):
+        from container import case_runner
+
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(self.work_root, exist_ok=True)
+        os.makedirs(outside, exist_ok=True)
+        link_dir = os.path.join(self.work_root, "link-case")
+        os.symlink(outside, link_dir)
+        generator = self._root_generator()
+
+        for path in (outside, self.work_root, link_dir):
+            with self.subTest(path=path):
+                with patch("generators.models.claude_code._chown_tree") as mock_chown:
+                    case_runner._prepare_work_dir(
+                        path, generator, work_dir_root=self.work_root)
+                mock_chown.assert_not_called()
+
+    def test_skips_chown_when_generator_has_no_non_root_account(self):
+        from container import case_runner
+
+        work_dir = os.path.join(self.work_root, "case-2")
+        non_root_gen = MagicMock()
+        non_root_gen._non_root_account.return_value = None
+        plain_gen = object()
+
+        for generator in (non_root_gen, plain_gen):
+            with self.subTest(generator=type(generator).__name__):
+                with patch("generators.models.claude_code._chown_tree") as mock_chown:
+                    case_runner._prepare_work_dir(
+                        work_dir, generator, work_dir_root=self.work_root)
+                mock_chown.assert_not_called()
 
 
 if __name__ == "__main__":

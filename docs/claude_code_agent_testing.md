@@ -506,7 +506,7 @@ gcloud auth application-default login --scopes="https://www.googleapis.com/auth/
 Claude Code runs with `--dangerously-skip-permissions`, so EvalBench does not start it as root. When EvalBench is root, it starts Claude Code as the non-root user `claudeuser` and gives the sandbox home to that user. The container image creates `claudeuser`.
 
 - `EvalBench runs as root, and Claude Code must not`: the machine has no non-root `claudeuser`. Run `useradd -m claudeuser`, or run EvalBench as a non-root user.
-- Claude Code cannot write to the `work_dir` of a scenario: EvalBench does not change the owner of a work directory outside the sandbox home. Give `claudeuser` write permission on that directory.
+- Claude Code cannot write to the `work_dir` of a scenario: containerized worker pods give their re-rooted `/tmp/evalbench-work/<case>` directory to `claudeuser`. Other work directories outside the sandbox home keep their owner. Give `claudeuser` write permission on those directories.
 
 ### `npm exec` is slow on first run
 

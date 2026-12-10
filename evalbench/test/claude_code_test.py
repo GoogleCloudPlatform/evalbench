@@ -424,7 +424,8 @@ def test_work_dir_outside_the_sandbox_home_keeps_its_owner(tmp_path, caplog):
     os.makedirs(generator.fake_home)
     work_dir.mkdir()
 
-    root, getpwnam, groups = _as_root(_account())
+    root, getpwnam, groups = _as_root(
+        _account(uid=os.getuid() + 1, gid=os.getgid() + 1))
     with root, getpwnam, groups, \
             patch('generators.models.claude_code._chown_tree') as mock_chown:
         generator._non_root_kwargs(str(work_dir))
@@ -432,6 +433,54 @@ def test_work_dir_outside_the_sandbox_home_keeps_its_owner(tmp_path, caplog):
 
     assert [call.args[0] for call in mock_chown.call_args_list] == [generator.fake_home] * 2
     assert caplog.text.count("keeps its owner") == 1
+
+
+def test_work_dir_already_owned_by_claudeuser_does_not_warn(tmp_path, caplog):
+    generator = object.__new__(ClaudeCodeGenerator)
+    generator.fake_home = str(tmp_path / "home")
+    work_dir = tmp_path / "container_work_dir"
+    os.makedirs(generator.fake_home)
+    work_dir.mkdir()
+
+    root, getpwnam, groups = _as_root(
+        _account(uid=os.getuid(), gid=os.getgid()))
+    with root, getpwnam, groups, \
+            patch('generators.models.claude_code._chown_tree') as mock_chown:
+        generator._non_root_kwargs(str(work_dir))
+
+    mock_chown.assert_called_once_with(
+        generator.fake_home, os.getuid(), os.getgid())
+    assert "keeps its owner" not in caplog.text
+
+
+def test_root_evalbench_sets_cloudsdk_config_in_api_key_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+    monkeypatch.setenv("CLOUDSDK_CONFIG", "/root/.config/gcloud")
+
+    root, getpwnam, groups = _as_root(_account())
+    with root, getpwnam, groups:
+        generator = ClaudeCodeGenerator(
+            {"env": {"ANTHROPIC_API_KEY": "sk-test"}})
+
+    assert generator.env["CLOUDSDK_CONFIG"] == os.path.join(
+        generator.fake_home, ".config", "gcloud")
+
+
+def test_root_evalbench_keeps_explicit_cloudsdk_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+
+    root, getpwnam, groups = _as_root(_account())
+    with root, getpwnam, groups:
+        generator = ClaudeCodeGenerator({
+            "env": {
+                "ANTHROPIC_API_KEY": "sk-test",
+                "CLOUDSDK_CONFIG": "/custom/gcloud",
+            }
+        })
+
+    assert generator.env["CLOUDSDK_CONFIG"] == "/custom/gcloud"
 
 
 @pytest.mark.parametrize("account", [None, _account(uid=0, gid=0)], ids=["no_account", "account_is_root"])

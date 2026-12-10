@@ -87,7 +87,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         os.makedirs(self.claude_config_dir, exist_ok=True)
 
         # Stop now if EvalBench is root and has no account for Claude Code.
-        self._non_root_account()
+        non_root = self._non_root_account()
 
         self.env = querygenerator_config.get("env") or {}
         self.env["HOME"] = self.fake_home
@@ -170,6 +170,14 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
                 if "CLOUDSDK_CONFIG" not in self.env:
                     self.env["CLOUDSDK_CONFIG"] = fake_gcloud_dir
+
+        # When Claude Code runs as a non-root user, it cannot read a root-owned
+        # CLOUDSDK_CONFIG inherited from the container image (for example
+        # /root/.config/gcloud). Point gcloud at the sandbox home unless the
+        # model config set CLOUDSDK_CONFIG explicitly.
+        if non_root is not None and "CLOUDSDK_CONFIG" not in self.env:
+            self.env["CLOUDSDK_CONFIG"] = os.path.join(
+                self.fake_home, ".config", "gcloud")
 
         # Copy Claude Code auth credentials from real home to fake home so the
         # CLI can authenticate in the sandboxed environment. Restricted to a
@@ -702,8 +710,17 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         _chown_tree(self.fake_home, account.pw_uid, account.pw_gid)
         home = os.path.realpath(self.fake_home)
         warned = self.__dict__.setdefault("_warned_work_dirs", set())
+        try:
+            work_info = os.stat(work_dir)
+            work_dir_writable = (
+                work_info.st_uid == account.pw_uid
+                and bool(work_info.st_mode & stat.S_IWUSR)
+            )
+        except OSError:
+            work_dir_writable = False
         if (
             os.path.commonpath([os.path.realpath(work_dir), home]) != home
+            and not work_dir_writable
             and work_dir not in warned
         ):
             warned.add(work_dir)
