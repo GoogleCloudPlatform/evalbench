@@ -1,3 +1,4 @@
+import contextvars
 import json
 import datetime
 import logging
@@ -16,6 +17,27 @@ from google.protobuf import text_format
 
 logging.getLogger().setLevel(logging.INFO)
 
+allow_yaml_env_var = contextvars.ContextVar("allow_yaml_env", default=True)
+_yaml_env_expansion_disabled = False
+
+
+def disable_yaml_env_expansion() -> None:
+    """Disables !ENV expansion in load_yaml_config for the current process."""
+    global _yaml_env_expansion_disabled
+    _yaml_env_expansion_disabled = True
+
+
+def _is_session_resource_path(path: str) -> bool:
+    """Returns True if path lies inside SESSION_RESOURCES_PATH."""
+    session_root = os.path.realpath(SESSION_RESOURCES_PATH)
+    for candidate in (os.path.realpath(path), os.path.abspath(path)):
+        try:
+            if os.path.commonpath([session_root, candidate]) == session_root:
+                return True
+        except ValueError:
+            continue
+    return False
+
 
 def _make_env_safe_loader():
     """Returns a SafeLoader subclass so pyaml_env does not mutate the global
@@ -30,10 +52,17 @@ def _make_env_safe_loader():
     return _EnvSafeLoader
 
 
-def load_yaml_config(yaml_file, expand_env: bool = True):
+def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
     current_directory = os.getcwd()
     path = os.path.join(current_directory, yaml_file)
-    if not expand_env:
+    should_expand = (
+        allow_yaml_env_var.get()
+        and not _yaml_env_expansion_disabled
+        and not _is_session_resource_path(path)
+        if expand_env is None
+        else expand_env
+    )
+    if not should_expand:
         with open(path, encoding="utf-8") as conf_data:
             return yaml.safe_load(conf_data)
     return parse_config(path, loader=_make_env_safe_loader())
@@ -289,7 +318,7 @@ def get_google3_relative_path(value, session_id):
 
 
 def set_session_configs(
-    session, experiment_config: dict, expand_env: bool = True
+    session, experiment_config: dict, expand_env: Optional[bool] = None
 ):
     session["config"] = experiment_config
     # Always set dataset_config so callers can subscript it unconditionally. Some
@@ -332,7 +361,7 @@ def generate_key(length=12):
 
 
 def breakdown_db_configs_by_dialect(
-    db_configs: list[dict], expand_env: bool = True
+    db_configs: list[dict], expand_env: Optional[bool] = None
 ):
     db_configs_by_dialect = {}
     for db_config_yaml in db_configs:
