@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest import mock
+import unittest.mock
 
 import grpc
 import yaml
@@ -19,14 +19,16 @@ from util.config import allow_yaml_env_var, load_yaml_config  # noqa: E402
 
 
 async def _start_server():
-    from eval_service import EvalServicer, SessionManagerInterceptor
+    import eval_service
     from evalproto import eval_service_pb2_grpc
 
     server = grpc.aio.server(
-        interceptors=[SessionManagerInterceptor("SessionManagerInterceptor")]
+        interceptors=[
+            eval_service.SessionManagerInterceptor("SessionManagerInterceptor")
+        ]
     )
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(
-        EvalServicer(), server)
+        eval_service.EvalServicer(), server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
     channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
@@ -105,11 +107,11 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
         self._session_tmp = tempfile.TemporaryDirectory()
         self._session_root = self._session_tmp.name + "/"
         self._patches = [
-            mock.patch.object(
+            unittest.mock.patch.object(
                 sessionmgr, "SESSION_RESOURCES_PATH", self._session_root),
-            mock.patch.object(
+            unittest.mock.patch.object(
                 config_mod, "SESSION_RESOURCES_PATH", self._session_root),
-            mock.patch.object(
+            unittest.mock.patch.object(
                 eval_service, "SESSION_RESOURCES_PATH", self._session_root),
         ]
         for patcher in self._patches:
