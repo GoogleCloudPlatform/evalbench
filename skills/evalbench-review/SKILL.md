@@ -37,8 +37,9 @@ git diff -M $BASE...HEAD                 # -M so renames don't read as rewrites
 git status --short                       # uncommitted work counts as part of the change
 ```
 
-For a PR under review: `gh pr diff <n>` and `gh pr view <n>` (or GitHub MCP
-`pull_request_read` in GitHub Actions).
+For a PR under review: `gh pr diff <n>` and `gh pr view <n>` (or the read-only
+PR inspection tools provided by `.github/scripts/antigravity_pr_review.py` in
+GitHub Actions).
 
 ### Size the change first — it sets how you review everything else
 
@@ -276,9 +277,10 @@ Use these categories:
 
 Output mechanism depends on the review environment:
 
-- **GitHub Actions PR review (`.gemini/commands/evalbench-review.toml`):** Post
-  inline diff comments via `add_comment_to_pending_review` and submit a concise
-  summary via `pull_request_review_write` (`event: "COMMENT"` only).
+- **GitHub Actions PR review (`.github/scripts/antigravity_pr_review.py`):**
+  Return structured `ReviewOutput` (inline diff comments + summary fields) via
+  the Antigravity `finish` tool; the script validates diff lines and submits a
+  single atomic GitHub REST review (`event: "COMMENT"` only).
 - **Claude Code / tool-enabled local agents:** Use `ReportFindings` if
   available; otherwise emit a structured Markdown report grouped by severity.
 
