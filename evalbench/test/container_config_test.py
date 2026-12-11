@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from container.config import (
     DEFAULT_POOL_LABEL,
     DEFAULT_TIMEOUT_GRACE_SECONDS,
     DEFAULT_UNSCHEDULABLE_GRACE_SECONDS,
+    MAX_SLOT_WAIT_ENV,
     MIN_POLL_INTERVAL_SECONDS,
     RUN_CONFIG_KEYS,
     ContainerizationConfig,
@@ -24,10 +26,12 @@ from container.config import (
     containerization_requested,
     is_containerization_allowed,
     load_containerization_config,
+    max_slot_wait_from_env,
     reject_server_owned_settings,
 )
 from container.pool_router import (
     SlotWaitCancelled,
+    SlotWaitTimedOut,
     WorkerPoolRouter,
     reset_shared_slots,
     shared_slots,
@@ -45,6 +49,12 @@ def _raw(**overrides):
 
 
 class TestLoadContainerizationConfig(unittest.TestCase):
+
+    def setUp(self):
+        env_patcher = patch.dict(os.environ, {})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(MAX_SLOT_WAIT_ENV, None)
 
     def test_absent_block_is_disabled(self):
         cfg = load_containerization_config({})
@@ -183,6 +193,7 @@ class TestLoadContainerizationConfig(unittest.TestCase):
         self.assertEqual(cfg.pool_selector_label, "evalbench.io/worker-pool")
         self.assertEqual(cfg.pool_selector_label, DEFAULT_POOL_LABEL)
         self.assertEqual(cfg.pool_names, ["pool-a", "pool-b"])
+        self.assertIsNone(cfg.slot_wait_timeout_seconds)
 
     def test_namespace_defaults_to_the_one_the_server_runs_in(self):
         # A run config sent to the server cannot name one, and the test
@@ -280,6 +291,137 @@ class TestLoadContainerizationConfig(unittest.TestCase):
             _raw(unschedulable_grace_seconds=120))
         self.assertEqual(custom.unschedulable_grace_seconds, 120.0)
 
+    def test_max_slot_wait_from_env_parses_valid_and_rejects_invalid(self):
+        self.assertIsNone(max_slot_wait_from_env({}))
+        for blank in ("", "   ", "\t\n"):
+            with self.subTest(blank=blank):
+                self.assertIsNone(
+                    max_slot_wait_from_env({MAX_SLOT_WAIT_ENV: blank})
+                )
+        for raw, expected in (
+            ("30", 30.0),
+            ("0.5", 0.5),
+            (" 12.25 ", 12.25),
+            ("1e2", 100.0),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    max_slot_wait_from_env({MAX_SLOT_WAIT_ENV: raw}),
+                    expected,
+                )
+        for bad in (
+            "0",
+            "0.0",
+            "-0.0",
+            "-5",
+            "-0.1",
+            "nan",
+            "NaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            "true",
+            "false",
+            "yes",
+            "no",
+            "on",
+            "off",
+            "5m",
+            "abc",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, MAX_SLOT_WAIT_ENV):
+                    max_slot_wait_from_env({MAX_SLOT_WAIT_ENV: bad})
+
+    def test_slot_wait_timeout_reads_local_override_and_env_fallback(self):
+        with patch.dict(
+            os.environ,
+            {
+                "EVALBENCH_WORKER_POOLS": "pool-a",
+                MAX_SLOT_WAIT_ENV: "45.5",
+            },
+            clear=True,
+        ):
+            from_env = load_containerization_config({"containerization": True})
+            self.assertEqual(from_env.slot_wait_timeout_seconds, 45.5)
+
+            local_override = load_containerization_config(
+                _raw(slot_wait_timeout="2m")
+            )
+            self.assertEqual(local_override.slot_wait_timeout_seconds, 120.0)
+
+            local_ms = load_containerization_config(
+                _raw(slot_wait_timeout="500ms")
+            )
+            self.assertEqual(local_ms.slot_wait_timeout_seconds, 0.5)
+
+            local_blank = load_containerization_config(
+                _raw(slot_wait_timeout="   ")
+            )
+            self.assertEqual(local_blank.slot_wait_timeout_seconds, 45.5)
+
+        with patch.dict(os.environ, {}, clear=True):
+            unset = load_containerization_config(_raw())
+            self.assertIsNone(unset.slot_wait_timeout_seconds)
+            blank_no_env = load_containerization_config(
+                _raw(slot_wait_timeout="")
+            )
+            self.assertIsNone(blank_no_env.slot_wait_timeout_seconds)
+
+        for bad in (
+            0,
+            0.0,
+            "0",
+            "0s",
+            -1,
+            "-5s",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            "nan",
+            "inf",
+            "true",
+            "false",
+            "abc",
+            [],
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "slot_wait_timeout"):
+                    load_containerization_config(_raw(slot_wait_timeout=bad))
+
+    def test_disabled_runs_ignore_invalid_slot_wait_env(self):
+        with patch.dict(
+            os.environ, {MAX_SLOT_WAIT_ENV: "not-a-number"}, clear=True
+        ):
+            for cfg in ({}, {"containerization": False}):
+                with self.subTest(cfg=cfg):
+                    self.assertFalse(load_containerization_config(cfg).enabled)
+            # Explicit environ dict does not inherit ambient os.environ.
+            self.assertIsNone(max_slot_wait_from_env({}))
+            with self.assertRaisesRegex(ValueError, MAX_SLOT_WAIT_ENV):
+                load_containerization_config(_raw())
+
+        with patch.dict(
+            os.environ,
+            {
+                CONTAINERIZATION_ENABLED_ENV: "false",
+                MAX_SLOT_WAIT_ENV: "not-a-number",
+            },
+            clear=True,
+        ):
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(
+                    load_containerization_config(
+                        {"containerization": True}
+                    ).enabled
+                )
+
 
 # A block with every setting that a run config sent to the eval server may set.
 _RUN_SETTINGS = {
@@ -291,6 +433,7 @@ _RUN_SETTINGS = {
 _SERVER_SETTINGS = {
     "worker_pools": ["pool-a"],
     "max_concurrent_per_pool": 4,
+    "slot_wait_timeout": "30s",
     "resources": {"requests": {"cpu": "1"}},
     "env": {"EVAL_DB_PASSWORD": "x"},
     "job_timeout": "45m",
@@ -344,6 +487,12 @@ class _RecordingDict(dict):
 
 class TestRunConfigGuard(unittest.TestCase):
     """What a run config that is sent to the eval server may set."""
+
+    def setUp(self):
+        env_patcher = patch.dict(os.environ, {})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(MAX_SLOT_WAIT_ENV, None)
 
     def test_boolean_and_enabled_only_configs_pass(self):
         self.assertEqual(set(_RUN_SETTINGS), RUN_CONFIG_KEYS)
@@ -600,6 +749,134 @@ class TestWorkerPoolRouter(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             WorkerPoolRouter(cfg, slots={"a": threading.Semaphore(1)})
+
+    def test_slot_wait_timeout_single_pool_clamps_wait_and_leaks_nothing(self):
+        router = self._router(["a"], per_pool=1)
+        with router.acquire():
+            start = time.monotonic()
+            with patch("container.pool_router._CANCEL_CHECK_SECONDS", 5.0):
+                with self.assertRaises(SlotWaitTimedOut) as raised:
+                    with router.acquire(timeout_seconds=0.1):
+                        self.fail("must not acquire slot while held")
+            elapsed = time.monotonic() - start
+            self.assertNotIsInstance(raised.exception, SlotWaitCancelled)
+            self.assertIn("a", str(raised.exception))
+            self.assertIn("capacity: 1", str(raised.exception))
+            # Must wake at deadline rather than overshooting _CANCEL_CHECK_SECONDS (5.0s).
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(router.in_flight(), {"a": 1})
+        self.assertEqual(router.in_flight(), {"a": 0})
+        with router.acquire(timeout_seconds=0.1) as pool:
+            self.assertEqual(pool.name, "a")
+        self.assertEqual(router.in_flight(), {"a": 0})
+
+    def test_slot_wait_timeout_multi_pool_raises_and_leaks_nothing(self):
+        router = self._router(["a", "b"], per_pool=1)
+        pool_a = router.acquire_slot()
+        pool_b = router.acquire_slot()
+        try:
+            start = time.monotonic()
+            with patch("container.pool_router._CANCEL_CHECK_SECONDS", 5.0):
+                with self.assertRaises(SlotWaitTimedOut) as raised:
+                    router.acquire_slot(timeout_seconds=0.1)
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 2.0)
+            self.assertIn("capacity: 2", str(raised.exception))
+            self.assertEqual(router.in_flight(), {"a": 1, "b": 1})
+        finally:
+            router.release_slot(pool_a)
+            router.release_slot(pool_b)
+        self.assertEqual(router.in_flight(), {"a": 0, "b": 0})
+        first = router.acquire_slot(timeout_seconds=0.1)
+        second = router.acquire_slot(timeout_seconds=0.1)
+        self.assertEqual({first.name, second.name}, {"a", "b"})
+        router.release_slot(first)
+        router.release_slot(second)
+        self.assertEqual(router.in_flight(), {"a": 0, "b": 0})
+
+    def test_slot_freed_before_deadline_succeeds(self):
+        # Single-pool: slot frees while waiter is blocked on its semaphore.
+        single = self._router(["a"], per_pool=1)
+        held = single.acquire_slot()
+        timer = threading.Timer(0.05, single.release_slot, args=(held,))
+        timer.start()
+        try:
+            got = single.acquire_slot(timeout_seconds=2.0)
+            self.assertEqual(got.name, "a")
+            single.release_slot(got)
+        finally:
+            timer.join(timeout=2)
+        self.assertEqual(single.in_flight(), {"a": 0})
+
+        # Multi-pool: pool "b" frees before deadline while waiter queues on "a".
+        multi = self._router(["a", "b"], per_pool=1)
+        pool_a = multi.acquire_slot()
+        pool_b = multi.acquire_slot()
+        timer_b = threading.Timer(0.05, multi.release_slot, args=(pool_b,))
+        timer_b.start()
+        try:
+            with patch("container.pool_router._CANCEL_CHECK_SECONDS", 0.03):
+                got = multi.acquire_slot(timeout_seconds=2.0)
+            self.assertEqual(got.name, pool_b.name)
+            multi.release_slot(got)
+        finally:
+            timer_b.join(timeout=2)
+            multi.release_slot(pool_a)
+        self.assertEqual(multi.in_flight(), {"a": 0, "b": 0})
+
+    def test_cancel_takes_precedence_over_slot_wait_timeout(self):
+        router = self._router(["a"], per_pool=1)
+        with router.acquire():
+            already_cancelled = threading.Event()
+            already_cancelled.set()
+            for timeout in (0.0, -1.0, 0.5):
+                with self.subTest(pre_cancelled_timeout=timeout):
+                    with self.assertRaises(SlotWaitCancelled):
+                        router.acquire_slot(
+                            already_cancelled, timeout_seconds=timeout
+                        )
+
+            cancelled = threading.Event()
+            timer = threading.Timer(0.05, cancelled.set)
+            timer.start()
+            try:
+                with patch("container.pool_router._CANCEL_CHECK_SECONDS", 0.03):
+                    with self.assertRaises(SlotWaitCancelled):
+                        router.acquire_slot(cancelled, timeout_seconds=2.0)
+            finally:
+                timer.join(timeout=2)
+        self.assertEqual(router.in_flight(), {"a": 0})
+
+    def test_non_positive_and_invalid_timeout_seconds(self):
+        router = self._router(["a"], per_pool=1)
+        # When a slot is free, timeout_seconds <= 0 still acquires immediately.
+        for timeout in (0, 0.0, -1.0):
+            with router.acquire(timeout_seconds=timeout) as pool:
+                self.assertEqual(pool.name, "a")
+        # When saturated, timeout_seconds <= 0 fails immediately.
+        with router.acquire():
+            for timeout in (0, 0.0, -1.0):
+                with self.subTest(timeout=timeout):
+                    with self.assertRaises(SlotWaitTimedOut):
+                        router.acquire_slot(timeout_seconds=timeout)
+        self.assertEqual(router.in_flight(), {"a": 0})
+
+        for bad in (float("nan"), float("-inf"), True, False, "5"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    router.acquire_slot(timeout_seconds=bad)
+
+        # Positive infinity behaves as unbounded waiting.
+        held = router.acquire_slot()
+        timer = threading.Timer(0.05, router.release_slot, args=(held,))
+        timer.start()
+        try:
+            got = router.acquire_slot(timeout_seconds=float("inf"))
+            self.assertEqual(got.name, "a")
+            router.release_slot(got)
+        finally:
+            timer.join(timeout=2)
+        self.assertEqual(router.in_flight(), {"a": 0})
 
 
 class TestSharedSlots(unittest.TestCase):

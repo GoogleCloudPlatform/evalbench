@@ -4,7 +4,9 @@ from contextlib import contextmanager
 from typing import Iterator, Optional
 import itertools
 import logging
+import math
 import threading
+import time
 
 from container.config import ContainerizationConfig, WorkerPool
 
@@ -13,6 +15,10 @@ _CANCEL_CHECK_SECONDS = 1.0
 
 class SlotWaitCancelled(Exception):
     """The caller was cancelled while queued for a worker-pool slot."""
+
+
+class SlotWaitTimedOut(Exception):
+    """A queued wait for a worker-pool slot exceeded its timeout."""
 
 
 # Per-pool slots shared by every router in the process, keyed by
@@ -118,13 +124,16 @@ class WorkerPoolRouter:
             return dict(self._in_flight)
 
     def acquire_slot(
-        self, cancel_event: Optional[threading.Event] = None
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> WorkerPool:
         """Reserves a slot on some pool. Pair every call with `release_slot`.
 
-        Raises `SlotWaitCancelled` if `cancel_event` is set while queued.
+        Raises `SlotWaitCancelled` if `cancel_event` is set while queued, or
+        `SlotWaitTimedOut` if `timeout_seconds` elapses before a slot frees up.
         """
-        pool = self._acquire_slot(cancel_event)
+        pool = self._acquire_slot(cancel_event, timeout_seconds=timeout_seconds)
         with self._lock:
             self._in_flight[pool.name] += 1
         return pool
@@ -137,21 +146,50 @@ class WorkerPoolRouter:
 
     @contextmanager
     def acquire(
-        self, cancel_event: Optional[threading.Event] = None
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> Iterator[WorkerPool]:
         """Reserves a slot on some pool for the duration of the block.
 
-        Raises `SlotWaitCancelled` if `cancel_event` is set while queued.
+        Raises `SlotWaitCancelled` if `cancel_event` is set while queued, or
+        `SlotWaitTimedOut` if `timeout_seconds` elapses before a slot frees up.
         """
-        pool = self.acquire_slot(cancel_event)
+        pool = self.acquire_slot(cancel_event, timeout_seconds=timeout_seconds)
         try:
             yield pool
         finally:
             self.release_slot(pool)
 
+    def _timeout_message(self, timeout_seconds: float) -> str:
+        pools = ", ".join(p.name for p in self._pools)
+        shown = max(0.0, float(timeout_seconds))
+        return (
+            f"Timed out after {shown:g}s waiting for a worker-pool slot "
+            f"(pools: {pools}, capacity: {self.capacity}). "
+            f"Retry with backoff or increase worker pool capacity."
+        )
+
     def _acquire_slot(
-        self, cancel_event: Optional[threading.Event] = None
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> WorkerPool:
+        if timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or not isinstance(
+                timeout_seconds, (int, float)
+            ):
+                raise ValueError(
+                    f"timeout_seconds must be a number or None, got "
+                    f"{timeout_seconds!r}."
+                )
+            if math.isnan(timeout_seconds) or timeout_seconds == -math.inf:
+                raise ValueError(
+                    f"timeout_seconds cannot be {timeout_seconds!r}."
+                )
+            if timeout_seconds == math.inf:
+                timeout_seconds = None
+
         start = next(self._cursor) % len(self._pools)
         ordered = self._pools[start:] + self._pools[:start]
 
@@ -159,21 +197,48 @@ class WorkerPoolRouter:
             if self._slots[pool.name].acquire(blocking=False):
                 return pool
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise SlotWaitCancelled()
+
         # Every pool is saturated. Queue on the one the cursor picked so waiters
         # spread out instead of all piling onto the first pool.
         pool = ordered[0]
         logging.debug(
             "All worker pools are at capacity; queuing on %s", pool.name)
-        if cancel_event is None and len(ordered) == 1:
+        if (
+            cancel_event is None
+            and timeout_seconds is None
+            and len(ordered) == 1
+        ):
             self._slots[pool.name].acquire()
             return pool
-        # Wake periodically so a cancelled RPC does not sit in the queue
-        # until a slot frees up, and so a slot freeing on another pool is
-        # picked up promptly.
-        while not self._slots[pool.name].acquire(timeout=_CANCEL_CHECK_SECONDS):
+
+        deadline: Optional[float] = None
+        timeout_msg = ""
+        if timeout_seconds is not None:
+            timeout_msg = self._timeout_message(timeout_seconds)
+            if timeout_seconds <= 0:
+                raise SlotWaitTimedOut(timeout_msg)
+            deadline = time.monotonic() + timeout_seconds
+
+        # Wake periodically so a cancelled RPC does not sit in the queue until
+        # a slot frees up, a slot freeing on another pool is picked up
+        # promptly, and a wait deadline is honored without overshooting.
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SlotWaitCancelled()
+            wait_seconds = _CANCEL_CHECK_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SlotWaitTimedOut(timeout_msg)
+                wait_seconds = min(wait_seconds, remaining)
+            if self._slots[pool.name].acquire(timeout=wait_seconds):
+                return pool
             if cancel_event is not None and cancel_event.is_set():
                 raise SlotWaitCancelled()
             for other in ordered[1:]:
                 if self._slots[other.name].acquire(blocking=False):
                     return other
-        return pool
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SlotWaitTimedOut(timeout_msg)
