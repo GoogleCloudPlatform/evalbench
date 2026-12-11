@@ -19,7 +19,6 @@ from container import config as container_config
 from databases import get_database
 from dataset.evalinput import EvalInputRequest
 import eval_service
-from eval_service import EvalServicer
 from evaluator.dataagentorchestrator import DataAgentOrchestrator
 from evaluator.interactorchestrator import InteractOrchestrator
 from evaluator.oneshotorchestrator import OneShotOrchestrator
@@ -182,7 +181,7 @@ class RestrictedProcessTest(unittest.TestCase):
                     load_custom_class("collections:OrderedDict"),
                     collections.OrderedDict)
 
-                EvalServicer()
+                eval_service.EvalServicer()
 
                 with self.assertRaises(PermissionError):
                     load_custom_class("subprocess:Popen")
@@ -331,7 +330,7 @@ class ErrorPropagationTest(unittest.TestCase):
             orch.evaluate_item(item)
 
     def test_eval_rpc_returns_permission_denied_for_blocked_custom_class(self):
-        servicer = EvalServicer()
+        servicer = eval_service.EvalServicer()
         context = MagicMock()
         fake_orch = MagicMock()
         fake_orch.evaluate.side_effect = CustomClassNotPermittedError(
