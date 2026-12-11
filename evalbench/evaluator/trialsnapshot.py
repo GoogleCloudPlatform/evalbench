@@ -48,12 +48,14 @@ class TrialSnapshot:
         targets = []
         prefix, parent = "evalbench_trial_base_", None
         if self._fake_home:
-            targets.append((self._fake_home, HOME_SKIP))
+            fake_home = _resolve_parent(self._fake_home)
+            targets.append((fake_home, HOME_SKIP))
             # The name starts with the name of the home, so a copy that a
             # killed job left behind is easy to find next to it.
-            prefix = os.path.basename(self._fake_home) + "_trial_base_"
-            parent = os.path.dirname(self._fake_home)
-        targets += [(work_dir, frozenset()) for work_dir in self._work_dirs]
+            prefix = os.path.basename(fake_home) + "_trial_base_"
+            parent = os.path.dirname(fake_home)
+        work_dirs = sorted({_resolve_parent(d) for d in self._work_dirs})
+        targets += [(work_dir, frozenset()) for work_dir in work_dirs]
         if not targets:
             return
         for path, _ in targets:
@@ -61,6 +63,8 @@ class TrialSnapshot:
             _reject_symlink(path, "save")
         if parent is not None:
             _remove_leftover_copies(parent, prefix)
+        else:
+            parent = os.path.realpath(tempfile.gettempdir())
 
         # mkdtemp makes a directory that only the current user can open.
         self._root = tempfile.mkdtemp(
@@ -112,10 +116,10 @@ class TrialSnapshot:
                     _remove(saved.path)
             else:
                 for entry in os.scandir(saved.path):
-                    if entry.name not in saved.skip:
+                    if entry.name not in saved.skip or entry.is_symlink():
                         _remove(entry.path)
             if saved.copy is not None:
-                _copy_tree(saved.copy, saved.path)
+                _copy_tree(saved.copy, saved.path, saved.skip)
         logging.info("Reset %d directories before the trial.", len(self._saved))
 
     def remove(self) -> None:
@@ -223,6 +227,20 @@ def check_resettable(
                 f"num_trials: 1 on the scenario.")
 
 
+def _resolve_parent(path: str) -> str:
+    """Resolves symlinks in the parent directory, keeping the leaf intact.
+
+    Allows pre-existing OS symlinks (such as /var and /tmp on macOS) and
+    symlinked workspaces configured before `save()`, while leaving the leaf
+    unchanged so `_reject_symlink` still rejects a symlinked target itself.
+    """
+    clean = os.path.abspath(path)
+    parent, name = os.path.split(clean)
+    if not name:
+        return clean
+    return os.path.join(os.path.realpath(parent), name)
+
+
 def _reject_symlink(path: str, action: str) -> None:
     """Raises OSError if `path` itself is a symlink."""
     clean = path.rstrip(os.sep) or os.sep
@@ -266,10 +284,12 @@ def _copy_tree(
             continue
         copy = os.path.join(target, entry.name)
         if entry.is_symlink():
+            _reject_symlink(copy, "copy into")
             os.symlink(os.readlink(entry.path), copy)
         elif entry.is_dir(follow_symlinks=False):
             _copy_tree(entry.path, copy)
         elif entry.is_file(follow_symlinks=False):
+            _reject_symlink(copy, "copy into")
             shutil.copy2(entry.path, copy)
     # Last, because a read-only mode would block the copy of the entries.
     shutil.copystat(source, target)

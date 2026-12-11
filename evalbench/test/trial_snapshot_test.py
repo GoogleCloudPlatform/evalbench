@@ -4,11 +4,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 import pytest
 
-from evaluator.trialsnapshot import TrialSnapshot, check_resettable
+from evaluator.trialsnapshot import TrialSnapshot, _copy_tree, check_resettable
 
 
 @pytest.fixture
@@ -462,7 +463,7 @@ def test_symlinked_snapshot_root_is_rejected_by_restore_keep_and_safe_remove(
     assert (victim_root / "0" / "injected.txt").read_text() == "injected"
 
 
-def test_save_refuses_symlink_target_and_symlink_ancestor(home, tmp_path):
+def test_save_refuses_symlink_target(home, tmp_path):
     victim = tmp_path / "host_victim"
     victim.mkdir()
     (victim / "secret.txt").write_text("secret")
@@ -474,12 +475,147 @@ def test_save_refuses_symlink_target_and_symlink_ancestor(home, tmp_path):
     assert exc_info.value.errno == errno.ELOOP
     assert _snapshot_dirs(tmp_path) == []
 
-    link_parent = tmp_path / "link_parent"
-    link_parent.symlink_to(victim)
+    # A symlinked leaf under a symlinked parent is still rejected.
+    real_ws = tmp_path / "real_ws"
+    real_ws.mkdir()
+    (real_ws / "link_sub").symlink_to(victim)
+    link_ws = tmp_path / "link_ws"
+    link_ws.symlink_to(real_ws)
     with pytest.raises(OSError) as exc_info:
-        TrialSnapshot(str(home), [str(link_parent / "sub")]).save()
+        TrialSnapshot(str(home), [str(link_ws / "link_sub")]).save()
     assert exc_info.value.errno == errno.ELOOP
     assert _snapshot_dirs(tmp_path) == []
+
+
+def test_save_and_restore_allow_preexisting_symlink_parent_and_tmpdir(
+        tmp_path, monkeypatch):
+    # Simulates macOS /var -> private/var, /tmp -> private/tmp, and Linux
+    # symlinked workspaces / TMPDIR.
+    real_base = tmp_path / "real_base"
+    real_home = real_base / "fake_home"
+    (real_home / ".gemini").mkdir(parents=True)
+    (real_home / ".gemini" / "settings.json").write_text("setup")
+    real_work_parent = real_base / "session_sub"
+    real_work = real_work_parent / "work"
+    real_work.mkdir(parents=True)
+    (real_work / "starter.sql").write_text("select 1")
+
+    link_base = tmp_path / "link_base"
+    link_base.symlink_to(real_base)
+
+    snapshot = TrialSnapshot(
+        str(link_base / "fake_home"),
+        [str(link_base / "session_sub" / "work")],
+    )
+    snapshot.save()
+
+    (real_home / "trial_file.txt").write_text("from trial")
+    (real_work / "output.sql").write_text("select 2")
+
+    # Retargeting the pre-existing parent symlink does not redirect restore().
+    victim_base = tmp_path / "victim_base"
+    victim_work = victim_base / "session_sub" / "work"
+    victim_work.mkdir(parents=True)
+    (victim_work / "precious.txt").write_text("keep")
+    link_base.unlink()
+    link_base.symlink_to(victim_base)
+
+    snapshot.restore()
+    assert not (real_home / "trial_file.txt").exists()
+    assert _files(real_work) == {"starter.sql": "select 1"}
+    assert (victim_work / "precious.txt").read_text() == "keep"
+    assert not (victim_work / "starter.sql").exists()
+
+    # Swapping a real ancestor after save() is still rejected with ELOOP.
+    shutil.rmtree(real_work_parent)
+    real_work_parent.symlink_to(victim_base / "session_sub")
+    with pytest.raises(OSError) as exc_info:
+        snapshot.restore()
+    assert exc_info.value.errno == errno.ELOOP
+    assert (victim_work / "precious.txt").read_text() == "keep"
+    snapshot.remove()
+
+    # Symlinked TMPDIR works when fake_home is None.
+    real_tmp = tmp_path / "real_tmp"
+    real_tmp.mkdir()
+    link_tmp = tmp_path / "link_tmp"
+    link_tmp.symlink_to(real_tmp)
+    monkeypatch.setenv("TMPDIR", str(link_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    work_only = tmp_path / "work_only"
+    work_only.mkdir()
+    (work_only / "init.sql").write_text("select 1")
+    work_snapshot = TrialSnapshot(None, [str(work_only)])
+    work_snapshot.save()
+    (work_only / "extra.sql").write_text("select 2")
+    work_snapshot.restore()
+    assert _files(work_only) == {"init.sql": "select 1"}
+    kept = work_snapshot.keep()
+    assert kept is not None and os.path.isdir(kept)
+    shutil.rmtree(kept)
+
+
+def test_restore_unlinks_symlinked_home_skip_entries(home, tmp_path):
+    victim_dir = tmp_path / "host_victim_dir"
+    readonly_sub = _make_victim_dir(victim_dir)
+    victim_file = tmp_path / "host_victim_file.txt"
+    victim_file.write_text("do not overwrite")
+    try:
+        snapshot = TrialSnapshot(str(home), [])
+        snapshot.save()
+
+        # Trial replaces .npm with a directory symlink and adds symlinked
+        # .cache and .local entries.
+        shutil.rmtree(home / ".npm")
+        (home / ".npm").symlink_to(victim_dir)
+        (home / ".cache").symlink_to(victim_file)
+        (home / ".local").symlink_to(tmp_path / "nonexistent_target")
+
+        snapshot.restore()
+
+        for skipped in (".npm", ".cache", ".local"):
+            assert not os.path.lexists(home / skipped)
+        assert (home / ".gemini" / "settings.json").read_text() == "setup"
+        assert (victim_dir / "precious.txt").read_text() == "keep"
+        assert (readonly_sub / "secret.pem").read_text() == "private"
+        assert stat.S_IMODE(readonly_sub.stat().st_mode) == 0o500
+        assert victim_file.read_text() == "do not overwrite"
+    finally:
+        if readonly_sub.exists():
+            readonly_sub.chmod(0o700)
+
+
+def test_restore_skips_home_skip_on_copy_and_copy_tree_rejects_dest_symlink(
+        home, tmp_path):
+    victim_file = tmp_path / "victim.txt"
+    victim_file.write_text("original")
+
+    snapshot = TrialSnapshot(str(home), [])
+    snapshot.save()
+    (snapshot_dir,) = _snapshot_dirs(tmp_path)
+    # Even if a HOME_SKIP entry exists in the snapshot copy, restore() skips it
+    # and does not write through a symlinked or regular HOME_SKIP entry.
+    (snapshot_dir / "0" / ".cache").write_text("injected")
+    (home / ".cache").symlink_to(victim_file)
+
+    snapshot.restore()
+    assert not os.path.lexists(home / ".cache")
+    assert victim_file.read_text() == "original"
+
+    # Defense in depth: _copy_tree() itself refuses to overwrite a destination
+    # file symlink via shutil.copy2().
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "payload.txt").write_text("overwrite")
+    (dst / "payload.txt").symlink_to(victim_file)
+
+    with pytest.raises(OSError) as exc_info:
+        _copy_tree(str(src), str(dst))
+    assert exc_info.value.errno == errno.ELOOP
+    assert victim_file.read_text() == "original"
 
 
 def test_restore_removes_read_only_dir_with_symlink_without_touching_target(
