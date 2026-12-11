@@ -48,6 +48,32 @@ _SUITE_CONFIG = flags.DEFINE_string(
 flags.declare_key_flag('experiment_config')
 
 
+def _build_reporters(reporting_config, job_id, run_time) -> tuple[list, list[str]]:
+    """Constructs each configured reporter with per-reporter error isolation.
+
+    A failed reporter constructor (e.g. invalid BigQuery config or missing GCP
+    project) does not prevent sibling reporters like CSV or GCS from being
+    created and flushed.
+    """
+    reporters = []
+    failed: list[str] = []
+    if reporting_config is None:
+        return reporters, failed
+    if not isinstance(reporting_config, dict):
+        logging.error(
+            "Invalid 'reporting' config: expected a mapping, got %s",
+            type(reporting_config).__name__,
+        )
+        return reporters, ["reporting"]
+    for key, cfg in reporting_config.items():
+        try:
+            reporters.extend(get_reporters({key: cfg}, job_id, run_time))
+        except Exception:
+            logging.exception("Reporter '%s' failed to initialize.", key)
+            failed.append(str(key))
+    return reporters, failed
+
+
 def _store_reports(
     reporters, config_df, results_df, scores_df, summary_scores_df,
     run_stats_df=None,
@@ -156,7 +182,9 @@ def eval(experiment_config: str):
 
         # Create Dataframes for reporting
         if results_tf is not None and scores_tf is not None:
-            reporters = get_reporters(parsed_config.get("reporting"), job_id, run_time)
+            reporters, failed_init_reporters = _build_reporters(
+                parsed_config.get("reporting"), job_id, run_time
+            )
             config_df = config_to_df(
                 job_id,
                 run_time,
@@ -191,6 +219,7 @@ def eval(experiment_config: str):
                 f"There were no matching evals in run for config '{display_config}'. Returning empty set."
             )
             reporters = []
+            failed_init_reporters = []
             config_df = None
             results_df = None
             scores_df = None
@@ -198,7 +227,7 @@ def eval(experiment_config: str):
             run_stats_df = None
 
         # Store the reports in specified outputs
-        failed_reporters = _store_reports(
+        failed_reporters = failed_init_reporters + _store_reports(
             reporters, config_df, results_df, scores_df, summary_scores_df,
             run_stats_df)
 

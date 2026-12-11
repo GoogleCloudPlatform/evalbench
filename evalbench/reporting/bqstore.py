@@ -1,4 +1,6 @@
+from collections import deque
 from collections.abc import Iterator, Sequence
+import decimal
 import json
 import logging
 import re
@@ -11,6 +13,8 @@ from google.api_core.exceptions import (
     Conflict,
     NotFound,
     PreconditionFailed,
+    ServiceUnavailable,
+    TooManyRequests,
 )
 from google.cloud import bigquery
 from google.cloud.bigquery import retry as bq_retry
@@ -29,8 +33,11 @@ except ImportError:
     _IN_COLAB = False
 
 _DEFAULT_CHUNK_SIZE = 500
-# BigQuery tabledata.insertAll caps each HTTP request at 10 MB; flush below 8 MiB
-# so large multi-turn conversation_history rows stay well below the wire cap.
+# BigQuery tabledata.insertAll caps each request at 50,000 rows and 10 MB.
+_MAX_STREAMING_ROWS_PER_REQUEST = 50_000
+_VALID_WRITE_MODES = frozenset({"streaming", "load"})
+# Flush below 8 MiB so large multi-turn conversation_history rows stay well
+# below the 10 MB wire cap.
 _MAX_STREAMING_REQUEST_BYTES = 8 * 1024 * 1024
 # Per-row insertAll JSON wrapper: {"json": <row>, "insertId": "<uuid4>"},
 _INSERT_ROW_WRAPPER_OVERHEAD_BYTES = 64
@@ -139,6 +146,8 @@ def _column_name(name) -> str:
 
 def _split_dataframe(df: pd.DataFrame, chunk_size: int) -> Iterator[pd.DataFrame]:
     """Splits a pandas DataFrame into chunks of a specified size."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be greater than 0, got {chunk_size}")
     num_chunks = len(df) // chunk_size + (len(df) % chunk_size > 0)
     for i in range(num_chunks):
         start = i * chunk_size
@@ -188,6 +197,33 @@ def _infer_schema(
     return fields
 
 
+def _coerce_int_str(val: str, *, round_float_to_int: bool) -> Any:
+    """Normalizes a non-empty string targeting an INTEGER/INT64 column."""
+    stripped = val.strip()
+    if "_" in stripped:
+        return None if round_float_to_int else val
+    try:
+        int(stripped)
+    except ValueError:
+        pass
+    else:
+        return stripped
+    try:
+        dec = decimal.Decimal(stripped)
+    except (decimal.InvalidOperation, ValueError):
+        return None if round_float_to_int else val
+    if not dec.is_finite():
+        return None if round_float_to_int else val
+    if dec.is_zero():
+        return 0
+    if dec.adjusted() >= 20:
+        return val
+    integral = dec.to_integral_value(rounding=decimal.ROUND_HALF_EVEN)
+    if dec == integral or round_float_to_int:
+        return int(integral)
+    return val
+
+
 def _coerce_json_value(
     val: Any,
     field: bigquery.SchemaField | None,
@@ -222,15 +258,34 @@ def _coerce_json_value(
     # Empty strings in dtype="string" DataFrames represent NULL for non-STRING columns.
     if isinstance(val, str) and not val.strip():
         return None
-    if ftype in ("INTEGER", "INT64") and isinstance(val, float):
-        # Nullable pandas int columns widen to float64 (e.g. 1.0); convert exact
-        # whole floats losslessly, and only round non-integral floats on the
-        # legacy SUMMARY/SCORES integer columns.
-        if val.is_integer():
-            return int(val)
-        if round_float_to_int:
-            return int(round(val))
-        return val
+    if ftype in ("RECORD", "STRUCT") and isinstance(val, dict):
+        subfields = (
+            {sf.name.lower(): sf for sf in field.fields}
+            if field is not None
+            else {}
+        )
+        coerced_rec: dict[str, Any] = {}
+        for key, sub_val in val.items():
+            sf = subfields.get(str(key).lower())
+            target_key = sf.name if sf is not None else str(key)
+            # Keep unknown subfields untouched so BigQuery reports permanent
+            # "no such field" errors instead of coercing them as STRING.
+            coerced_sub = _coerce_json_value(sub_val, sf) if sf is not None else sub_val
+            if coerced_sub is not None:
+                coerced_rec[target_key] = coerced_sub
+        return coerced_rec
+    if ftype in ("INTEGER", "INT64"):
+        if isinstance(val, float):
+            # Nullable pandas int columns widen to float64 (e.g. 1.0); convert
+            # exact whole floats losslessly, and only round non-integral floats
+            # on the legacy SUMMARY/SCORES integer columns.
+            if val.is_integer():
+                return int(val)
+            if round_float_to_int:
+                return int(round(val))
+            return val
+        if isinstance(val, str):
+            return _coerce_int_str(val, round_float_to_int=round_float_to_int)
     if ftype == "DATETIME":
         try:
             ts = pd.Timestamp(val)
@@ -448,28 +503,62 @@ def _fit_rows_with_positions(
     return kept_positions, kept_rows, kept_row_ids
 
 
-def _iter_streaming_batches(
+def _split_aligned_batches(
+    positions: Sequence[int],
     rows: Sequence[dict[str, Any]],
+    row_ids: Sequence[str],
     max_rows: int,
-    max_bytes: int | None = None,
-) -> Iterator[list[dict[str, Any]]]:
-    """Splits JSON rows by both count and serialized byte size for insertAll."""
-    if max_bytes is None:
-        max_bytes = _MAX_STREAMING_REQUEST_BYTES
-    batch: list[dict[str, Any]] = []
-    batch_bytes = 0
-    for row in rows:
+    max_bytes: int,
+) -> list[tuple[list[int], list[dict[str, Any]], list[str]]]:
+    """Splits aligned positions/rows/row_ids by count and serialized bytes."""
+    if max_rows <= 0:
+        raise ValueError(f"max_rows must be greater than 0, got {max_rows}")
+    capped_rows = min(max_rows, _MAX_STREAMING_ROWS_PER_REQUEST)
+    batches: list[tuple[list[int], list[dict[str, Any]], list[str]]] = []
+    cur_pos: list[int] = []
+    cur_rows: list[dict[str, Any]] = []
+    cur_ids: list[str] = []
+    cur_bytes = 0
+    for pos, row, rid in zip(positions, rows, row_ids):
         row_bytes = _serialized_row_bytes(row)
-        if batch and (
-            len(batch) >= max_rows or batch_bytes + row_bytes > max_bytes
+        if cur_rows and (
+            len(cur_rows) >= capped_rows or cur_bytes + row_bytes > max_bytes
         ):
-            yield batch
-            batch = []
-            batch_bytes = 0
-        batch.append(row)
-        batch_bytes += row_bytes
-    if batch:
-        yield batch
+            batches.append((cur_pos, cur_rows, cur_ids))
+            cur_pos, cur_rows, cur_ids = [], [], []
+            cur_bytes = 0
+        cur_pos.append(pos)
+        cur_rows.append(row)
+        cur_ids.append(rid)
+        cur_bytes += row_bytes
+    if cur_rows:
+        batches.append((cur_pos, cur_rows, cur_ids))
+    return batches
+
+
+def _requeue_split_batches(
+    queue: deque[
+        tuple[
+            list[int],
+            list[dict[str, Any]],
+            list[str],
+            list[bigquery.SchemaField],
+        ]
+    ],
+    positions: Sequence[int],
+    rows: Sequence[dict[str, Any]],
+    row_ids: Sequence[str],
+    schema: list[bigquery.SchemaField],
+    max_rows: int,
+    max_bytes: int,
+) -> tuple[list[int], list[dict[str, Any]], list[str]]:
+    """Splits re-coerced rows, returning the first batch and pushing the rest."""
+    sub_batches = _split_aligned_batches(
+        positions, rows, row_ids, max_rows, max_bytes
+    )
+    for extra_pos, extra_rows, extra_ids in reversed(sub_batches[1:]):
+        queue.appendleft((extra_pos, extra_rows, extra_ids, schema))
+    return sub_batches[0]
 
 
 def _extract_missing_field_paths(
@@ -586,8 +675,37 @@ class BigQueryReporter(Reporter):
         self.run_stats_table = "{}.run_stats".format(self.dataset_path)
 
         # Make chunk size configurable, defaulting to 500
-        self.chunk_size = int(reporting_config.get(
-            "chunk_size") or _DEFAULT_CHUNK_SIZE)
+        raw_chunk_size = reporting_config.get("chunk_size")
+        if raw_chunk_size is None:
+            self.chunk_size = _DEFAULT_CHUNK_SIZE
+        else:
+            if isinstance(raw_chunk_size, (bool, float)):
+                raise ValueError(
+                    "chunk_size must be a positive integer, got "
+                    f"{raw_chunk_size!r}"
+                )
+            try:
+                self.chunk_size = int(raw_chunk_size)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "chunk_size must be a positive integer, got "
+                    f"{raw_chunk_size!r}"
+                ) from exc
+            if self.chunk_size <= 0:
+                raise ValueError(
+                    f"chunk_size must be greater than 0, got {self.chunk_size}"
+                )
+
+        raw_write_mode = reporting_config.get("write_mode")
+        if raw_write_mode is None:
+            self.write_mode = "streaming"
+        else:
+            self.write_mode = str(raw_write_mode).strip().lower()
+            if self.write_mode not in _VALID_WRITE_MODES:
+                raise ValueError(
+                    f"Unsupported BigQuery write_mode: {raw_write_mode!r}. "
+                    "Expected 'streaming' or 'load'."
+                )
         self._dataset_ensured = False
         self._tables: dict[str, bigquery.Table] = {}
 
@@ -704,7 +822,7 @@ class BigQueryReporter(Reporter):
             logging.info(f"No results to store for {type}")
             return
         table = self._resolve_table_id(type)
-        self._stream(results, table, label=str(type), store_type=type)
+        self._write(results, table, label=str(type), store_type=type)
 
     def store_run_stats(self, run_stats):
         if run_stats is None or run_stats.empty:
@@ -713,11 +831,104 @@ class BigQueryReporter(Reporter):
         # The stats have one column for each metric of the job. A metric
         # name is not always a valid BigQuery column name.
         columns = [_column_name(name) for name in run_stats.columns]
-        self._stream(
+        self._write(
             run_stats.set_axis(columns, axis=1),
             self.run_stats_table,
             label="run stats",
         )
+
+    def _write(
+        self,
+        results: pd.DataFrame,
+        table: str,
+        label: str,
+        store_type: STORETYPE | None = None,
+    ) -> None:
+        if self.write_mode == "load":
+            self._load(results, table, label=label, store_type=store_type)
+        else:
+            self._stream(results, table, label=label, store_type=store_type)
+
+    def _load(
+        self,
+        results: pd.DataFrame,
+        table: str,
+        label: str,
+        store_type: STORETYPE | None = None,
+    ) -> None:
+        """Appends `results` to `table` using BigQuery batch load jobs.
+
+        Useful as a fallback (`write_mode: load`) when callers immediately read
+        `tables.get().num_rows` or `tabledata.list` (`list_rows()`), which do
+        not include rows still in BigQuery's streaming buffer.
+        """
+        if results is None or results.empty:
+            logging.info(f"No results to store for {label}")
+            return
+
+        self._ensure_dataset()
+        job_config = bigquery.LoadJobConfig()
+        job_config.autodetect = True
+        job_config.allow_quoted_newlines = True
+        job_config.schema_update_options = [
+            bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION,
+            bigquery.SchemaUpdateOption.ALLOW_FIELD_RELAXATION,
+        ]
+        job_config.write_disposition = (
+            bigquery.job.WriteDisposition.WRITE_APPEND  # type: ignore
+        )
+        max_retries = 5
+        initial_delay = 2
+        backoff_factor = 2
+
+        for chunk in _split_dataframe(results, self.chunk_size):
+            if store_type in (STORETYPE.SUMMARY, STORETYPE.SCORES):
+                chunk = chunk.copy()
+                for col in chunk.columns:
+                    if str(col).lower() in _SUMMARY_AND_SCORES_INT_COLS_LOWER:
+                        numeric = pd.to_numeric(chunk[col], errors="coerce")
+                        if pd.api.types.is_float_dtype(numeric):
+                            numeric = numeric.replace(
+                                [float("inf"), float("-inf")], float("nan")
+                            )
+                        chunk[col] = numeric.round().astype("Int64")
+                float_cols = chunk.select_dtypes(
+                    include=["float64", "float32"]
+                ).columns
+                for col in float_cols:
+                    col_lower = str(col).lower()
+                    if (
+                        col_lower not in _SUMMARY_AND_SCORES_INT_COLS_LOWER
+                        and col_lower not in _SUITE_COLUMNS_LOWER
+                    ):
+                        chunk[col] = (
+                            chunk[col]
+                            .astype(str)
+                            .str.replace(r"\.0$", "", regex=True)
+                            .replace("nan", None)
+                        )
+
+            for attempt in range(max_retries):
+                try:
+                    job = self.client.load_table_from_dataframe(
+                        chunk, table, job_config=job_config
+                    )
+                    job.result()
+                    break
+                except (TooManyRequests, ServiceUnavailable) as exc:
+                    if attempt == max_retries - 1:
+                        logging.error(
+                            f"BQ load job failed after {max_retries} attempts: "
+                            f"{exc}"
+                        )
+                        raise
+                    delay = initial_delay * (backoff_factor ** attempt)
+                    logging.warning(
+                        f"BQ load job failed with transient error: {exc}. "
+                        f"Retrying in {delay}s... "
+                        f"(Attempt {attempt + 1}/{max_retries})"
+                    )
+                    time.sleep(delay)
 
     def _stream(
         self,
@@ -737,6 +948,7 @@ class BigQueryReporter(Reporter):
         # load jobs so high-concurrency CI suites never exhaust BigQuery's hard
         # 1,500 load_job_per_table.long daily limit.
         max_bytes = _MAX_STREAMING_REQUEST_BYTES
+        batch_max_rows = min(self.chunk_size, _MAX_STREAMING_ROWS_PER_REQUEST)
         max_attempts = len(_STREAMING_RETRY_DELAYS) + 1
         skipped_rows: list[str] = []
 
@@ -756,37 +968,62 @@ class BigQueryReporter(Reporter):
                 table,
                 skipped_rows=skipped_rows,
             )
-            chunk_offset = 0
-
-            for batch in _iter_streaming_batches(
-                fitted_rows, self.chunk_size, max_bytes=max_bytes
-            ):
-                batch_len = len(batch)
-                pending_positions = list(
-                    fitted_positions[chunk_offset:chunk_offset + batch_len]
+            fitted_row_ids = [str(uuid.uuid4()) for _ in fitted_rows]
+            pending_queue: deque[
+                tuple[
+                    list[int],
+                    list[dict[str, Any]],
+                    list[str],
+                    list[bigquery.SchemaField],
+                ]
+            ] = deque(
+                (pos_b, row_b, id_b, chunk_schema)
+                for pos_b, row_b, id_b in _split_aligned_batches(
+                    fitted_positions,
+                    fitted_rows,
+                    fitted_row_ids,
+                    batch_max_rows,
+                    max_bytes,
                 )
-                chunk_offset += batch_len
-                if current_schema != chunk_schema:
+            )
+
+            while pending_queue:
+                (
+                    pending_positions,
+                    pending_rows,
+                    pending_row_ids,
+                    batch_schema,
+                ) = pending_queue.popleft()
+                if current_schema != batch_schema:
                     recoerced = _dataframe_to_json_rows(
                         chunk.iloc[pending_positions],
                         current_schema,
                         store_type,
                     )
-                    pending_positions, pending_rows, _ = (
+                    pending_positions, pending_rows, pending_row_ids = (
                         _fit_rows_with_positions(
                             pending_positions,
                             recoerced,
                             current_schema,
                             max_bytes,
                             table,
+                            row_ids=pending_row_ids,
                             skipped_rows=skipped_rows,
                         )
                     )
                     if not pending_rows:
                         continue
-                else:
-                    pending_rows = batch
-                pending_row_ids = [str(uuid.uuid4()) for _ in pending_rows]
+                    pending_positions, pending_rows, pending_row_ids = (
+                        _requeue_split_batches(
+                            pending_queue,
+                            pending_positions,
+                            pending_rows,
+                            pending_row_ids,
+                            current_schema,
+                            batch_max_rows,
+                            max_bytes,
+                        )
+                    )
 
                 for attempt in range(max_attempts):
                     try:
@@ -821,6 +1058,7 @@ class BigQueryReporter(Reporter):
                                     pending_row_ids[i] for i in failed_indices
                                 ]
                             if _has_schema_lag_error(errors):
+                                prev_schema = current_schema
                                 (
                                     current_schema,
                                     pending_positions,
@@ -852,6 +1090,20 @@ class BigQueryReporter(Reporter):
                                         f"absent from table schema: "
                                         f"{errors[:3]}"
                                     )
+                                if current_schema != prev_schema:
+                                    (
+                                        pending_positions,
+                                        pending_rows,
+                                        pending_row_ids,
+                                    ) = _requeue_split_batches(
+                                        pending_queue,
+                                        pending_positions,
+                                        pending_rows,
+                                        pending_row_ids,
+                                        current_schema,
+                                        batch_max_rows,
+                                        max_bytes,
+                                    )
                             delay = _STREAMING_RETRY_DELAYS[attempt]
                             logging.warning(
                                 "BQ streaming write had transient/schema-lag "
@@ -873,6 +1125,7 @@ class BigQueryReporter(Reporter):
                                 f"attempts: {e}"
                             )
                             raise
+                        prev_schema = current_schema
                         (
                             current_schema,
                             pending_positions,
@@ -892,6 +1145,20 @@ class BigQueryReporter(Reporter):
                         )
                         if not pending_rows:
                             break
+                        if current_schema != prev_schema:
+                            (
+                                pending_positions,
+                                pending_rows,
+                                pending_row_ids,
+                            ) = _requeue_split_batches(
+                                pending_queue,
+                                pending_positions,
+                                pending_rows,
+                                pending_row_ids,
+                                current_schema,
+                                batch_max_rows,
+                                max_bytes,
+                            )
                         delay = _STREAMING_RETRY_DELAYS[attempt]
                         logging.warning(
                             f"BQ table not yet visible for streaming: {e}. "
@@ -904,8 +1171,8 @@ class BigQueryReporter(Reporter):
             raise RuntimeError(
                 f"BigQuery streaming insert into {table} skipped "
                 f"{len(skipped_rows)} oversized row(s) exceeding {max_bytes} "
-                f"bytes after truncating STRING columns (all other rows were "
-                f"written): {skipped_rows[:3]}"
+                f"bytes after truncating STRING columns (all other rows for "
+                f"this table were written): {skipped_rows[:3]}"
             )
 
     def print_dashboard_links(self):
