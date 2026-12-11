@@ -374,3 +374,55 @@ def test_no_resume_unless_resume_and_session_id_are_set(
 ):
     args = _cli_args(tmp_path, monkeypatch, resume=resume, session_id=session_id)
     assert "--resume" not in args
+
+
+def test_run_gemini_cli_trust_workspace_default_and_override(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+    monkeypatch.delenv("GEMINI_CLI_TRUST_WORKSPACE", raising=False)
+
+    generator = GeminiCliGenerator({})
+    cli_cmd = generator.create_command(cli="gemini-cli", prompt="hello")
+    with patch.object(
+        generator,
+        "_execute_cli_command",
+        return_value=MagicMock(returncode=0, stdout="", stderr=""),
+    ) as mock_exec:
+        generator._run_gemini_cli(cli_cmd)
+    assert mock_exec.call_args.kwargs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
+
+    override_cmd = generator.create_command(
+        cli="gemini-cli",
+        prompt="hello",
+        env={"GEMINI_CLI_TRUST_WORKSPACE": "false"},
+    )
+    with patch.object(
+        generator,
+        "_execute_cli_command",
+        return_value=MagicMock(returncode=0, stdout="", stderr=""),
+    ) as mock_exec:
+        generator._run_gemini_cli(override_cmd)
+    assert mock_exec.call_args.kwargs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "false"
+
+
+def test_verify_mcp_server_trust_workspace_default_and_override(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+    monkeypatch.delenv("GEMINI_CLI_TRUST_WORKSPACE", raising=False)
+
+    settings_path = str(tmp_path / "settings.json")
+    ok_result = MagicMock(
+        returncode=0,
+        stdout='{"response": "[\\"cloud-sql__get_instance\\"]"}',
+        stderr="",
+    )
+
+    generator = GeminiCliGenerator({})
+    with patch("generators.models.gemini_cli.subprocess.run", return_value=ok_result) as mock_run:
+        assert generator._verify_mcp_server("cloud-sql", settings_path) is True
+    assert mock_run.call_args.kwargs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
+
+    override_gen = GeminiCliGenerator({"env": {"GEMINI_CLI_TRUST_WORKSPACE": "false"}})
+    with patch("generators.models.gemini_cli.subprocess.run", return_value=ok_result) as mock_run:
+        assert override_gen._verify_mcp_server("cloud-sql", settings_path) is True
+    assert mock_run.call_args.kwargs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "false"
