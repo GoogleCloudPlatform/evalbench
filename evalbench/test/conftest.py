@@ -1,8 +1,12 @@
 """Fixtures for all tests in this directory."""
 
+import sys
+
 import pytest
 
 from util import class_loader
+
+_DEA_MODULE = "generators.models.gcp_data_engineering_agent"
 
 
 @pytest.fixture(autouse=True)
@@ -14,3 +18,24 @@ def _restore_custom_class_limit():
     restricted = class_loader._restricted
     yield
     class_loader._restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_dea_local_env_restriction():
+    """Resets the DEA local model_env server restriction after each test.
+
+    EvalServicer and the container case runner restrict model_env='local' for
+    the process; restoring prevents state from leaking across tests. Looking up
+    the module lazily avoids eagerly importing A2A/GCP dependencies for
+    unrelated tests.
+    """
+    mod = sys.modules.get(_DEA_MODULE)
+    restricted = mod._local_env_restricted if mod is not None else False
+    allowed_by_flag = (
+        mod._local_env_allowed_by_flag if mod is not None else False
+    )
+    yield
+    mod = sys.modules.get(_DEA_MODULE)
+    if mod is not None:
+        mod._local_env_restricted = restricted
+        mod._local_env_allowed_by_flag = allowed_by_flag

@@ -46,15 +46,15 @@ gcp_project_id: !ENV ${EVAL_GCP_PROJECT_ID}
 gcp_region: !ENV ${EVAL_GCP_PROJECT_REGION}
 
 # Parameterized Agent Options:
-model_env: local                # Target environment: "local", "staging", "autopush", or "prod" (defaults to "prod")
-port: 9876                      # Required port for local Boq servers when model_env="local"
+model_env: local                # Target environment: "local", "staging", "autopush", or "prod"
+port: 9876                      # Optional TCP port (1-65535, defaults to 9876) when model_env="local"
 agent_type: sparkagent          # Desired agent persona (e.g., "sparkagent", "dataengineeringagent")
 
 ```
 
-* **`model_env`**: Configures the host environment (`local` uses `http://localhost:{port}`, `staging` uses `https://staging-geminidataanalytics.sandbox.googleapis.com`, `autopush` uses `https://autopush-geminidataanalytics.sandbox.googleapis.com`, `prod` uses `https://geminidataanalytics.googleapis.com`).
+* **`model_env`**: Configures the host environment (`local` uses `http://localhost:{port}` without GCP ADC authentication, `staging` uses `https://staging-geminidataanalytics.sandbox.googleapis.com`, `autopush` uses `https://autopush-geminidataanalytics.sandbox.googleapis.com`, `prod` uses `https://geminidataanalytics.googleapis.com`). On `eval_server`, `model_env="local"` is disabled by default unless `--allow_local_dea_env` or `EVALBENCH_ALLOW_LOCAL_DEA_ENV=1` is set.
 
-* **`port`**: Specifies the HTTP port for local Boq servers (required when `model_env="local"`).
+* **`port`**: Specifies the TCP port (`1`–`65535`) for local servers when `model_env="local"` (defaults to `9876`).
 * **`agent_type`**: Sets the desired agent persona (e.g., "sparkagent", "dataengineeringagent").
 
 ## 4. Run EvalBench
