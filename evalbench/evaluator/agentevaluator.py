@@ -21,7 +21,7 @@ from evaluator.simulateduser import SimulatedUser
 from evaluator.trialsnapshot import TrialSnapshot, check_resettable
 from util.safepath import contained_path
 from work.agentscorework import AgentScoreWork
-from scorers.score import _construction_error_metric_name
+from scorers.score import construction_error_metric_name
 import json
 import subprocess
 from typing import Dict
@@ -559,10 +559,13 @@ class AgentEvaluator:
             # without these records an otherwise completed agent execution is
             # incorrectly absent from execution accounting. Do not publish
             # partially staged successes from the interrupted dispatch.
-            for scorer_name, scorer_config in self.config.get("scorers", {}).items():
+            scorers_cfg = self.config.get("scorers")
+            for scorer_name, scorer_config in (
+                scorers_cfg if isinstance(scorers_cfg, dict) else {}
+            ).items():
                 error_row = {
                     "id": scenario["id"],
-                    "comparator": _construction_error_metric_name(
+                    "comparator": construction_error_metric_name(
                         scorer_name, scorer_config),
                     "score": 0,
                     "generated_sql": eval_output_data["generated_sql"],

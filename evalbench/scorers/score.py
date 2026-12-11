@@ -198,7 +198,7 @@ def get_scorer_instance(
     return []
 
 
-def _construction_error_metric_name(scorer_name: str, config: dict) -> str:
+def construction_error_metric_name(scorer_name: str, config: dict) -> str:
     """Use a named scorer's public metric name even if construction fails.
 
     Default scorers are not wrapped. Multi-row category names are unknowable
@@ -246,7 +246,10 @@ def compare(
     global_models,
 ):
     """Evaluate independent scorers without losing good rows to another error."""
-    for scorer_name, config in experiment_config["scorers"].items():
+    scorers_cfg = experiment_config.get("scorers")
+    for scorer_name, config in (
+        scorers_cfg if isinstance(scorers_cfg, dict) else {}
+    ).items():
         try:
             comparators = get_scorer_instance(
                 scorer_name, config, experiment_config,
@@ -254,7 +257,7 @@ def compare(
             )
         except Exception as exc:
             logging.exception("Could not construct scorer %s", scorer_name)
-            public_name = _construction_error_metric_name(scorer_name, config)
+            public_name = construction_error_metric_name(scorer_name, config)
             scoring_results.append(_scorer_error_row(
                 eval_output_item, public_name, exc))
             continue

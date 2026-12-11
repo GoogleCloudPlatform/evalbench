@@ -161,3 +161,30 @@ def test_python_scorer_constructor_error_matches_public_metric_name(
     assert rows[0]["comparator"] == expected_public_name, rows
     assert rows[0]["score"] == 0
     assert "INJECTED_PYTHON_CTOR" in str(rows[0]["comparison_error"])
+
+
+@pytest.mark.parametrize("experiment", [
+    pytest.param({}, id="missing"),
+    pytest.param({"scorers": None}, id="null"),
+    pytest.param({"scorers": ["turn_count"]}, id="list"),
+    pytest.param({"scorers": "turn_count"}, id="string"),
+    pytest.param({"scorers": 1}, id="integer"),
+    pytest.param({"scorers": False}, id="boolean"),
+    pytest.param({"scorers": {}}, id="empty"),
+])
+def test_compare_without_scorer_mapping(experiment):
+    existing = {
+        "id": "A", "comparator": "trajectory_matcher",
+        "score": 100, "comparison_error": None,
+    }
+    rows = [existing]
+
+    with mock.patch.object(
+        scoring_module, "get_scorer_instance"
+    ) as constructor:
+        scoring_module.compare(
+            _eval_item(), experiment, rows, global_models={}
+        )
+
+    constructor.assert_not_called()
+    assert rows == [existing]
