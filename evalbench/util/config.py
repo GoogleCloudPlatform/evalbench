@@ -27,12 +27,19 @@ def disable_yaml_env_expansion() -> None:
     _yaml_env_expansion_disabled = True
 
 
-def _is_session_resource_path(path: str) -> bool:
+def is_yaml_env_expansion_enabled() -> bool:
+    """Returns True if !ENV expansion is enabled in the current context."""
+    return allow_yaml_env_var.get() and not _yaml_env_expansion_disabled
+
+
+def is_session_resource_path(path: str) -> bool:
     """Returns True if path lies inside SESSION_RESOURCES_PATH."""
-    session_root = os.path.realpath(SESSION_RESOURCES_PATH)
-    for candidate in (os.path.realpath(path), os.path.abspath(path)):
+    for root, candidate in (
+        (os.path.realpath(SESSION_RESOURCES_PATH), os.path.realpath(path)),
+        (os.path.abspath(SESSION_RESOURCES_PATH), os.path.abspath(path)),
+    ):
         try:
-            if os.path.commonpath([session_root, candidate]) == session_root:
+            if os.path.commonpath([root, candidate]) == root:
                 return True
         except ValueError:
             continue
@@ -56,9 +63,8 @@ def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
     current_directory = os.getcwd()
     path = os.path.join(current_directory, yaml_file)
     should_expand = (
-        allow_yaml_env_var.get()
-        and not _yaml_env_expansion_disabled
-        and not _is_session_resource_path(path)
+        is_yaml_env_expansion_enabled()
+        and not is_session_resource_path(path)
         if expand_env is None
         else expand_env
     )

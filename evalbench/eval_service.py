@@ -23,6 +23,7 @@ import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import (
     allow_yaml_env_var,
+    is_session_resource_path,
     update_google3_relative_paths,
     set_session_configs,
     config_to_df,
@@ -239,6 +240,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         }
         update_google3_relative_paths(
             experiment_config, session_id, resource_map)
+        validated_yaml_paths: set[str] = set()
         for resource in request.resources:
             resource_path = os.path.normpath(
                 os.path.join(session_dir, resource.address)
@@ -255,9 +257,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         f"EvalConfig rejected invalid YAML resource "
                         f"{resource.address!r}: {e}")
                     await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                validated_yaml_paths.add(resource_path)
                 update_google3_relative_paths(
                     yaml_config, session_id, resource_map)
                 resource.content = yaml.dump(yaml_config).encode("utf-8")
+        for ref_path in referenced_yaml - validated_yaml_paths:
+            if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
+                try:
+                    with open(ref_path, encoding="utf-8") as conf_data:
+                        yaml.safe_load(conf_data)
+                except (UnicodeDecodeError, yaml.YAMLError) as e:
+                    logging.warning(
+                        f"EvalConfig rejected invalid YAML resource "
+                        f"{ref_path!r}: {e}")
+                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         session = SESSIONMANAGER.get_session(session_id)
         try:
             SESSIONMANAGER.write_resource_files(

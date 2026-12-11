@@ -15,7 +15,9 @@ for _path in (_EVALBENCH_DIR, _PROTO_DIR):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from util.config import allow_yaml_env_var, load_yaml_config  # noqa: E402
+from container import case_runner  # noqa: E402
+from container import spec as container_spec  # noqa: E402
+from util import config as config_mod  # noqa: E402
 
 
 async def _start_server():
@@ -54,12 +56,12 @@ class TestLoadYamlConfigSafeLoader(unittest.TestCase):
             f.write("model: !ENV ${EVAL_YAML_TEST_SECRET}\n")
             path = f.name
         try:
-            loaded = load_yaml_config(path)
+            loaded = config_mod.load_yaml_config(path)
             self.assertEqual(loaded["model"], "top-secret-value")
             with self.assertRaises(yaml.YAMLError):
                 yaml.safe_load("model: !ENV ${EVAL_YAML_TEST_SECRET}\n")
             with self.assertRaises(yaml.YAMLError):
-                load_yaml_config(path, expand_env=False)
+                config_mod.load_yaml_config(path, expand_env=False)
         finally:
             os.unlink(path)
 
@@ -70,23 +72,89 @@ class TestLoadYamlConfigSafeLoader(unittest.TestCase):
             f.write("model: !ENV ${EVAL_YAML_TEST_SECRET}\n")
             path = f.name
         try:
-            token = allow_yaml_env_var.set(False)
+            token = config_mod.allow_yaml_env_var.set(False)
             try:
                 with self.assertRaises(yaml.YAMLError):
-                    load_yaml_config(path)
+                    config_mod.load_yaml_config(path)
             finally:
-                allow_yaml_env_var.reset(token)
+                config_mod.allow_yaml_env_var.reset(token)
             self.assertEqual(
-                load_yaml_config(path)["model"], "top-secret-value")
+                config_mod.load_yaml_config(path)["model"], "top-secret-value")
         finally:
             os.unlink(path)
+
+    def test_disable_yaml_env_expansion_blocks_process_wide(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".yaml", delete=False
+        ) as f:
+            f.write("model: !ENV ${EVAL_YAML_TEST_SECRET}\n")
+            path = f.name
+        try:
+            with unittest.mock.patch.object(
+                config_mod, "_yaml_env_expansion_disabled", False
+            ):
+                self.assertTrue(config_mod.is_yaml_env_expansion_enabled())
+                self.assertEqual(
+                    config_mod.load_yaml_config(path)["model"],
+                    "top-secret-value",
+                )
+                config_mod.disable_yaml_env_expansion()
+                self.assertFalse(config_mod.is_yaml_env_expansion_enabled())
+                with self.assertRaises(yaml.YAMLError):
+                    config_mod.load_yaml_config(path)
+        finally:
+            os.unlink(path)
+
+    def test_case_spec_propagates_yaml_env_policy_to_case_runner(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = os.path.join(tmpdir, "model.yaml")
+            with open(model_path, "w", encoding="utf-8") as f:
+                f.write("model: !ENV ${EVAL_YAML_TEST_SECRET}\n")
+
+            local_spec = container_spec.EvalCaseSpec.build(
+                scenario={"id": "case-local", "starting_prompt": "hi"},
+                config={"model_config": model_path},
+                job_id="job-local",
+                run_time_iso="2026-12-11T00:00:00",
+            )
+            self.assertTrue(local_spec.allow_yaml_env)
+
+            with unittest.mock.patch.object(
+                config_mod, "_yaml_env_expansion_disabled", False
+            ):
+                config_mod.disable_yaml_env_expansion()
+                server_spec = container_spec.EvalCaseSpec.build(
+                    scenario={"id": "case-server", "starting_prompt": "hi"},
+                    config={"model_config": model_path},
+                    job_id="job-server",
+                    run_time_iso="2026-12-11T00:00:00",
+                )
+            self.assertFalse(server_spec.allow_yaml_env)
+
+            case_dir = os.path.join(tmpdir, "case")
+            server_spec.write_to_dir(case_dir)
+            loaded_spec = container_spec.EvalCaseSpec.load_from_dir(case_dir)
+            self.assertFalse(loaded_spec.allow_yaml_env)
+
+            def _fake_agent_evaluator(cfg):
+                config_mod.load_yaml_config(cfg["model_config"])
+                raise AssertionError("Expected YAMLError for !ENV tag")
+
+            with unittest.mock.patch.object(
+                config_mod, "_yaml_env_expansion_disabled", False
+            ), unittest.mock.patch(
+                "evaluator.agentevaluator.AgentEvaluator",
+                side_effect=_fake_agent_evaluator,
+            ):
+                with self.assertRaises(yaml.YAMLError):
+                    case_runner.run_case(case_dir)
+                self.assertFalse(config_mod.is_yaml_env_expansion_enabled())
 
 
 class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         import eval_service
-        from util import config as config_mod
         from util import sessionmgr
 
         self._old = os.environ.get("EVAL_YAML_TEST_SECRET")
@@ -100,7 +168,9 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
             tmp_path = f.name
         try:
             self.assertEqual(
-                load_yaml_config(tmp_path)["value"], "top-secret-value")
+                config_mod.load_yaml_config(tmp_path)["value"],
+                "top-secret-value",
+            )
         finally:
             os.unlink(tmp_path)
 
@@ -181,37 +251,54 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
                     get_SessionManager().delete_session(session_id)
                     get_SessionManager().prune_resource_files(session_id)
 
-    async def test_two_step_upload_cannot_expand_env_on_load(self):
+    async def test_two_step_upload_rejects_env_in_eval_config(self):
         from evalproto import eval_config_pb2
         from util import get_SessionManager
 
-        session_id = "twosteptest"
         env_payload = b"model: !ENV ${EVAL_YAML_TEST_SECRET}\n"
-        try:
-            await self.stub.EvalConfig(
-                eval_config_pb2.EvalConfigRequest(
-                    yaml_config=b"{}\n",
-                    resources=[eval_config_pb2.Google3Resources(
-                        address="google3/sim.txt", content=env_payload)],
-                ),
-                metadata=[("client-rpc-id", session_id)],
-            )
-            await self.stub.EvalConfig(
-                eval_config_pb2.EvalConfigRequest(
-                    yaml_config=yaml.dump(
-                        {"simulated_user_model_config": "google3/sim.txt"}
-                    ).encode("utf-8"),
-                    resources=[],
-                ),
-                metadata=[("client-rpc-id", session_id)],
-            )
-            session = get_SessionManager().get_session(session_id)
-            with self.assertRaises(yaml.YAMLError):
-                load_yaml_config(
-                    session["config"]["simulated_user_model_config"])
-        finally:
-            get_SessionManager().delete_session(session_id)
-            get_SessionManager().prune_resource_files(session_id)
+        cases = [
+            (
+                "simulated_user_model_config",
+                "twosteptest1",
+                {"simulated_user_model_config": "google3/sim.txt"},
+            ),
+            (
+                "scorer_model_config",
+                "twosteptest2",
+                {"scorers": {"llmrater": {"model_config": "google3/sim.txt"}}},
+            ),
+        ]
+        for label, session_id, run_cfg in cases:
+            with self.subTest(case=label):
+                try:
+                    await self.stub.EvalConfig(
+                        eval_config_pb2.EvalConfigRequest(
+                            yaml_config=b"{}\n",
+                            resources=[eval_config_pb2.Google3Resources(
+                                address="google3/sim.txt",
+                                content=env_payload,
+                            )],
+                        ),
+                        metadata=[("client-rpc-id", session_id)],
+                    )
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await self.stub.EvalConfig(
+                            eval_config_pb2.EvalConfigRequest(
+                                yaml_config=yaml.dump(run_cfg).encode("utf-8"),
+                                resources=[],
+                            ),
+                            metadata=[("client-rpc-id", session_id)],
+                        )
+                    self.assertEqual(
+                        err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                    uploaded_path = os.path.join(
+                        self._session_root, session_id, "google3", "sim.txt"
+                    )
+                    with self.assertRaises(yaml.YAMLError):
+                        config_mod.load_yaml_config(uploaded_path)
+                finally:
+                    get_SessionManager().delete_session(session_id)
+                    get_SessionManager().prune_resource_files(session_id)
 
     async def test_eval_config_accepts_plain_yml_and_preserves_non_yaml(self):
         from evalproto import eval_config_pb2
