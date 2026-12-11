@@ -1,3 +1,4 @@
+import collections
 import sys
 import os
 import logging
@@ -10,7 +11,10 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../eval
 
 from evalbench.generators.models import get_generator
 from evalbench.util.config import load_yaml_config
+import run_index
 from summarizer import get_summarizer
+# The bounded renderers keep the prompt small when cells hold large values.
+from summarizer import render_evals_for_prompt, render_scores_for_prompt
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -18,6 +22,36 @@ logger = logging.getLogger(__name__)
 
 # Global models dict for get_generator
 global_models = {"lock": threading.Lock(), "registered_models": {}}
+
+# compare_evals does not read a run file that is larger than this.
+_MAX_CSV_BYTES = 100 * 1024 * 1024
+
+# Results of earlier comparisons, so the same request does not call the model
+# again. The key holds the state of the run files, so a changed run gets a new
+# comparison.
+_CACHE_MAX_ENTRIES = 64
+_cache = collections.OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def _file_state(path):
+    """Returns the modification time and size of path, or None."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _remember(key, text):
+    """Stores a comparison result. Does not store an empty result."""
+    if not isinstance(text, str) or not text:
+        return
+    with _cache_lock:
+        _cache[key] = text
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_MAX_ENTRIES:
+            _cache.popitem(last=False)
 
 
 def get_results_dir():
@@ -47,13 +81,37 @@ def compare_evals(id1, id2):
     """Compares two evaluation runs using Gemini."""
     results_dir = get_results_dir()
 
-    path1 = os.path.join(results_dir, id1)
-    path2 = os.path.join(results_dir, id2)
+    # The IDs come from the browser. Accept only run directories.
+    path1 = run_index.resolve_run_dir(results_dir, id1)
+    path2 = run_index.resolve_run_dir(results_dir, id2)
+    if not path1 or not path2:
+        logger.warning("Rejected the run IDs %r and %r.", id1, id2)
+        return "Error: Invalid evaluation run ID."
 
     if not os.path.exists(path1):
         return f"Error: Directory for {id1} not found at {path1}"
     if not os.path.exists(path2):
         return f"Error: Directory for {id2} not found at {path2}"
+
+    run_files = [
+        os.path.join(path, name)
+        for path in (path1, path2)
+        for name in ("evals.csv", "scores.csv")
+    ]
+    file_states = [_file_state(run_file) for run_file in run_files]
+    for run_file, state in zip(run_files, file_states):
+        if state and state[1] > _MAX_CSV_BYTES:
+            return (
+                f"Error: {os.path.basename(run_file)} of run "
+                f"{os.path.basename(os.path.dirname(run_file))} is larger than "
+                f"{_MAX_CSV_BYTES // (1024 * 1024)} MB. The AI comparison does not read it."
+            )
+
+    cache_key = (id1, id2, tuple(file_states))
+    with _cache_lock:
+        if cache_key in _cache:
+            _cache.move_to_end(cache_key)
+            return _cache[cache_key]
 
     try:
         evals1 = pd.read_csv(os.path.join(path1, "evals.csv"))
@@ -73,14 +131,14 @@ def compare_evals(id1, id2):
         prompt = prompt_instructions + "\n\n"
 
         prompt += f"### Run 1: {id1}\n"
-        prompt += evals1.head(5).to_string() + "\n\n"
+        prompt += render_evals_for_prompt(evals1) + "\n\n"
         if scores1 is not None:
-            prompt += "Scores:\n" + scores1.to_string() + "\n\n"
+            prompt += "Scores:\n" + render_scores_for_prompt(scores1) + "\n\n"
 
         prompt += f"### Run 2: {id2}\n"
-        prompt += evals2.head(5).to_string() + "\n\n"
+        prompt += render_evals_for_prompt(evals2) + "\n\n"
         if scores2 is not None:
-            prompt += "Scores:\n" + scores2.to_string() + "\n\n"
+            prompt += "Scores:\n" + render_scores_for_prompt(scores2) + "\n\n"
 
         # Get generator or use API key directly
         from google import genai
@@ -110,6 +168,7 @@ def compare_evals(id1, id2):
                     model=model_name,
                     contents=prompt,
                 )
+                _remember(cache_key, response.text)
                 return response.text
             except ClientError as e:
                 if "429" in str(e) and attempt < max_retries - 1:

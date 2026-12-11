@@ -107,6 +107,87 @@ scorers:
     model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
 ```
 
+### Stats across trials
+
+Set [`num_trials`](/docs/configs/run-config.md#num_trials-examples) above 1 in the run config to run each scenario more than one time. The job then also writes one row of stats for each scenario. The `csv` reporter writes the rows to `run_stats.csv`, and the `bigquery` reporter writes them to the `run_stats` table. A reporter with `delegated: true` does not get these rows.
+
+A trial passes if its `goal_completion` score is at or above `pass_threshold`. The default is 100. To change it, set `pass_threshold` on the scorer to a number from 0 to 100:
+
+```yaml
+scorers:
+  goal_completion:
+    pass_threshold: 80
+```
+
+Keep the default of 100 for results that you report or compare with other runs. A lower value lets a trial pass with some success criteria not met, so the same agent gets a higher pass rate. Lower it only if a partial result is acceptable for the suite, and do not set it below 80. `configs.csv` records the value, so a reader of the results can see it.
+
+A trial is unscored if it has an agent error in `generated_error` or if the `goal_completion` scorer fails. A trial that did not run is also unscored, for example if the job stops before all trials ran. An unscored trial does not count as a pass or as a failure.
+
+| Column | Description |
+| ------ | ----------- |
+| `scenario_id` | The scenario `id` from the evalset. It is the `prompt_id` of the result rows. |
+| `num_trials` | Number of trials that the job planned for the scenario. |
+| `scored_trials`, `unscored_trials` | Number of trials that were scored, and number that were unscored. |
+| `passed_trials` | Number of scored trials that passed. |
+| `pass_rate` | `passed_trials / scored_trials`, from 0 to 1. |
+| `flakiness` | `4p(1 - p)`, where `p` is the pass rate. It is 0 if all scored trials agree and 1 at 50/50. |
+| `flaky` | `True` if some scored trials passed and some failed. |
+| `confidence` | The chance, from 0 to 1, that the true pass rate is above 90%. The true pass rate is the pass rate over a very large number of trials. |
+| `interval_low`, `interval_high` | The Wilson interval. It is the range that holds the true pass rate with 95% certainty. |
+| `score_mean`, `score_std` | Mean and sample standard deviation of the `goal_completion` scores of the scored trials. |
+| `status` | `PASS`: every trial was scored and passed. `FAIL`: every trial was scored and at least one failed. `ERROR`: at least one trial was unscored. |
+| `<metric>_min`, `<metric>_median`, `<metric>_max` | For each numeric metric, such as `token_consumption`, `end_to_end_latency`, and `turn_count`: the min, median, and max over the scored trials. |
+| `<scorer>_pass_rate` | For each other 0 to 100 scorer, such as `trajectory_matcher`: the share of scored trials with a score at or above the `pass_threshold` of that scorer. The default is 100. `behavioral_metrics` and `parameter_analysis` have no column, the same as in `summary.csv`. |
+
+If a scenario has no scored trial, its `status` is `ERROR` and its other stats are empty. Without the `goal_completion` scorer, the pass stats are empty.
+
+In the `run_stats` table, a character of a column name that is not a letter, a digit, or an underscore becomes an underscore. A name that starts with a digit gets an underscore at the start.
+
+With few trials, the `confidence` is low and the interval is wide. For example, 3 passes in 3 trials give a `confidence` of 0.34 and an interval of 0.44 to 1. See [How to select `num_trials`](#how-to-select-num_trials).
+
+The job also adds the stats of the whole suite to `summary.csv`, in these columns. The existing columns do not change.
+
+| Column | Row | Description |
+| ------ | --- | ----------- |
+| `pass_rate` | `goal_completion` | Passed trials divided by scored trials, over all scenarios. |
+| `interval_low`, `interval_high` | `goal_completion` | The Wilson interval of `pass_rate`. It treats all trials of the suite as independent, so it also shows the difference between scenarios. For the variation of one scenario, use its interval in `run_stats.csv`. |
+| `flakiness`, `confidence` | `goal_completion` | The average of the scenario values, over the scenarios with more than one scored trial. |
+| `flaky_scenarios` | `goal_completion` | Number of flaky scenarios. |
+| `trial_min`, `trial_median`, `trial_max` | Each numeric metric | EvalBench takes the suite average of the metric in each trial. These columns have the min, median, and max of those averages. Only the scenarios with a scored result in every trial count. The columns are empty if the job has results for one trial only. |
+
+The [viewer](/README.md#viewer) shows the pass stats for a run with `run_stats.csv`. The Dashboard tab has the section "Stats across trials", with the pass stats of the suite. The Stability tab has one row for each scenario, with its status, passed trials, pass rate, 95% interval, flakiness, and confidence. The flaky scenarios are first. A tooltip on each column header except Scenario gives the definition of the column. A click on a scenario row opens the result of each trial: the `goal_completion` score, the verdict of the judge on each success criterion or sub-goal, the summary of the judge, the error of an unscored trial, and a button that opens the conversation of the trial. The Dashboard tab and an open scenario row also show the min, median, and max of each numeric metric. A run without `run_stats.csv` has no such section and no Stability tab.
+
+### How to select `num_trials`
+
+A job with `num_trials: N` makes N times the agent calls, the simulated-user calls, and the judge calls of a job with one trial. It also takes N times as long, because the trials run one after another. Each trial uses real quota of the MCP servers and of the cloud resources. The default is `num_trials: 1`.
+
+Use the lowest value that answers your question:
+
+| Goal | `num_trials` | What the result shows |
+| ---- | ------------ | --------------------- |
+| Triage | 3 | Stable passes (3/3), stable failures (0/3), and flaky scenarios (1/3 or 2/3). |
+| Compare two setups | 5 or more | A moderate change of the suite pass rate between the two setups, of about 15 points or more. |
+| Confirm that one scenario is flaky | 11, in a job with only that scenario | A useful `confidence` value for the scenario. |
+
+With few trials, a difference of one trial on one scenario is normal noise. An example is 2/3 in one job and 3/3 in the next job. Treat a difference as a real change only in these cases:
+
+- The result drops by more than one trial, for example from 3/3 to 0/3.
+- A new job with a higher `num_trials` confirms the difference.
+
+If every trial passes, the `confidence` and the Wilson interval depend only on the number of trials:
+
+| `num_trials` | `confidence` | Wilson interval |
+| ------------ | ------------ | --------------- |
+| 1 | 0.19 | 0.21 to 1 |
+| 3 | 0.34 | 0.44 to 1 |
+| 5 | 0.47 | 0.57 to 1 |
+| 11 | 0.72 | 0.74 to 1 |
+| 15 | 0.81 | 0.80 to 1 |
+
+Both values are low with few trials. A scenario with a true pass rate of 90% passes 3 trials in a row in about 7 of 10 jobs, because 0.9 × 0.9 × 0.9 = 0.73. So 3 passes do not show that the true pass rate is above 90%.
+
+One failure lowers the two values a lot. For example, 2 passes in 3 trials give a `confidence` of 0.05 and an interval of 0.21 to 0.94. With few trials, use the pass rate and the interval, not the `confidence`.
+
 ---
 
 ## Quick start
