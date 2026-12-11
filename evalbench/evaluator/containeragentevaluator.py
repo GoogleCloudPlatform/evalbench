@@ -37,7 +37,12 @@ from container.config import (
     clamp_poll_interval,
     load_containerization_config,
 )
-from container.pool_router import SlotWaitCancelled, WorkerPoolRouter, shared_slots
+from container.pool_router import (
+    SlotWaitCancelled,
+    SlotWaitTimedOut,
+    WorkerPoolRouter,
+    shared_slots,
+)
 from container.spec import EvalCaseSpec
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
@@ -289,11 +294,23 @@ class ContainerAgentEvaluator:
             if len(specs) == 1 or self.router.capacity == 1:
                 # Avoid hopping onto a dispatch thread when at most one case
                 # can run at a time (e.g. single-scenario RPC fan-out).
+                # Apply slot_wait_timeout_seconds only to initial admission so
+                # an admitted multi-case run never self-starves its remaining
+                # cases.
+                dispatched = 0
                 for index, spec in enumerate(specs):
                     if cancelled.is_set():
                         results[index] = self._cancelled_while_queued(spec)
                         continue
-                    results[index] = self._run_one_safe(spec, cancelled)
+                    wait_timeout = (
+                        self.containerization.slot_wait_timeout_seconds
+                        if dispatched == 0
+                        else None
+                    )
+                    results[index] = self._run_one_safe(
+                        spec, cancelled, timeout_seconds=wait_timeout
+                    )
+                    dispatched += 1
             else:
                 self._run_many(specs, cancelled, results)
         finally:
@@ -328,8 +345,21 @@ class ContainerAgentEvaluator:
                 if cancelled.is_set():
                     results[index] = self._cancelled_while_queued(spec)
                     continue
+                # Enforce slot_wait_timeout_seconds only before the first case
+                # is admitted. Once this run holds slots, remaining cases wait
+                # behind earlier cases (bounded by RPC cancellation) rather
+                # than self-starving on an idle cluster when len(specs) >
+                # router.capacity.
+                wait_timeout = (
+                    self.containerization.slot_wait_timeout_seconds
+                    if not futures
+                    else None
+                )
                 try:
-                    pool = self.router.acquire_slot(cancelled)
+                    pool = self.router.acquire_slot(
+                        cancelled,
+                        timeout_seconds=wait_timeout,
+                    )
                 except SlotWaitCancelled:
                     results[index] = self._cancelled_while_queued(spec)
                     continue
@@ -358,6 +388,8 @@ class ContainerAgentEvaluator:
                         error=f"{type(e).__name__}: {e}",
                         failure_category="infrastructure",
                     )
+        except SlotWaitTimedOut:
+            raise
         except BaseException:
             # A Ctrl-C on a run from the command line lands here (while waiting
             # for a slot or collecting results). Cancel every in-flight case
@@ -368,10 +400,17 @@ class ContainerAgentEvaluator:
             raise
 
     def _run_one_safe(
-        self, spec: EvalCaseSpec, cancelled: threading.Event
+        self,
+        spec: EvalCaseSpec,
+        cancelled: threading.Event,
+        timeout_seconds: Optional[float] = None,
     ) -> CaseResult:
         try:
-            return self._run_one(spec, cancelled)
+            return self._run_one(
+                spec, cancelled, timeout_seconds=timeout_seconds
+            )
+        except SlotWaitTimedOut:
+            raise
         except Exception as e:
             logging.exception(
                 "Dispatching eval case %s failed", spec.case_id)
@@ -382,13 +421,19 @@ class ContainerAgentEvaluator:
             )
 
     def _run_one(
-        self, spec: EvalCaseSpec, cancelled: Optional[threading.Event] = None
+        self,
+        spec: EvalCaseSpec,
+        cancelled: Optional[threading.Event] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> CaseResult:
         """Places one case on a pool, waits for it, and cleans up after it."""
         if cancelled is not None and cancelled.is_set():
             return self._cancelled_while_queued(spec)
         try:
-            with self.router.acquire(cancelled) as pool:
+            with self.router.acquire(
+                cancelled,
+                timeout_seconds=timeout_seconds,
+            ) as pool:
                 if cancelled is not None and cancelled.is_set():
                     raise SlotWaitCancelled()
                 return self._run_spec_on_pool(spec, pool, cancelled)

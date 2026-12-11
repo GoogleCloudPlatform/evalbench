@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -16,11 +17,17 @@ from container.backend import (
     CaseResult,
     ContainerBackend,
 )
-from container.config import ContainerizationConfig, WorkerPool
+from container.config import (
+    MAX_SLOT_WAIT_ENV,
+    ContainerizationConfig,
+    WorkerPool,
+)
 from container.pool_router import (
     SlotWaitCancelled,
+    SlotWaitTimedOut,
     WorkerPoolRouter,
     reset_shared_slots,
+    shared_slots,
 )
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.containeragentevaluator import (
@@ -861,12 +868,16 @@ class TestProductionBehaviour(_EvaluatorTestBase):
 
         orig_acquire = WorkerPoolRouter.acquire_slot
 
-        def tracking_acquire(router_self, cancel_event=None):
+        def tracking_acquire(
+            router_self, cancel_event=None, timeout_seconds=None
+        ):
             with lock:
                 seen_routers.add(id(router_self))
                 if len(seen_routers) == 6:
                     all_six_entered.set()
-            return orig_acquire(router_self, cancel_event)
+            return orig_acquire(
+                router_self, cancel_event, timeout_seconds=timeout_seconds
+            )
 
         backend = GatedBackend(cfg)
         start = threading.Barrier(6, timeout=10)
@@ -956,12 +967,12 @@ class TestProductionBehaviour(_EvaluatorTestBase):
         real_acquire = evaluator.router.acquire_slot
         calls = 0
 
-        def interrupt_on_third(cancel_event=None):
+        def interrupt_on_third(cancel_event=None, timeout_seconds=None):
             nonlocal calls
             calls += 1
             if calls == 3:
                 raise KeyboardInterrupt()
-            return real_acquire(cancel_event)
+            return real_acquire(cancel_event, timeout_seconds=timeout_seconds)
 
         with unittest.mock.patch.object(
                 evaluator.router, "acquire_slot", side_effect=interrupt_on_third):
@@ -1017,6 +1028,166 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                     "/custom_sessions/"):
             self.assertEqual(
                 evaluator._session_dir(), "/custom_sessions/sess-99")
+
+
+class TestSlotWaitTimeout(_EvaluatorTestBase):
+
+    def test_single_case_all_timed_out_raises_and_releases_shared_backend(self):
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            max_concurrent_per_pool=1,
+            slot_wait_timeout_seconds=0.05,
+        )
+        shared = FakeBackend(cfg)
+        evaluator = ContainerAgentEvaluator(self.config, cfg, backend=None)
+        slot_sem = shared_slots(cfg)["pool-a"]
+        self.assertTrue(slot_sem.acquire(blocking=False))
+        try:
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.acquire_shared_backend",
+                return_value=shared,
+            ), unittest.mock.patch(
+                "evaluator.containeragentevaluator.release_shared_backend",
+            ) as release:
+                with self.assertRaises(SlotWaitTimedOut):
+                    evaluator.evaluate(
+                        self._dataset(["a"]), "job-1", _now()
+                    )
+        finally:
+            slot_sem.release()
+
+        self.assertEqual(shared.submissions, [])
+        release.assert_called_once_with(shared)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+        # Slot was not leaked.
+        self.assertTrue(slot_sem.acquire(blocking=False))
+        slot_sem.release()
+
+    def test_multi_case_all_timed_out_raises_and_releases_shared_backend(self):
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a"), WorkerPool(name="pool-b")],
+            max_concurrent_per_pool=1,
+            slot_wait_timeout_seconds=0.05,
+        )
+        shared = FakeBackend(cfg)
+        evaluator = ContainerAgentEvaluator(self.config, cfg, backend=None)
+        slots = shared_slots(cfg)
+        self.assertTrue(slots["pool-a"].acquire(blocking=False))
+        self.assertTrue(slots["pool-b"].acquire(blocking=False))
+        try:
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.acquire_shared_backend",
+                return_value=shared,
+            ), unittest.mock.patch(
+                "evaluator.containeragentevaluator.release_shared_backend",
+            ) as release:
+                with self.assertRaises(SlotWaitTimedOut):
+                    evaluator.evaluate(
+                        self._dataset(["a", "b", "c"]), "job-1", _now()
+                    )
+        finally:
+            slots["pool-a"].release()
+            slots["pool-b"].release()
+
+        self.assertEqual(shared.submissions, [])
+        release.assert_called_once_with(shared)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+        for name in ("pool-a", "pool-b"):
+            self.assertTrue(slots[name].acquire(blocking=False))
+            slots[name].release()
+
+    def test_multi_case_admitted_run_exceeding_capacity_does_not_self_starve(
+        self,
+    ):
+        # Capacity 2 with 4 cases and a 50ms admission timeout: once "a" and
+        # "b" acquire slots and hold them longer than 50ms (150ms), "c" and
+        # "d" must wait for their own siblings rather than self-starving.
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            max_concurrent_per_pool=2,
+            slot_wait_timeout_seconds=0.05,
+        )
+
+        class SlowFirstBatchBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                if handle.case_id in ("a", "b"):
+                    time.sleep(0.15)
+                return super().wait(handle, timeout_seconds, cancel_event)
+
+        backend = SlowFirstBatchBackend(cfg)
+        evaluator, _ = self._evaluator(backend=backend, containerization=cfg)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b", "c", "d"]), "job-1", _now()
+        )
+
+        self.assertEqual([o["eval_id"] for o in outputs], ["a", "b", "c", "d"])
+        self.assertEqual(
+            sorted(s["id"] for s in scores), ["a", "b", "c", "d"]
+        )
+        self.assertEqual(
+            sorted(s[0].case_id for s in backend.submissions),
+            ["a", "b", "c", "d"],
+        )
+        self.assertIsNone(evaluator.incomplete_reason)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+
+    def test_serial_admitted_run_waits_for_remaining_cases_without_timing_out(
+        self,
+    ):
+        # Capacity 1 (serial path) with 3 cases and a 50ms admission timeout:
+        # once "a" runs, holding the slot externally for 150ms (> 50ms) before
+        # "b" must not fail "b" or "c".
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            max_concurrent_per_pool=1,
+            slot_wait_timeout_seconds=0.05,
+        )
+        evaluator, backend = self._evaluator(containerization=cfg)
+        slot_sem = shared_slots(cfg)["pool-a"]
+        real_acquire = evaluator.router.acquire_slot
+        calls = 0
+        release_timer = None
+
+        def hold_briefly_before_second(
+            cancel_event=None, timeout_seconds=None
+        ):
+            nonlocal calls, release_timer
+            calls += 1
+            if calls == 2:
+                self.assertIsNone(timeout_seconds)
+                self.assertTrue(slot_sem.acquire(blocking=False))
+                release_timer = threading.Timer(0.15, slot_sem.release)
+                release_timer.start()
+            return real_acquire(cancel_event, timeout_seconds=timeout_seconds)
+
+        try:
+            with unittest.mock.patch.object(
+                evaluator.router,
+                "acquire_slot",
+                side_effect=hold_briefly_before_second,
+            ):
+                outputs, scores = evaluator.evaluate(
+                    self._dataset(["a", "b", "c"]), "job-1", _now()
+                )
+        finally:
+            if release_timer is not None:
+                release_timer.join(timeout=2)
+
+        self.assertEqual([o["eval_id"] for o in outputs], ["a", "b", "c"])
+        self.assertEqual(sorted(s["id"] for s in scores), ["a", "b", "c"])
+        self.assertEqual(
+            [s[0].case_id for s in backend.submissions], ["a", "b", "c"]
+        )
+        self.assertIsNone(evaluator.incomplete_reason)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
 
 
 class TestOrchestratorSelection(unittest.TestCase):
@@ -1121,6 +1292,12 @@ class TestEvalServiceWiring(unittest.TestCase):
 
     container_eval_rpc_test.py covers the RPC itself on a real server.
     """
+
+    def setUp(self):
+        env_patcher = unittest.mock.patch.dict(os.environ, {})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(MAX_SLOT_WAIT_ENV, None)
 
     def _run_eval_rpc(self, config):
         import eval_service
