@@ -21,6 +21,7 @@ from evaluator.progress_reporter import (
     skip_dialect,
 )
 from evaluator.orchestrator import Orchestrator
+from util.class_loader import CustomClassNotPermittedError
 
 
 class InteractOrchestrator(Orchestrator):
@@ -140,6 +141,8 @@ class InteractOrchestrator(Orchestrator):
         try:
             # Setup the core connection just once (for all query types in database)
             core_db = databases.get_database(db_config, database)
+        except CustomClassNotPermittedError:
+            raise
         except Exception as e:
             skip_database(sub_datasets[dialect]
                           [database], progress_reporting, None)

@@ -51,6 +51,7 @@ import grpc
 import util
 from util import bindhost
 from util import health
+from util.config import disable_yaml_env_expansion
 from eval_service import EvalServicer
 from eval_service import SessionManagerInterceptor
 from evalproto import eval_service_pb2_grpc
@@ -77,6 +78,7 @@ _cleanup_coroutines = []
 async def _serve():
     """Starts the server."""
     logging.info("Starting server")
+    disable_yaml_env_expansion()
 
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
