@@ -71,7 +71,7 @@ def extract_mcp_oauth_scopes(server_config: dict) -> list[str]:
 _GOOGLE_CREDENTIALS_URL_RE = re.compile(
     r"https://(?:[a-z0-9-]+\.)+googleapis\.com(?::[0-9]{1,5})?"
     r"(?:[/?#][!-\[\]-~]*)?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
