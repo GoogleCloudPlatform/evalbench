@@ -29,7 +29,7 @@ from util.config import (
     config_to_df,
     redact_secrets,
 )
-from util.config import with_agent_version
+from util.config import with_agent_version, with_containerization_override
 from util import class_loader
 from util import get_SessionManager
 from util.scriptrunner import run_script
@@ -38,6 +38,7 @@ from util.sessionmgr import SESSION_RESOURCES_PATH
 from util.eval_executor import get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
+    CONTAINERIZATION_ENABLED_ENV,
     containerization_requested,
     is_containerization_allowed,
     reject_server_owned_settings,
@@ -192,6 +193,24 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         logging.info("EvalBench v1.0.0")
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
+        try:
+            if not is_containerization_allowed():
+                logging.warning(
+                    "Containerized eval execution is disabled by %s=%r; "
+                    "containerized runs will fall back to in-process "
+                    "execution.",
+                    CONTAINERIZATION_ENABLED_ENV,
+                    os.environ.get(CONTAINERIZATION_ENABLED_ENV),
+                )
+        except ValueError as e:
+            # Log an error at startup so rollout checks surface typos right
+            # away without crashing the server for in-process RPCs.
+            logging.error(
+                "Invalid %s configuration: %s (containerized Eval RPCs will "
+                "fail until fixed).",
+                CONTAINERIZATION_ENABLED_ENV,
+                e,
+            )
 
     async def Ping(
         self,
@@ -329,12 +348,27 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
-            containerized = (
+            wants_container = (
                 not streaming_eval
                 and config.get("orchestrator") in ("geminicli", "agent")
                 and containerization_requested(config)
-                and is_containerization_allowed()
             )
+            if wants_container:
+                try:
+                    containerized = is_containerization_allowed()
+                except ValueError as e:
+                    logging.error(
+                        "Eval: invalid %s configuration: %s",
+                        CONTAINERIZATION_ENABLED_ENV,
+                        e,
+                    )
+                    context.set_code(grpc.StatusCode.INTERNAL)
+                    context.set_details(str(e))
+                    return eval_response_pb2.EvalResponse(
+                        session_id=session_id
+                    )
+            else:
+                containerized = False
             executor = (
                 get_container_eval_executor()
                 if containerized
@@ -398,7 +432,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 results_tf,
                 scores_tf,
                 multi_trial_scores_tf,
-                config,
+                with_containerization_override(config, evaluator),
                 with_agent_version(model_config, evaluator),
                 db_configs,
                 getattr(evaluator, "expected_trials", None),
@@ -772,7 +806,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     results_tf,
                     scores_tf,
                     multi_trial_scores_tf,
-                    config,
+                    with_containerization_override(config, orchestrator),
                     with_agent_version(model_config, orchestrator),
                     db_configs,
                     getattr(orchestrator, "expected_trials", None),

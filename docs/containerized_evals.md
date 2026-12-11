@@ -77,6 +77,7 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 - `POD_NAME`, `POD_UID`, `POD_NAMESPACE` (already set in `evalbench.yaml` and `evalbench-test.yaml`).
 - `EVAL_GCP_PROJECT_ID` and `EVAL_GCP_PROJECT_REGION` (plus optional `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`): inherited by case pods for Vertex AI simulated users and LLM scorers when model YAMLs omit `gcp_project_id` and `gcp_region` (already set in `evalbench.yaml` and `evalbench-test.yaml`).
 - `EVALBENCH_WORKER_POOLS`: comma-separated list of dedicated worker pool names (already set to `evalbench-worker-pool-1,evalbench-worker-pool-2` in `evalbench.yaml` and `evalbench-test.yaml`).
+- `EVALBENCH_CONTAINERIZATION_ENABLED`: optional server-side kill switch (default: allowed). Set to `false` (or `0`, `no`, `off`) to run all new containerized configs in-process without editing client run configs.
 - `EVALBENCH_MAX_CONCURRENT_PER_POOL`: optional per-pool concurrency cap across all active runs (default `8`). Size this to match each worker pool's node count and `MACHINE_TYPE` capacity.
 - `EVALBENCH_SERVER_CONTAINER`: required when the server container name is not `evalbench-eval` and sidecars may be present (set to `evalbench-test-eval` in `evalbench-test.yaml`).
 
@@ -126,6 +127,7 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
 |---|---|---|
 | `POD_NAME`, `POD_UID`, `POD_NAMESPACE` | downward API | OwnerReference binding and default Job namespace (`evalbench-namespace` fallback) |
 | `EVALBENCH_WORKER_POOLS` | unset (required when enabled) | Comma-separated dedicated GKE worker pool names managed by the server |
+| `EVALBENCH_CONTAINERIZATION_ENABLED` | unset (allowed) | Server-side kill switch: set to `false`, `0`, `no`, or `off` to force new runs in-process (invalid values fail containerized `Eval` RPCs with `INTERNAL`) |
 | `EVALBENCH_MAX_CONCURRENT_PER_POOL` | `8` | Cluster-wide cap on active cases per pool |
 | `EVALBENCH_SERVER_CONTAINER` | `evalbench-eval` | Container name used to resolve the server's immutable image digest |
 | `EVALBENCH_CASE_IMAGE` | server digest (`self`) | Explicit case image override when not pinning to the server pod |
@@ -141,6 +143,12 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
 - **Failure categories and incomplete runs:** Harness/cluster failures produce a failure row tagged with `failure_category` (`capacity`, `startup`, `timeout`, `cancelled`, or `infrastructure`) instead of silently dropping the scenario. When any case fails to produce a result, partial results are still reported and the run finishes with an error (`incomplete_reason`).
 - **Multi-trial (`num_trials > 1`):** Each trial expands into its own case container (`<scenario_id>_trial_<k>`) running **in parallel**. Cloud resources are not reset between trials; set `num_trials: 1` on scenarios that mutate shared cloud state.
 - **Sandbox artifact uploads:** When `reporting.gcs_artifacts` is configured (and `delegated` is not true), each case pod uploads its sandbox archive before exiting using a 60 s upload timeout and a 256 MiB uncompressed archive cap, skipping hidden files/directories, `.venv`, `__pycache__`, `node_modules`, `venv`, symlinks, hardlinks, and special files. Upload runs on scored cases, `eval_case_timeout` timeouts, zero-row failures, and uncaught evaluator exceptions, and logs the error without failing the case if GCS is unreachable; it does **not** run when a pod is hard-killed (`activeDeadlineSeconds`, RPC cancel `SIGTERM`, or `OOMKilled`).
+- **Emergency kill switch (`EVALBENCH_CONTAINERIZATION_ENABLED`):** Set `EVALBENCH_CONTAINERIZATION_ENABLED=false` (or `0`, `no`, `off`) on the eval server Deployment to run new containerized configs in-process without changing client run configs:
+  ```bash
+  kubectl -n <namespace> set env deployment/<eval-server-deployment> \
+    EVALBENCH_CONTAINERIZATION_ENABLED=false
+  ```
+  To re-enable containerization, remove the variable with `EVALBENCH_CONTAINERIZATION_ENABLED-`. Leave this variable out of the Deployment manifest so future deploys do not overwrite an active rollback. Updating an environment variable restarts the singleton eval server pod (`replicas: 1`, `strategy: Recreate`) and terminates in-flight runs and case Jobs. Fallback runs record `containerization: false` and `containerization_disabled_by_env: true` in reported configs. `EvalConfig` and orchestrator validation still reject unsupported configs. Unrecognized values log an `ERROR` at server startup and fail containerized `Eval` RPCs with gRPC `INTERNAL` before `set_up_script` runs, while in-process RPCs continue to work.
 - **Unshippable local inputs:** Uploaded session directories, binary files, and files over 256 KiB fail up front with an error. `resolved_work_dir` is re-rooted to `/tmp/evalbench-work/<case_id>` without copying host files (a non-empty work dir logs a warning).
 
 ## Troubleshooting
@@ -154,6 +162,7 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
   ```
 - **`Case service account ... does not exist` or RBAC 403:** Run `./evalbench_service/k8s/worker_pools.sh rbac` in the server's namespace.
 - **`Case container produced no result payload`:** Finished failed Jobs are retained for 900 s by default (`keep_failed_jobs: true`), while abandoned Jobs (cancelled RPCs, wait timeouts, or fail-fast startup/capacity errors) are deleted immediately; inspect `kubectl -n <namespace> logs job/<job-name>` on retained Jobs before TTL cleanup.
+- **`EVALBENCH_CONTAINERIZATION_ENABLED must be a boolean`:** Fix the invalid value in the Deployment environment variable (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) or remove the variable.
 - **Local CLI refuses kubeconfig:** Set `EVALBENCH_ALLOW_LOCAL_KUBECONFIG=1`, `EVALBENCH_CASE_IMAGE=<image>`, and `EVALBENCH_WORKER_POOLS=<pools>` intentionally before running against a cluster from a workstation.
 
 ## Related
