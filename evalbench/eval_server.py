@@ -63,6 +63,13 @@ _LOCALHOST = flags.DEFINE_bool(
     "GCP, so this is useful for local testing. Set EVALBENCH_HOST to bind "
     "another interface.",
 )
+_ALLOW_LOCAL_DEA_ENV = flags.DEFINE_bool(
+    "allow_local_dea_env",
+    False,
+    "Allow DataEngineeringAgentGenerator model_env='local' on this server. "
+    "Disabled by default so client configs cannot target local ports on "
+    "the eval server.",
+)
 
 CLOUD_RUN = os.getenv("CLOUD_RUN", False)
 PORT = os.getenv("PORT", 50051)
@@ -83,7 +90,9 @@ async def _serve():
     ]
 
     server = grpc.aio.server(interceptors=interceptors)
-    servicer = EvalServicer()
+    servicer = EvalServicer(
+        allow_local_dea_env=_ALLOW_LOCAL_DEA_ENV.value,
+    )
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,

@@ -61,6 +61,7 @@ from util.service import (
     load_session_configs,
     get_dataset_from_request,
 )
+from generators.models import gcp_data_engineering_agent
 from generators.models.grpc_proxy import PROXY_QUEUES
 from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 
@@ -187,11 +188,16 @@ def _load_client_dataset(dataset_config_json, config) -> dict:
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     """A gRPC servicer that handles EvalService requests."""
 
-    def __init__(self) -> None:
+    def __init__(self, allow_local_dea_env: bool = False) -> None:
         super().__init__()
         logging.info("EvalBench v1.0.0")
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
+        # Client-supplied configs must not target local HTTP ports on the
+        # server unless the operator explicitly opted in at startup.
+        gcp_data_engineering_agent.configure_server_local_model_env(
+            allow_local=allow_local_dea_env
+        )
 
     async def Ping(
         self,

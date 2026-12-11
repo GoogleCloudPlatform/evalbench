@@ -105,6 +105,11 @@ def run_case(case_dir: str) -> dict:
     """Runs the case described by `case_dir` and returns its result payload."""
     from dataset.evalgeminicliinput import EvalGeminiCliRequest
     from evaluator.agentevaluator import AgentEvaluator
+    from generators.models import gcp_data_engineering_agent
+
+    # Case configs come from the eval server client; block model_env='local'
+    # unless the container environment explicitly opts in.
+    gcp_data_engineering_agent.restrict_local_model_env()
 
     spec = EvalCaseSpec.load_from_dir(case_dir)
     if not spec.allow_yaml_env:

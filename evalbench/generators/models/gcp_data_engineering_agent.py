@@ -5,8 +5,11 @@ import concurrent.futures
 import datetime
 import json
 import logging
+import os
 import re
+import sys
 import threading
+import urllib.parse
 import uuid
 from typing import Any, Coroutine
 
@@ -284,6 +287,180 @@ def _extract_tool_details_from_token(
     return list(calls.values())
 
 
+# Environment variable that permits model_env='local' in restricted server
+# processes (eval_server and containerized case_runner).
+ALLOW_LOCAL_MODEL_ENV_SETTING = "EVALBENCH_ALLOW_LOCAL_DEA_ENV"
+
+_DEFAULT_LOCAL_PORT = 9876
+_MAX_GCP_PROJECT_ID_LENGTH = 100
+
+_REMOTE_ENV_HOSTS = {
+    "staging": (
+        "https://staging-geminidataanalytics.sandbox.googleapis.com"
+    ),
+    "autopush": (
+        "https://autopush-geminidataanalytics.sandbox.googleapis.com"
+    ),
+    "prod": "https://geminidataanalytics.googleapis.com",
+}
+
+_TRUSTED_HTTPS_HOSTS = frozenset(
+    urllib.parse.urlsplit(url).hostname for url in _REMOTE_ENV_HOSTS.values()
+)
+
+# Strict ASCII integer port (no sign, whitespace, underscore, or leading zero).
+_LOCAL_PORT_RE = re.compile(r"\A[1-9][0-9]{0,4}\Z")
+
+# Valid GCP project ID, numeric project number, or domain-scoped project ID
+# (e.g. 'example.com:my-project'). Forbids path separators, '..', '?', '#', '@',
+# '%', whitespace, and control characters.
+_GCP_PROJECT_ID_RE = re.compile(
+    r"\A(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}:)?"
+    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z"
+)
+
+# Valid GCP location/region identifier (e.g. 'us-central1', 'global').
+_GCP_REGION_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+# Set by EvalServicer and container case_runner because their configs come
+# from remote clients.
+_local_env_restricted = False
+_local_env_allowed_by_flag = False
+
+
+def configure_server_local_model_env(*, allow_local: bool = False) -> None:
+    """Configures whether model_env='local' is permitted in a server process.
+
+    The eval server and containerized case runner call this because their
+    configs come from a client. Developers running a local server can opt in
+    via --allow_local_dea_env or EVALBENCH_ALLOW_LOCAL_DEA_ENV=1.
+    """
+    global _local_env_restricted, _local_env_allowed_by_flag
+    _local_env_restricted = True
+    _local_env_allowed_by_flag = bool(allow_local)
+
+
+def restrict_local_model_env() -> None:
+    """Disables model_env='local' in this process unless opted in via env."""
+    configure_server_local_model_env(allow_local=False)
+
+
+def _is_running_on_eval_server() -> bool:
+    """Returns True when running under eval_server or a restricted runner."""
+    if _local_env_restricted:
+        return True
+    return bool(
+        sys.argv
+        and sys.argv[0].endswith(("eval_server.py", "case_runner.py"))
+    )
+
+
+def _is_local_model_env_allowed() -> bool:
+    """Returns True if model_env='local' is permitted in this process."""
+    if not _is_running_on_eval_server():
+        return True
+    if _local_env_allowed_by_flag:
+        return True
+    return (
+        os.environ.get(ALLOW_LOCAL_MODEL_ENV_SETTING, "").strip().lower()
+        in ("1", "true", "yes")
+    )
+
+
+def _validate_local_port(raw_port: Any) -> int:
+    """Validates and returns a TCP port in 1..65535 for model_env='local'."""
+    if isinstance(raw_port, bool):
+        raise ValueError(
+            f"Invalid port {raw_port!r}: must be an integer between 1 and "
+            "65535."
+        )
+    if isinstance(raw_port, int):
+        port = int(raw_port)
+    elif isinstance(raw_port, str) and _LOCAL_PORT_RE.fullmatch(raw_port):
+        port = int(raw_port)
+    else:
+        raise ValueError(
+            f"Invalid port {raw_port!r}: must be an integer between 1 and "
+            "65535."
+        )
+    if not (1 <= port <= 65535):
+        raise ValueError(
+            f"Invalid port {raw_port!r}: must be an integer between 1 and "
+            "65535."
+        )
+    return port
+
+
+def _validate_gcp_project_id(project_id: Any) -> str:
+    """Validates gcp_project_id before interpolating it into the endpoint."""
+    if not project_id:
+        raise ValueError(
+            "Configuration key 'gcp_project_id' is required for "
+            "DataEngineeringAgentGenerator."
+        )
+    if (
+        not isinstance(project_id, str)
+        or len(project_id) > _MAX_GCP_PROJECT_ID_LENGTH
+        or not _GCP_PROJECT_ID_RE.fullmatch(project_id)
+    ):
+        raise ValueError(
+            f"Invalid gcp_project_id {project_id!r}: must be a valid GCP "
+            "project identifier."
+        )
+    return project_id
+
+
+def _validate_gcp_region(region: Any) -> str:
+    """Validates gcp_region before interpolating it into the endpoint."""
+    if not region:
+        raise ValueError(
+            "Configuration key 'gcp_region' is required for "
+            "DataEngineeringAgentGenerator."
+        )
+    if not isinstance(region, str) or not _GCP_REGION_RE.fullmatch(region):
+        raise ValueError(
+            f"Invalid gcp_region {region!r}: must contain only lowercase "
+            "letters, digits, and hyphens."
+        )
+    return region
+
+
+def _is_trusted_https_google_endpoint(url: Any) -> bool:
+    """Returns True only for strict HTTPS URLs targeting allowlisted GDA hosts."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc in _TRUSTED_HTTPS_HOSTS
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+class _TrustedHostAuthInterceptor(AuthInterceptor):
+    """AuthInterceptor that attaches GCP ADC tokens only to trusted GDA hosts."""
+
+    async def before(self, args: Any) -> None:
+        agent_card = getattr(args, "agent_card", None)
+        interfaces = (
+            list(agent_card.supported_interfaces)
+            if agent_card is not None
+            else []
+        )
+        if not interfaces or not all(
+            _is_trusted_https_google_endpoint(iface.url)
+            for iface in interfaces
+        ):
+            raise ValueError(
+                "Refusing to attach GCP ADC credentials for untrusted or "
+                "non-HTTPS agent endpoint."
+            )
+        await super().before(args)
+
+
 class DataEngineeringAgentGenerator(QueryGenerator):
     """Data Engineering Agent (DEA) Query Generator using the A2A SDK."""
 
@@ -296,8 +473,6 @@ class DataEngineeringAgentGenerator(QueryGenerator):
         """
         super().__init__(querygenerator_config)
         self.name = "data_engineering_agent"
-        gcp_project_id = querygenerator_config.get("gcp_project_id", "")
-        gcp_region = querygenerator_config.get("gcp_region", "")
         env_val = querygenerator_config.get("model_env")
 
         if not isinstance(env_val, str):
@@ -307,9 +482,15 @@ class DataEngineeringAgentGenerator(QueryGenerator):
             )
         env = env_val.lower()
 
-        self.agent_type = querygenerator_config.get(
+        agent_type_val = querygenerator_config.get(
             "agent_type", "dataengineeringagent"
-        ).lower()
+        )
+        if not isinstance(agent_type_val, str):
+            raise TypeError(
+                "Configuration key 'agent_type' must be a string, "
+                f"got {type(agent_type_val).__name__}."
+            )
+        self.agent_type = agent_type_val.lower()
         match self.agent_type:
             case "dataengineeringagent":
                 self.agent_type_uri = None
@@ -321,32 +502,31 @@ class DataEngineeringAgentGenerator(QueryGenerator):
                     "Must be 'dataengineeringagent' or 'sparkagent'."
                 )
 
-        if not gcp_project_id:
-            raise ValueError(
-                "Configuration key 'gcp_project_id' is required for "
-                "DataEngineeringAgentGenerator."
-            )
-        if not gcp_region:
-            raise ValueError(
-                "Configuration key 'gcp_region' is required for "
-                "DataEngineeringAgentGenerator."
-            )
+        gcp_project_id = _validate_gcp_project_id(
+            querygenerator_config.get("gcp_project_id", "")
+        )
+        gcp_region = _validate_gcp_region(
+            querygenerator_config.get("gcp_region", "")
+        )
 
+        self.auth_interceptor: AuthInterceptor | None = None
         if env == "local":
-            port = querygenerator_config.get("port", 9876)
+            if not _is_local_model_env_allowed():
+                raise ValueError(
+                    "model_env='local' is disabled on eval_server. Start the "
+                    "server with --allow_local_dea_env or set "
+                    f"{ALLOW_LOCAL_MODEL_ENV_SETTING}=1 to opt in for local "
+                    "development."
+                )
+            port = _validate_local_port(
+                querygenerator_config.get("port", _DEFAULT_LOCAL_PORT)
+            )
             host = f"http://localhost:{port}"
-        elif env == "staging":
-            host = (
-                "https://staging-geminidataanalytics."
-                "sandbox.googleapis.com"
+        elif env in _REMOTE_ENV_HOSTS:
+            host = _REMOTE_ENV_HOSTS[env]
+            self.auth_interceptor = _TrustedHostAuthInterceptor(
+                GcpAdcCredentialService()
             )
-        elif env == "autopush":
-            host = (
-                "https://autopush-geminidataanalytics."
-                "sandbox.googleapis.com"
-            )
-        elif env == "prod":
-            host = "https://geminidataanalytics.googleapis.com"
         else:
             raise ValueError(
                 f"Unsupported env: '{env}'. "
@@ -358,17 +538,21 @@ class DataEngineeringAgentGenerator(QueryGenerator):
             f"locations/{gcp_region}/agents/{self.agent_type}"
         )
 
-        self.auth_interceptor = AuthInterceptor(GcpAdcCredentialService())
-
         # Cache to maintain conversation-isolated ConversationTokens
         # thread-safely in memory
         self._conversation_token_cache: dict[str, str] = {}
         self._token_lock = threading.Lock()
 
-        logger.info(
-            "A2A AuthInterceptor successfully configured with "
-            "GcpAdcCredentialService."
-        )
+        if self.auth_interceptor is not None:
+            logger.info(
+                "A2A AuthInterceptor successfully configured with "
+                "GcpAdcCredentialService."
+            )
+        else:
+            logger.info(
+                "Using local non-HTTPS endpoint without GCP ADC "
+                "authentication."
+            )
 
     def generate_internal(self, prompt: EvalDeaRequest) -> EvalDeaRequest:
         """Entry point that integrates with DataEngineeringAgentEvaluator."""
@@ -433,16 +617,23 @@ class DataEngineeringAgentGenerator(QueryGenerator):
             self.endpoint,
             transports=[TransportProtocol.HTTP_JSON]
         )
-        security_req = SecurityRequirement()
-        security_req.schemes["oauth2"].CopyFrom(StringList(list=[]))
-        agent_card.security_requirements.append(security_req)
 
-        scheme = SecurityScheme(
-            oauth2_security_scheme=OAuth2SecurityScheme(
-                description="OAuth2 for GCP authentication"
+        interceptors: list[AuthInterceptor] = []
+        if (
+            self.auth_interceptor is not None
+            and _is_trusted_https_google_endpoint(self.endpoint)
+        ):
+            security_req = SecurityRequirement()
+            security_req.schemes["oauth2"].CopyFrom(StringList(list=[]))
+            agent_card.security_requirements.append(security_req)
+
+            scheme = SecurityScheme(
+                oauth2_security_scheme=OAuth2SecurityScheme(
+                    description="OAuth2 for GCP authentication"
+                )
             )
-        )
-        agent_card.security_schemes["oauth2"].CopyFrom(scheme)
+            agent_card.security_schemes["oauth2"].CopyFrom(scheme)
+            interceptors.append(self.auth_interceptor)
 
         # Enforce legacy v0.3 protocol version to trigger compatibility
         # transport layers
@@ -452,7 +643,7 @@ class DataEngineeringAgentGenerator(QueryGenerator):
         client = await create_client(
             agent_card,
             client_config=config,
-            interceptors=[self.auth_interceptor]
+            interceptors=interceptors,
         )
 
         if not conversation_id:
