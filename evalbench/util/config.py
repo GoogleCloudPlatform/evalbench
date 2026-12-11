@@ -271,6 +271,26 @@ def with_agent_version(model_config: dict, orchestrator) -> dict:
     return {**(model_config or {}), "agent_version": version}
 
 
+def with_containerization_override(
+    experiment_config: dict, orchestrator
+) -> dict:
+    """Returns experiment_config reflecting a server kill-switch fallback.
+
+    When `EVALBENCH_CONTAINERIZATION_ENABLED` forces a run that requested
+    containerization to execute in-process, returns a shallow copy with
+    `containerization: False` and `containerization_disabled_by_env: True`
+    so reported configs distinguish fallback runs from containerized runs
+    without mutating the caller's session config.
+    """
+    if getattr(orchestrator, "containerization_disabled_by_env", False) is not True:
+        return experiment_config
+    return {
+        **(experiment_config or {}),
+        "containerization": False,
+        "containerization_disabled_by_env": True,
+    }
+
+
 def update_google3_relative_paths(
     experiment_config: dict, session_id: str, resource_map: dict
 ):

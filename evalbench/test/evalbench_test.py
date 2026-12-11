@@ -228,6 +228,83 @@ class TestStoreReports(unittest.TestCase):
         self.assertFalse(success)
         mock_store.assert_called_once()
 
+    @patch('evalbench.evalbench._store_reports', return_value=[])
+    @patch('evalbench.evalbench.load_json', return_value=[])
+    @patch('evalbench.evalbench.analyzer.analyze_result')
+    @patch('evalbench.evalbench.config_to_df')
+    @patch('evalbench.evalbench.get_orchestrator')
+    @patch('evalbench.evalbench.load_yaml_config')
+    @patch('evalbench.evalbench.load_dataset_from_json')
+    @patch('evalbench.evalbench.set_session_configs')
+    @patch('evalbench.evalbench.load_session_configs')
+    @patch('evalbench.evalbench.get_reporters')
+    def test_eval_records_kill_switch_override_in_config_df(
+            self, mock_get_reporters, mock_load_session, mock_set_session,
+            mock_load_dataset, mock_load_yaml, mock_get_orch,
+            mock_config_to_df, mock_analyze, mock_load_json, mock_store):
+        import pandas as pd
+
+        mock_load_yaml.return_value = {"containerization": True}
+        mock_set_session.side_effect = (
+            lambda session, parsed_config: session.update(
+                {"dataset_config": "fake_ds.json"}))
+        session_cfg = {"containerization": True}
+        mock_load_session.return_value = (session_cfg, [{}], {}, {})
+        mock_analyze.return_value = (pd.DataFrame(), pd.DataFrame())
+        mock_evaluator = MagicMock()
+        mock_evaluator.incomplete_reason = None
+        mock_evaluator.containerization_disabled_by_env = True
+        mock_evaluator.process.return_value = (
+            "job123", "10s", "results.json", "scores.json", None)
+        mock_get_orch.return_value = mock_evaluator
+
+        with patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"}
+        ):
+            success = evalbench_eval("fake_config.yaml")
+
+        self.assertTrue(success)
+        reported_cfg = mock_config_to_df.call_args[0][2]
+        self.assertIs(reported_cfg["containerization"], False)
+        self.assertIs(reported_cfg["containerization_disabled_by_env"], True)
+        # Caller config dict is not mutated.
+        self.assertIs(session_cfg["containerization"], True)
+        self.assertNotIn("containerization_disabled_by_env", session_cfg)
+
+    @patch('evalbench.evalbench.run_script')
+    @patch('evalbench.evalbench.get_orchestrator')
+    @patch('evalbench.evalbench.load_yaml_config')
+    @patch('evalbench.evalbench.load_dataset_from_json')
+    @patch('evalbench.evalbench.set_session_configs')
+    @patch('evalbench.evalbench.load_session_configs')
+    def test_eval_invalid_kill_switch_skips_setup_and_teardown_scripts(
+            self, mock_load_session, mock_set_session, mock_load_dataset,
+            mock_load_yaml, mock_get_orch, mock_run_script):
+        mock_load_yaml.return_value = {"containerization": True}
+        mock_set_session.side_effect = (
+            lambda session, parsed_config: session.update(
+                {"dataset_config": "fake_ds.json"}))
+        mock_load_session.return_value = (
+            {
+                "containerization": True,
+                "set_up_script": "/bin/true",
+                "tear_down_script": "/bin/true",
+            },
+            [{}],
+            {},
+            {},
+        )
+        mock_get_orch.return_value = MagicMock()
+
+        with patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "flase"}
+        ):
+            success = evalbench_eval("fake_config.yaml")
+
+        self.assertFalse(success)
+        mock_run_script.assert_not_called()
+        mock_get_orch.return_value.evaluate.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

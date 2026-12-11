@@ -46,6 +46,13 @@ def _raw(**overrides):
 
 class TestLoadContainerizationConfig(unittest.TestCase):
 
+    def setUp(self):
+        env_patcher = patch.dict(
+            os.environ, {CONTAINERIZATION_ENABLED_ENV: ""}
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+
     def test_absent_block_is_disabled(self):
         cfg = load_containerization_config({})
         self.assertFalse(cfg.enabled)
@@ -344,6 +351,13 @@ class _RecordingDict(dict):
 
 class TestRunConfigGuard(unittest.TestCase):
     """What a run config that is sent to the eval server may set."""
+
+    def setUp(self):
+        env_patcher = patch.dict(
+            os.environ, {CONTAINERIZATION_ENABLED_ENV: ""}
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
     def test_boolean_and_enabled_only_configs_pass(self):
         self.assertEqual(set(_RUN_SETTINGS), RUN_CONFIG_KEYS)
@@ -816,6 +830,71 @@ class TestContainerizationKillSwitch(unittest.TestCase):
                 ValueError, CONTAINERIZATION_ENABLED_ENV
             ):
                 load_containerization_config({"containerization": True})
+
+    def test_loader_stays_enabled_when_kill_switch_is_explicitly_truthy(self):
+        with patch.dict(
+            os.environ,
+            {
+                CONTAINERIZATION_ENABLED_ENV: "true",
+                "EVALBENCH_WORKER_POOLS": "pool-a",
+            },
+            clear=True,
+        ):
+            loaded = load_containerization_config({"containerization": True})
+        self.assertTrue(loaded.enabled)
+        self.assertEqual(loaded.pool_names, ["pool-a"])
+
+    def test_in_process_config_logs_no_warning_when_kill_switch_is_off(self):
+        with patch.dict(
+            os.environ, {CONTAINERIZATION_ENABLED_ENV: "false"}, clear=True
+        ):
+            with self.assertNoLogs(level="WARNING"):
+                self.assertFalse(
+                    load_containerization_config(
+                        {"containerization": False}
+                    ).enabled
+                )
+
+    def test_reported_config_records_kill_switch_override_without_mutating(self):
+        import datetime
+        from unittest.mock import MagicMock
+        from util.config import config_to_df, with_containerization_override
+
+        class _Orch:
+            containerization_disabled_by_env = True
+
+        class _NormalOrch:
+            containerization_disabled_by_env = False
+
+        for raw_val in (True, {"enabled": True}):
+            with self.subTest(raw_val=raw_val):
+                original = {"containerization": raw_val, "orchestrator": "agent"}
+                reported = with_containerization_override(original, _Orch())
+                self.assertIs(original["containerization"], raw_val)
+                self.assertNotIn("containerization_disabled_by_env", original)
+                self.assertIs(reported["containerization"], False)
+                self.assertIs(reported["containerization_disabled_by_env"], True)
+
+                df = config_to_df(
+                    "job-1",
+                    datetime.datetime(2026, 12, 10, 0, 0, 0),
+                    reported,
+                    {},
+                    [],
+                )
+                kv = dict(zip(df["config"], df["value"]))
+                self.assertEqual(kv["experiment_config.containerization"], "False")
+                self.assertEqual(
+                    kv["experiment_config.containerization_disabled_by_env"],
+                    "True",
+                )
+
+        # Normal runs and MagicMock orchestrators pass through unchanged.
+        normal = {"containerization": True}
+        self.assertIs(
+            with_containerization_override(normal, _NormalOrch()), normal
+        )
+        self.assertIs(with_containerization_override(normal, MagicMock()), normal)
 
     def test_run_config_guard_still_rejects_server_keys_when_disabled(self):
         with patch.dict(

@@ -7,13 +7,22 @@ import os
 import sys
 from absl import app
 from absl import flags
+from container.config import (
+    containerization_requested,
+    is_containerization_allowed,
+)
 from dataset.dataset import flatten_dataset, load_dataset_from_json, load_json
 from evaluator import get_orchestrator
 from reporting import get_reporters
 import reporting.analyzer as analyzer
 import reporting.report as report
 import reporting.runstats as runstats
-from util.config import config_to_df, load_yaml_config, with_agent_version
+from util.config import (
+    config_to_df,
+    load_yaml_config,
+    with_agent_version,
+    with_containerization_override,
+)
 from util.config import set_session_configs
 from util.flags import EXPERIMENT_CONFIG
 from util.scriptrunner import run_script
@@ -126,6 +135,8 @@ def eval(experiment_config: str):
         evaluator = get_orchestrator(
             config, db_configs, setup_config, report_progress=True
         )
+        if containerization_requested(config):
+            is_containerization_allowed()
 
         # Resolve session directory for local standalone logs
         reporting_config = config.get("reporting") or {}
@@ -160,7 +171,7 @@ def eval(experiment_config: str):
             config_df = config_to_df(
                 job_id,
                 run_time,
-                config,
+                with_containerization_override(config, evaluator),
                 with_agent_version(model_config, evaluator),
                 db_configs,
             )

@@ -167,6 +167,7 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             {
                 "EVALBENCH_WORKER_POOLS": "pool-a",
                 "EVALBENCH_MAX_CONCURRENT_PER_POOL": "1",
+                "EVALBENCH_CONTAINERIZATION_ENABLED": "",
             },
         )
         env_patcher.start()
@@ -178,6 +179,7 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
         # (job id, eval ids of the rows) of each run handed to reporting.
         self.reported = []
+        self.reported_configs = []
         self._patch("eval_service._process_results", side_effect=self._report)
 
         self.server = grpc.aio.server(
@@ -196,16 +198,28 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
     def _patch(self, target, **kwargs):
         patcher = unittest.mock.patch(target, **kwargs)
-        patcher.start()
+        patched = patcher.start()
         self.addCleanup(patcher.stop)
+        return patched
 
-    def _report(self, reporters, job_id, run_time, results_tf, scores_tf, *_):
+    def _report(
+        self,
+        reporters,
+        job_id,
+        run_time,
+        results_tf,
+        scores_tf,
+        multi_trial_scores_tf=None,
+        config=None,
+        *_,
+    ):
         with open(results_tf) as f:
             rows = json.load(f)
         # The real one deletes them too.
         os.unlink(results_tf)
         os.unlink(scores_tf)
         self.reported.append((job_id, [row["eval_id"] for row in rows]))
+        self.reported_configs.append(config)
         return {"total": len(rows), "scores": {}}
 
     def _cluster(self, **kwargs):
@@ -418,8 +432,19 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             seen_threads[0].startswith("evalbench-eval"), seen_threads
         )
+        # Reported config reflects the fallback without mutating the session.
+        self.assertIs(self.reported_configs[0]["containerization"], False)
+        self.assertIs(
+            self.reported_configs[0]["containerization_disabled_by_env"], True
+        )
+        from util import get_SessionManager
+        stored_cfg = get_SessionManager().get_session(self.session_id)["config"]
+        self.assertIs(stored_cfg["containerization"], True)
+        self.assertNotIn("containerization_disabled_by_env", stored_cfg)
 
     async def test_invalid_kill_switch_fails_rpc_before_setup_script(self):
+        from eval_service import run_script
+
         cluster = self._cluster()
         marker = os.path.join(self.tmp, "setup_ran")
         setup_script = os.path.join(self.tmp, "setup.sh")
@@ -427,6 +452,13 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             f.write(f"#!/bin/bash\ntouch {marker}\n")
         os.chmod(setup_script, 0o755)
         cfg = {**self.config, "set_up_script": setup_script}
+
+        # Point SESSION_RESOURCES_PATH at a writable dir so a regression in
+        # eval_service ordering would actually execute setup.sh and fail.
+        self._patch("eval_service.SESSION_RESOURCES_PATH", new=self.tmp)
+        run_script_spy = self._patch(
+            "eval_service.run_script", wraps=run_script
+        )
 
         with unittest.mock.patch.dict(
             os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "flase"}
@@ -436,12 +468,62 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
                 await self.stub.Eval(
                     _requests(["a"]), metadata=self.metadata)
 
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
         self.assertIn(
             "EVALBENCH_CONTAINERIZATION_ENABLED",
             raised.exception.details(),
         )
+        run_script_spy.assert_not_called()
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(cluster.submitted, [])
+
+    async def test_servicer_startup_logs_kill_switch_state_and_typo_errors(self):
+        import logging
+        from eval_service import EvalServicer
+
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("EVALBENCH_CONTAINERIZATION_ENABLED", None)
+            with self.assertNoLogs(level="WARNING"):
+                EvalServicer()
+
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "true"}
+        ):
+            with self.assertNoLogs(level="WARNING"):
+                EvalServicer()
+
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"}
+        ):
+            with self.assertLogs(level="WARNING") as warn_logs:
+                EvalServicer()
+        self.assertTrue(
+            any(
+                r.levelno == logging.WARNING
+                and "EVALBENCH_CONTAINERIZATION_ENABLED" in r.getMessage()
+                and "disabled" in r.getMessage()
+                for r in warn_logs.records
+            ),
+            warn_logs.output,
+        )
+        self.assertFalse(
+            any(r.levelno >= logging.ERROR for r in warn_logs.records),
+            warn_logs.output,
+        )
+
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "flase"}
+        ):
+            with self.assertLogs(level="ERROR") as err_logs:
+                EvalServicer()
+        self.assertTrue(
+            any(
+                r.levelno == logging.ERROR
+                and "EVALBENCH_CONTAINERIZATION_ENABLED" in r.getMessage()
+                for r in err_logs.records
+            ),
+            err_logs.output,
+        )
 
     async def test_in_process_rpc_succeeds_even_with_invalid_kill_switch(self):
         cluster = self._cluster()
