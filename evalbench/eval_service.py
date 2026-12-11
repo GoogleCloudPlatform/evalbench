@@ -1,6 +1,7 @@
 """A gRPC servicer that handles EvalService requests."""
 
 import asyncio
+import concurrent.futures
 import json
 import os
 from collections.abc import AsyncIterator
@@ -184,6 +185,85 @@ def _load_client_dataset(dataset_config_json, config) -> dict:
     )
 
 
+class _InvalidEvalConfigError(ValueError):
+    """Raised when EvalConfig validation fails inside the worker thread."""
+
+
+# Serializes EvalConfig's synchronous YAML/disk work off the asyncio event loop
+# without competing with Interact/AgentInteract queue polling on the default
+# executor or allowing concurrent/retried EvalConfig calls to race on disk.
+_EVAL_CONFIG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="evalbench-config"
+)
+
+
+def _apply_eval_config(request, session_id: str) -> None:
+    """Validates, rewrites, and writes EvalConfig resources off the event loop."""
+    resource_map = {r.address: r.address for r in request.resources}
+    try:
+        experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as e:
+        logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    try:
+        # A run config that is sent here may only set run settings.
+        reject_server_owned_settings(experiment_config)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected the run config: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    session_dir = os.path.normpath(
+        os.path.join(SESSION_RESOURCES_PATH, session_id)
+    )
+    referenced_yaml = {
+        os.path.normpath(path)
+        if os.path.isabs(path)
+        else os.path.normpath(os.path.join(session_dir, path))
+        for path in _referenced_yaml_paths(experiment_config)
+    }
+    update_google3_relative_paths(experiment_config, session_id, resource_map)
+    validated_yaml_paths: set[str] = set()
+    for resource in request.resources:
+        resource_path = os.path.normpath(
+            os.path.join(session_dir, resource.address)
+        )
+        if (
+            resource.address.lower().endswith((".yaml", ".yml"))
+            or resource_path in referenced_yaml
+        ):
+            try:
+                yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
+            except (UnicodeDecodeError, yaml.YAMLError) as e:
+                logging.warning(
+                    f"EvalConfig rejected invalid YAML resource "
+                    f"{resource.address!r}: {e}")
+                raise _InvalidEvalConfigError(str(e)) from e
+            validated_yaml_paths.add(resource_path)
+            update_google3_relative_paths(
+                yaml_config, session_id, resource_map)
+            resource.content = yaml.dump(yaml_config).encode("utf-8")
+    for ref_path in referenced_yaml - validated_yaml_paths:
+        if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
+            try:
+                with open(ref_path, encoding="utf-8") as conf_data:
+                    yaml.safe_load(conf_data)
+            except (UnicodeDecodeError, yaml.YAMLError) as e:
+                logging.warning(
+                    f"EvalConfig rejected invalid YAML resource "
+                    f"{ref_path!r}: {e}")
+                raise _InvalidEvalConfigError(str(e)) from e
+    session = SESSIONMANAGER.get_session(session_id)
+    try:
+        SESSIONMANAGER.write_resource_files(session_id, request.resources)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected resources: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    try:
+        set_session_configs(session, experiment_config, expand_env=False)
+    except (UnicodeDecodeError, yaml.YAMLError) as e:
+        logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+
+
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     """A gRPC servicer that handles EvalService requests."""
 
@@ -218,73 +298,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         request,
         context,
     ) -> eval_response_pb2.EvalResponse:
-        resource_map = {r.address: r.address for r in request.resources}
-        try:
-            experiment_config = yaml.safe_load(
-                request.yaml_config.decode("utf-8"))
-        except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        try:
-            # A run config that is sent here may only set run settings.
-            reject_server_owned_settings(experiment_config)
-        except ValueError as e:
-            logging.warning(f"EvalConfig rejected the run config: {e}")
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         session_id = rpc_id_var.get()
-        session_dir = os.path.normpath(
-            os.path.join(SESSION_RESOURCES_PATH, session_id)
-        )
-        referenced_yaml = {
-            os.path.normpath(path)
-            if os.path.isabs(path)
-            else os.path.normpath(os.path.join(session_dir, path))
-            for path in _referenced_yaml_paths(experiment_config)
-        }
-        update_google3_relative_paths(
-            experiment_config, session_id, resource_map)
-        validated_yaml_paths: set[str] = set()
-        for resource in request.resources:
-            resource_path = os.path.normpath(
-                os.path.join(session_dir, resource.address)
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                _EVAL_CONFIG_EXECUTOR,
+                contextvars.copy_context().run,
+                _apply_eval_config,
+                request,
+                session_id,
             )
-            if (
-                resource.address.lower().endswith((".yaml", ".yml"))
-                or resource_path in referenced_yaml
-            ):
-                try:
-                    yaml_config = yaml.safe_load(
-                        resource.content.decode("utf-8"))
-                except (UnicodeDecodeError, yaml.YAMLError) as e:
-                    logging.warning(
-                        f"EvalConfig rejected invalid YAML resource "
-                        f"{resource.address!r}: {e}")
-                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-                validated_yaml_paths.add(resource_path)
-                update_google3_relative_paths(
-                    yaml_config, session_id, resource_map)
-                resource.content = yaml.dump(yaml_config).encode("utf-8")
-        for ref_path in referenced_yaml - validated_yaml_paths:
-            if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
-                try:
-                    with open(ref_path, encoding="utf-8") as conf_data:
-                        yaml.safe_load(conf_data)
-                except (UnicodeDecodeError, yaml.YAMLError) as e:
-                    logging.warning(
-                        f"EvalConfig rejected invalid YAML resource "
-                        f"{ref_path!r}: {e}")
-                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        session = SESSIONMANAGER.get_session(session_id)
-        try:
-            SESSIONMANAGER.write_resource_files(
-                session_id, request.resources)
-        except ValueError as e:
-            logging.warning(f"EvalConfig rejected resources: {e}")
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        try:
-            set_session_configs(session, experiment_config, expand_env=False)
-        except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
+        except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
