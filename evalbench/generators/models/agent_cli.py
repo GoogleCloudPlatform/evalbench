@@ -57,6 +57,8 @@ def write_owner_only_file(
                 try:
                     os.mkdir(segment, 0o700, dir_fd=dir_fd)
                 except FileExistsError:
+                    # Another caller created the segment first. The open below
+                    # verifies it is a real directory without following links.
                     pass
                 next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
             os.close(dir_fd)
