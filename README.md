@@ -90,6 +90,15 @@ uv sync
 
 The examples below use the clone and `./evalbench/run.sh`, which wraps `uv run evalbench/evalbench.py --experiment_config="$EVAL_CONFIG"`.
 
+**Release binaries.** Each [GitHub release](https://github.com/GoogleCloudPlatform/evalbench/releases) also has a standalone binary for Linux, macOS, and Windows. The archives have a provenance attestation. Older releases have none. To verify a download with the [GitHub CLI](https://cli.github.com/), give the release workflow and the tag of the release:
+
+```bash
+gh attestation verify linux.x64.evalbench.tar.gz \
+  --repo GoogleCloudPlatform/evalbench \
+  --signer-workflow GoogleCloudPlatform/evalbench/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
 ### 2. Configure GCP authentication
 
 The bundled examples use Gemini on Vertex AI — for the simulated user, LLM-based scorers, and NL2SQL generation. If gcloud is not installed already, follow the [gcloud installation guide](https://cloud.google.com/sdk/docs/install#installation_instructions), then:
@@ -176,9 +185,17 @@ reporting:
 
 | Reporter | What you get |
 |---|---|
-| `csv` | A `results/<job_id>/` folder per run containing `configs.csv`, `evals.csv` (every scenario or eval item, including the full conversation and tool calls), `scores.csv` (one row per scorer per item, with the judge's explanation), and `summary.csv` (aggregate metrics). |
+| `csv` | A `results/<job_id>/` folder per run with `configs.csv`, `evals.csv`, `scores.csv`, and `summary.csv`. An agent run with more than one trial also gets `run_stats.csv`. The table below describes each file. |
 | `bigquery` | The same tables in BigQuery for long-term storage, cross-run analysis, and A/B experiment comparison. |
 | `gcs_artifacts` | Each scenario's agent sandbox, zipped and uploaded to a GCS bucket so you can inspect exactly what the agent wrote and configured. |
+
+| CSV file | Content |
+|---|---|
+| `configs.csv` | The run config, model config, and database configs, one row per setting. |
+| `evals.csv` | Every scenario or eval item, including the full conversation and tool calls. |
+| `scores.csv` | One row per scorer per item, with the judge's explanation. |
+| `summary.csv` | Aggregate metrics. |
+| `run_stats.csv` | The pass rate and flakiness of each scenario. Only an agent run with `num_trials` above 1 writes it. See [the columns](/docs/agentic-evals.md#stats-across-trials). |
 
 ### Viewer
 

@@ -13,9 +13,11 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import yaml
@@ -247,6 +249,39 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         proc = self._run(case_dir)
         self.assertIsNotNone(extract_result_payload(proc.stdout), proc.stderr)
         self.assertTrue(os.path.isdir(rerooted))
+
+    def test_exits_promptly_on_sigterm_while_a_runner_thread_is_busy(self):
+        # The evaluator runs the case on a ThreadPoolExecutor, as MPRunner
+        # does. Leaving through SystemExit would wait for that worker at
+        # interpreter shutdown, so the handler has to end the process itself.
+        script = (
+            "import concurrent.futures, sys, time\n"
+            f"sys.path.insert(0, {_PACKAGE_ROOT!r})\n"
+            "from container import case_runner\n"
+            "case_runner._install_sigterm_handler()\n"
+            "pool = concurrent.futures.ThreadPoolExecutor(1)\n"
+            "busy = pool.submit(time.sleep, 60)\n"
+            "print('READY', flush=True)\n"
+            "busy.result()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "READY")
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5)
+            elapsed = time.monotonic() - started
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertLess(elapsed, 2.0)
 
 
 if __name__ == "__main__":

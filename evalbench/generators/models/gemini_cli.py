@@ -427,6 +427,9 @@ class GeminiCliGenerator(AgentCliGenerator):
         verify_env = os.environ.copy()
         verify_env.update(self.env)
         verify_env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = settings_path
+        # Gemini CLI >= 0.39.1 requires explicit workspace trust in headless
+        # mode (exits 55 otherwise). EvalBench runs inside a sandboxed home.
+        verify_env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")
 
         prompt = "List the exact names of all tools provided to you. Return ONLY a JSON array of their names. Do not include markdown formatting or backticks."
         cmd = [
@@ -871,6 +874,9 @@ class GeminiCliGenerator(AgentCliGenerator):
         env.update(cli_cmd.env)
 
         env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = gemini_settings_path
+        # Gemini CLI >= 0.39.1 requires explicit workspace trust in headless
+        # mode (exits 55 otherwise). EvalBench runs inside a sandboxed home.
+        env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")
 
         command = [
             "npm",

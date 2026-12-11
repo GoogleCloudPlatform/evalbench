@@ -5,6 +5,16 @@ different shapes. A change that works from a local checkout can still break the
 build, the GKE deployment, or the Cloud Run services — and none of the unit
 tests will tell you.
 
+## Contents
+
+- [The three runtime modes](#the-three-runtime-modes)
+- [Does the image still build?](#does-the-image-still-build)
+- [Paths that exist only in a container](#paths-that-exist-only-in-a-container)
+- [GKE manifests](#gke-manifests)
+- [Cloud Run](#cloud-run)
+- [Cloud Build pipelines](#cloud-build-pipelines-cicloudbuildyaml)
+- [What to run during a review](#what-to-run-during-a-review)
+
 ## The three runtime modes
 
 `evalbench_service/entrypoint.sh` branches on environment:
@@ -26,18 +36,24 @@ Consequences to check:
 - Code reachable only from the frontend still runs on GKE if it's imported at
   module load. Cloud Run has no eval server, so eval-server-only work silently
   never happens there.
-- `eval_server.py` serves without ALTS and binds all interfaces when
-  `CLOUD_RUN` is set. With `--localhost` and no `CLOUD_RUN`, it binds
-  `127.0.0.1` unless `EVALBENCH_HOST` is set. Changing bind behavior affects
-  Cloud Run ingress.
+- `eval_server.py` serves with ALTS on `[::]` by default (GKE only), serves
+  without ALTS on `[::]` when `CLOUD_RUN` is set, and binds `127.0.0.1` with
+  `--localhost` unless `EVALBENCH_HOST` is set (`util/bindhost.py`, #722).
+  A container that publishes port `50051` and starts the server with
+  `--localhost` must set `EVALBENCH_HOST=0.0.0.0`, and matching local/CI
+  clients must set `EVALBENCH_INSECURE=true` (`#336`, `#629`).
+  `supervisord_combined.conf` starts `eval_server.py` without `--localhost` and
+  ignores `-e OPTION=--localhost`, so insecure local clients fail with ALTS
+  handshake errors (`Input frame length is out of range` or `Socket closed`).
 
 ## Does the image still build?
 
 The single most common deployment breakage in this repo:
 
-> `Dockerfile:34,36` run `uv sync --frozen --all-packages`. **`--frozen` fails
-> the build if `uv.lock` doesn't match `pyproject.toml`.** Every dependency edit
-> must come with a regenerated lockfile.
+> `evalbench_service/Dockerfile` runs `uv sync --frozen --all-packages` (both
+> before and after `COPY . .`). **`--frozen` fails the build if `uv.lock`
+> doesn't match `pyproject.toml`.** Every dependency edit must come with a
+> regenerated lockfile.
 
 Cheapest check, no cluster needed:
 
@@ -47,21 +63,23 @@ docker build -f evalbench_service/Dockerfile -t evalbench-review .
 ```
 
 `make build` does the same plus stamps `viewer/version.txt` from git. The
-Makefile falls back to Podman when Docker is absent (`CONTAINER_ENGINE`).
+Makefile falls back to Podman when Docker is absent (`CONTAINER_ENGINE`),
+passing `--net=host` for Docker and `--sysctl net.ipv6.conf.all.disable_ipv6=1`
+for Podman.
 
 Things that break the build or the image, in rough order of frequency:
 
 - **Lockfile drift** — as above.
-- **New workspace member.** `Dockerfile:32-33` copies `pyproject.toml`,
-  `uv.lock` and `viewer/pyproject.toml` *before* `COPY . .`, so a new member
-  under `[tool.uv.workspace]` needs its own `COPY` line in that early layer or
-  the first `uv sync` fails.
+- **New workspace member.** The Dockerfile copies `pyproject.toml`, `uv.lock`,
+  and `viewer/pyproject.toml` *before* `COPY . .`, so a new member under
+  `[tool.uv.workspace]` needs its own `COPY` line in that early layer or the
+  first `uv sync` fails.
 - **A new external binary.** The image installs a fixed set:
   `unzip git wget ca-certificates gnupg curl vim jq supervisor make python3
   python3-pip sudo`, Node 20 with a global `@dataform/cli`, and
   `google-cloud-cli`. A scorer or generator that shells out to anything else
   works locally and exits 127 in the container. Add it to the apt/npm line.
-- **Proto changes.** `Dockerfile:43` runs `uv run make proto -f ./Makefile`;
+- **Proto changes.** The Dockerfile runs `uv run make proto -f ./Makefile`;
   a `.proto` that only compiles with a locally-installed plugin breaks here.
 - **Anything reading `.git` at runtime.** `.dockerignore` excludes `.git`,
   `.venv`, `results`, `__pycache__`, `.pytest_cache`. `GitPython` is a declared
@@ -74,11 +92,17 @@ Things that break the build or the image, in rough order of frequency:
   `AGY_CLI_DISABLE_AUTO_UPDATE=true`. Note the image `PYTHONPATH` differs from
   CI's `evalbench:.` and depends on the working directory being `/evalbench` —
   code that changes cwd breaks imports.
-- **Root vs `claudeuser`.** The image creates a non-root `claudeuser` because
-  Claude Code refuses `--dangerously-skip-permissions` as root, while GKE runs
-  the pod as `runAsUser: 0`. `claude_code.py:53` keys off `os.getuid() == 0` to
-  chown the sandbox. A change to sandbox paths or permissions must keep that
-  chown correct or Claude Code runs fail only in the container.
+- **Root vs `claudeuser` and host-mount ownership.** The image creates a
+  non-root `claudeuser` because Claude Code refuses
+  `--dangerously-skip-permissions` as root, while prod GKE runs the pod as
+  `runAsUser: 0`. `ClaudeCodeGenerator.__init__`
+  (`generators/models/claude_code.py`, `_chown_for_claudeuser`) keys off
+  `os.getuid() == 0` to chown the sandbox. A change to sandbox paths or
+  permissions must keep that chown correct or Claude Code runs fail only in the
+  container. On local Docker or Podman runs, root containers writing into
+  bind-mounted `~/.gemini` or `~/.config/gcloud` leave root-owned files that
+  break later host runs, so prefer read-only mounts or rootless Podman for host
+  credential directories.
 - **`agy` is installed per session at runtime**, not at build time — deliberate,
   see the Dockerfile comment. Don't "fix" it by baking in a version.
 
@@ -89,13 +113,18 @@ mounts:
 
 | Path | Defined at | GKE | Cloud Run | Local |
 |---|---|---|---|---|
-| `/tmp_sessions/` | `util/sessionmgr.py:8` (`SESSION_RESOURCES_PATH`) | PVC `evalbench-ssd-pvc`, `premium-rwo` SSD, 1000Gi | **not mounted** | created by Dockerfile |
-| `/tmp_session_files` | `reporting/csv.py:13`, all `viewer/*` readers | GCS Fuse CSI, bucket `evalbench-sessions-cloud-db-nl2sql` | Cloud Storage volume, same bucket | created by Dockerfile |
+| `/tmp_sessions/` | `util/sessionmgr.py` (`SESSION_RESOURCES_PATH`) | PVC `evalbench-ssd-pvc`, `premium-rwo` SSD, 1000Gi | **not mounted** | created by Dockerfile |
+| `/tmp_session_files` | `reporting/csv.py` (`CsvReporter.__init__`), `viewer/*` readers | GCS Fuse CSI, bucket `evalbench-sessions-cloud-db-nl2sql` | Cloud Storage volume, same bucket | created by Dockerfile |
 
-Agent sandboxes move with the runtime: when `sys.argv[0]` ends with
-`eval_server.py` the generators use `/tmp_sessions/<session_id>/fake_home`,
-otherwise `.venv/fake_home*` (see `gemini_cli.py:33-41`, `claude_code.py:35-44`,
-`codex_cli.py:69`, `agy_cli.py:107`). Review sandbox changes against both.
+Agent sandboxes move with the runtime: the four CLI generators (`gemini_cli.py`,
+`claude_code.py`, `codex_cli.py`, `agy_cli.py`) check
+`sys.argv[0].endswith("eval_server.py")` to select
+`/tmp_sessions/<session_id>/fake_home` on the eval server and
+`.venv/fake_home*` for local CLI runs (and
+`AgentCliGenerator._is_shared_sandbox()` uses the same check in
+`_setup_gcloud_credentials`). Review sandbox changes against both, and do not
+add new security gates that rely on `sys.argv[0].endswith("eval_server.py")`
+alone (see `references/architecture-checklist.md`).
 
 Rules:
 
@@ -103,9 +132,17 @@ Rules:
   mounted in `evalbench_service/k8s/evalbench.yaml` **and** added to the Cloud
   Run `--add-volume-mount` flags — or it silently lands on ephemeral container
   disk in one of the three modes.
-- The root filesystem is writable (`readOnlyRootFilesystem: false`) but
-  ephemeral and shared with the node. Large artifacts belong on the PVC or GCS,
-  not `/evalbench/results`.
+- **Preserve top-level regular files under `/tmp_sessions/`.** Cross-org GKE
+  deployments may place external-account ADC files directly under
+  `/tmp_sessions/` (for example `/tmp_sessions/impersonated_adc.json`).
+  `SessionManager.load_sessions_from_disk()` and `reap_expired()` must operate
+  only on valid session directories and leave top-level regular files intact
+  (while still unlinking unexpected symlinks).
+- The prod root filesystem is writable (`readOnlyRootFilesystem: false`) but
+  ephemeral and shared with the node, while `evalbench-test.yaml` enforces
+  `readOnlyRootFilesystem: true` + non-root `runAsUser: 65532`. Large artifacts
+  belong on the PVC or GCS, not `/evalbench/results`, and code must not assume
+  unmounted paths are writable in test pods.
 - The gcsfuse mount requires the pod annotation `gke-gcsfuse/volumes: "true"`;
   dropping it makes the pod fail to start.
 - Anything relying on `SESSION_RESOURCES_PATH` does not persist on Cloud Run.
@@ -113,78 +150,111 @@ Rules:
 ## GKE manifests
 
 Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
-`service.yaml`, `evalbench.yaml`, `hpa.yaml`, `vertical-autoscale.yaml`, plus
-`mesh.yaml` / `grpc_route.yaml`, and a parallel `*-test.yaml` set.
+`service.yaml`, `evalbench.yaml`, `hpa.yaml`, `vertical-autoscale.yaml`,
+`worker_rbac.yaml`, `worker_pools.sh`, `mesh.yaml`, `grpc_route.yaml`,
+`deploy.sh`, `clean-up.sh`, and a parallel `*-test.yaml` set.
 
 - **Prod and test manifests must move together.** `make deploy-test` applies
   `namespace-test`, `ksa-test`, `service-test`, `evalbench-test`,
-  `vertical-autoscale-test` — no HPA, no PVC. A change to `evalbench.yaml` that
-  skips `evalbench-test.yaml` leaves the test environment diverged.
-- **Capacity.** Requests equal limits at **20 CPU / 80Gi**. Raising default
+  `vertical-autoscale-test` — no HPA, no PVC. `evalbench-test.yaml` runs
+  hardened non-root (`runAsUser: 65532`, `readOnlyRootFilesystem: true`,
+  `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`) and sets
+  `EVALBENCH_SERVER_CONTAINER: evalbench-test-eval` (#761). A change to
+  `evalbench.yaml` that skips `evalbench-test.yaml` leaves the test environment
+  diverged.
+- **Capacity.** Prod requests equal limits at **20 CPU / 80Gi**. Raising default
   `runners:` concurrency, per-scenario memory, or adding an in-memory cache is a
   capacity change against that ceiling — flag it explicitly.
-- **The HPA/PVC conflict.** `hpa.yaml` scales 1→10 replicas on 50% CPU, but
-  `pvc.yaml` is `ReadWriteOnce`. A second replica cannot mount the volume and
-  will not schedule. Treat any change that increases replica count, or that
-  assumes state in `/tmp_sessions` is shared across replicas, as broken —
-  sessions are node-local.
-- **Ports.** The container declares 50051 (grpc), 8000 (metrics), 3000 (ui);
-  `service.yaml` exposes only 50051 and 3000, with a NEG annotation for
-  directpath and `RequireDualStack` IPv6-first. A new port needs the container
-  port, the Service port, and possibly `grpc_route.yaml` / `mesh.yaml`.
+- **Singleton Deployment & HPA/PVC invariant.** `pvc.yaml` is `ReadWriteOnce`,
+  so `evalbench.yaml` sets `replicas: 1` and `strategy: type: Recreate`, and
+  `hpa.yaml` pins `minReplicas: 1, maxReplicas: 1` (#673). Guard against
+  regressions: raising `replicas`/`maxReplicas > 1`, switching back to
+  `RollingUpdate`, or assuming state in `/tmp_sessions` is shared across
+  replicas will strand pods waiting on the RWO volume.
+- **Downward API, worker pools & per-case Jobs (#761, #763, #771).** Both
+  `evalbench.yaml` and `evalbench-test.yaml` inject `POD_NAME`, `POD_UID`, and
+  `POD_NAMESPACE` via the Downward API so `container/k8s_backend.py` can set
+  `ownerReferences` on case Jobs/ConfigMaps for garbage collection, and
+  configure `EVALBENCH_WORKER_POOLS` (plus optional
+  `EVALBENCH_MAX_CONCURRENT_PER_POOL`, `EVALBENCH_SERVER_CONTAINER`,
+  `EVALBENCH_CASE_IMAGE`, and `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch).
+  `worker_rbac.yaml` defines the RBAC-free `evalbench-case-ksa`
+  (`automountServiceAccountToken: false`) and minimal namespace-scoped
+  `Role/evalbench-case-dispatcher` for `evalbench-ksa`. Do not remove the
+  Downward API env vars, widen RBAC beyond `k8s_backend.py`, or grant K8s RBAC
+  to `evalbench-case-ksa`.
+- **Health probes & ports.** The container declares 50051 (`grpc`), 8000
+  (`health` — `/healthz` for startup/liveness and `/readyz` for readiness via
+  `util/health.py`, since kubelet cannot probe ALTS gRPC), and 3000 (`ui`).
+  `service.yaml` exposes 50051 and 3000 with a NEG annotation for DirectPath
+  and `RequireDualStack` IPv6-first. Changing health endpoints, startup timing,
+  or ports affects rollout readiness and restarts.
 - **Identity.** Workload Identity via the `ksa.yaml` annotation
   (`evalbench@cloud-db-nl2sql.iam.gserviceaccount.com`). A new GCP API call
   needs an IAM role grant on that service account — call it out, since it
   can't be inferred from the diff. Adding new credentials to env, into the
-  image, or as a key mount is a finding;
-  `EVAL_DB_PASSWORD` is already a plaintext manifest value and should not be a
-  precedent.
+  image, or as a key mount is a finding; `EVAL_DB_PASSWORD` is a legacy
+  manifest value and must not be a precedent.
 - **New required env vars** must be added to `evalbench.yaml`, its `-test`
   twin, and the Cloud Run `--set-env-vars` in the Makefile, then documented.
   Code reading a new var without a default breaks the pod at startup.
 - **VPA.** `vertical-autoscale.yaml` runs alongside explicit requests/limits —
   check for conflict when changing resources.
-- Deployment is manual: `make build && make push && make redeploy`. A merged
-  code change is not live until someone runs those. `imagePullPolicy: Always`
-  with the `:latest` tag means `make redeploy` (rollout restart) is what picks
-  up a new image.
 
 ## Cloud Run
 
 `make deploy-corprun`, `create-precompute-job`, `create-recompute-job` — image
-`us-central1-docker.pkg.dev/evalbench-dev/cr-images/eval_server:latest`.
+`us-central1-docker.pkg.dev/evalbench-dev/cr-images/eval_server:latest` (also
+updated by `.ci/release.cloudbuild.yaml`).
 
 - **4 CPU / 8Gi**, versus GKE's 20/80Gi. Work sized for the cluster OOMs here.
 - `--port=3000`, `CLOUD_RUN=True`, `min-instances=1`, `--no-cpu-throttling`,
   internal ingress on `cr-infra-vpc-network`.
 - GCS volume at `/tmp_session_files`; no PVC.
+- **Cloud Run multi-project viewer configs.** Do not hardcode a team GCP
+  project in `viewer/config/*.yaml` where a non-empty `gcp_project_id` overrides
+  `EVAL_GCP_PROJECT_ID` in `util/gcp.py` for downstream deployments.
 - The jobs run `python3 viewer/precompute_trends.py` (and `--clean` for
   recompute). Changing that script's CLI surface or entry point requires
   recreating the jobs — `gcloud run jobs create` is not idempotent and will
   fail against an existing job.
 
-## Cloud Build
+## Cloud Build pipelines (`.ci/*.cloudbuild.yaml`)
 
-`.ci/build.cloudbuild.yaml` (the Build trigger, on push to `main`) is a fuller
-gate than the GitHub Actions workflows:
+Five Cloud Build pipelines gate and ship EvalBench:
 
-1. `uv sync` + proto + `pytest evalbench/test` with `PYTHONPATH=evalbench:.`.
-   This is the only CI job that runs `bigtable_test.py` and `spanner_test.py`.
-   The GitHub Actions workflow skips them with `SKIP_CLOUD_TESTS=true`.
-   This runs at the same time as step 2.
-2. `docker build -f evalbench_service/Dockerfile`, with `:build-cache` as
-   the layer cache.
-3. A **real eval run** inside the built image:
-   `EVAL_CONFIG=datasets/bat/example_run_config.yaml`, `evalbench/run.sh`.
-4. `.ci/verify_build.py` against the shared `eval_results` volume.
+| Pipeline | Role | What breaks it |
+|---|---|---|
+| `.ci/build.cloudbuild.yaml` | Main build & integration gate (push to `main`): `uv sync` + proto + full `pytest evalbench/test` (only CI job running `bigtable_test.py` and `spanner_test.py`), builds `:COMMIT_SHA` with `:build-cache`, runs a real eval with `datasets/bat/example_run_config.yaml`, verifies via `.ci/verify_build.py`. | Breaking `datasets/bat/example_run_config.yaml`, renaming/removing scorer keys it uses, or breaking `.ci/verify_build.py`. |
+| `.ci/harness.cloudbuild.yaml` | Agent harness smoke tests (`agy_cli`, `claude_code`, etc.) against `.ci/run_config.yaml` / `.ci/skills_run_config.yaml`, graded by `.ci/verify_harness.py`. | Breaking CLI invocation, skill install, or trajectory/output format expected by `.ci/verify_harness.py`. |
+| `.ci/nl2sql.cloudbuild.yaml` | NL2SQL presubmit smoke eval (`QueryData` against `.ci/nl2sql_run_config.yaml`), graded by `.ci/verify_nl2sql.py`. | Breaking QueryData or NL2SQL orchestrator/scorer output format. |
+| `.ci/release.cloudbuild.yaml` | Automated weekly release pipeline (#629, #656): resolves `:COMMIT_SHA` built by the Build trigger, smoke-tests over gRPC with `--localhost` + `EVALBENCH_INSECURE=true`, tags `vYYYY.MM.DD.<sha>`, deploys to GKE with automatic rollback (ignoring `Terminating`/`Evicted` pods and scanning startup logs up to `"Server started"`), moves `:latest`, and deploys to Cloud Run. (Manual `make build && make push && make redeploy` still exists for ad-hoc pushes.) | Breaking ALTS vs. `--localhost` smoke tests, health probes (`/healthz`, `/readyz`), rollout readiness, or Cloud Run boot. |
+| `.ci/pypi.cloudbuild.yaml` | Triggered on `vX.Y.Z` tags from `release-please`: verifies tag matches `pyproject.toml` version, stages wheel/sdist to OSS Exit Gate Artifact Registry for PyPI publishing. | Version/tag mismatch, broken wheel/sdist metadata, or unpinned build tooling. |
 
-So breaking `datasets/bat/example_run_config.yaml` or the checks in
-`.ci/verify_build.py` breaks the pipeline even with a green unit suite. Renaming
-or removing a scorer key that config depends on is exactly this failure.
+### Cloud Build and CI operational invariants
+
+- **Step timeout budget and alert status codes (#610, #643).** Keep top-level
+  `timeout` greater than the sum of sequential step timeouts. A Cloud Build step
+  timeout reports `FAILURE` (`status.code=9`), not `TIMEOUT` (`status.code=4`),
+  so alert policies filtering only on `TIMEOUT` miss timed-out steps.
+- **Two-PR migration for trigger config paths (#629).** Never rename or move a
+  `.ci/*.cloudbuild.yaml` trigger target in one PR. Add the new file first,
+  repoint the Cloud Build trigger, and delete the old file in a follow-up PR.
+- **Gate cache pushes and bound verification scripts (#634, #643).** Push
+  `:build-cache` or `:cache` tags only after verification steps pass, and add
+  explicit timeouts to verification scripts so hung checks fail cleanly.
+- **Downstream Cloud Build entrypoint contract.** External CI pipelines invoke
+  the published image with `entrypoint: bash`, `cd /evalbench`, and
+  `python3 evalbench/evalbench.py --experiment_config=/workspace/...`. Preserve
+  direct `evalbench/evalbench.py` execution and absolute config paths.
+- **Viewer CI process cleanup and render coverage (`.github/workflows/viewer.yml`, #643, #770).**
+  Stop the actual `gunicorn` process (not just its `uv` wrapper), and exercise
+  Mesop `on_load` followed by `render` against populated fixture data in
+  `.ci/fixtures/viewer_results/`.
 
 ## What to run during a review
 
-Safe and worth doing:
+Safe and worth doing (when executing locally with Docker/kubectl available):
 
 ```bash
 uv lock --check
@@ -200,5 +270,6 @@ mounts `~/.config/gcloud`), or `make shell` for an interactive poke.
 any server-side `kubectl`. They mutate the shared cluster and the shared
 registry. Describe what would need to run and let the user decide.
 
-If Docker/Podman isn't available on the machine, say the build was not verified
-rather than assuming it's fine — lockfile drift is invisible any other way.
+If Docker/Podman isn't available on the machine (e.g., in a static PR review),
+say the build was not verified rather than assuming it passes — lockfile drift
+is invisible any other way.

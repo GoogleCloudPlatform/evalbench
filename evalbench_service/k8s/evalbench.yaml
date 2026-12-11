@@ -51,6 +51,18 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        # Dedicated GKE worker pools managed by the eval server for
+        # containerized eval cases (`containerization: true` in run configs).
+        - name: EVALBENCH_WORKER_POOLS
+          value: evalbench-worker-pool-1,evalbench-worker-pool-2
+        # Comma-separated modules permitted for `generator_class` and
+        # `connector_class` in client configs. Empty blocks all custom classes.
+        - name: EVALBENCH_CUSTOM_CLASS_MODULES
+          value: ""
         imagePullPolicy: Always
         name: evalbench-eval
         resources:

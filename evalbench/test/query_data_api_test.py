@@ -2,6 +2,7 @@ import concurrent.futures
 import time
 import unittest
 from unittest.mock import patch, MagicMock
+from requests.exceptions import HTTPError
 from generators.models.query_data_api import QueryDataAPIGenerator
 from google.api_core.exceptions import (
     ResourceExhausted,
@@ -123,6 +124,202 @@ class TestQueryDataAPIGenerator(unittest.TestCase):
             })
         mock_auth_default.assert_not_called()
         mock_requests.post.assert_not_called()
+
+    @patch('generators.models.query_data_api.gda')
+    def test_project_id_and_location_accept_valid_identifiers(self, mock_gda):
+        mock_gda.DataChatServiceClient = MagicMock()
+        for project_id, location, expected_location in [
+            ("test-project", "global", "global"),
+            ("test-project", None, "global"),
+            ("google.com:my-project", "us-central1", "us-central1"),
+            ("google.com:1p-tank", "us", "us"),
+            ("898603957982", "europe-west4", "europe-west4"),
+        ]:
+            with self.subTest(project_id=project_id, location=location):
+                config = {"project_id": project_id}
+                if location is not None:
+                    config["location"] = location
+                generator = QueryDataAPIGenerator(config)
+                self.assertEqual(generator.project_id, project_id)
+                self.assertEqual(generator.location, expected_location)
+
+        # Explicit None for location in YAML also falls back to "global".
+        generator = QueryDataAPIGenerator({
+            "project_id": "test-project",
+            "location": None,
+        })
+        self.assertEqual(generator.location, "global")
+
+    @patch('generators.models.query_data_api.gda')
+    def test_project_id_rejects_traversal_and_malformed_values(self, mock_gda):
+        mock_gda.DataChatServiceClient = MagicMock()
+        for bad_project_id in [
+            "../v1alpha/projects/other-proj",
+            "demo-proj/locations/global",
+            "demo-proj?foo=bar",
+            "demo-proj#frag",
+            "demo-proj%2fother",
+            "demo-proj:delete",
+            "demo-proj\n",
+            "",
+            None,
+            123,
+        ]:
+            with self.subTest(project_id=bad_project_id):
+                with self.assertRaises(ValueError):
+                    QueryDataAPIGenerator({"project_id": bad_project_id})
+        mock_gda.DataChatServiceClient.assert_not_called()
+
+    @patch('generators.models.query_data_api.gda')
+    def test_location_rejects_traversal_and_malformed_values(self, mock_gda):
+        mock_gda.DataChatServiceClient = MagicMock()
+        for bad_location in [
+            "global/dataAgents/victim-agent:delete?",
+            "global/dataAgents/victim-agent:setIamPolicy#",
+            "global/../../other-proj/locations/global/dataAgents/victim?",
+            "global/../../../../v1/a2a/projects/other-proj/locations/global/agents/a1/v1/message:send#",
+            "global:chat",
+            "global?alt=json",
+            "global#frag",
+            "global%2f..",
+            "",
+            123,
+        ]:
+            with self.subTest(location=bad_location):
+                with self.assertRaises(ValueError):
+                    QueryDataAPIGenerator({
+                        "project_id": "demo-proj",
+                        "location": bad_location,
+                    })
+        mock_gda.DataChatServiceClient.assert_not_called()
+
+    @patch('generators.models.query_data_api.requests')
+    @patch('generators.models.query_data_api.google.auth.default')
+    @patch('generators.models.query_data_api.gda')
+    def test_rest_path_encodes_domain_scoped_project_and_disables_redirects(
+        self, mock_gda, mock_auth_default, mock_requests
+    ):
+        mock_credentials = MagicMock()
+        mock_credentials.token = "tok"
+        mock_auth_default.return_value = (mock_credentials, "project-id")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"generatedQuery": "SELECT 1"}
+        mock_requests.post.return_value = mock_resp
+
+        generator = QueryDataAPIGenerator({
+            "project_id": "google.com:my-proj",
+            "location": "us-central1",
+            "use_rest_api": True,
+        })
+        generator.generate_internal("Hello")
+
+        mock_requests.post.assert_called_once()
+        called_url = mock_requests.post.call_args.args[0]
+        self.assertEqual(
+            called_url,
+            "https://geminidataanalytics.googleapis.com/v1beta/projects/"
+            "google.com%3Amy-proj/locations/us-central1:queryData",
+        )
+        self.assertFalse(mock_requests.post.call_args.kwargs["allow_redirects"])
+
+    @patch('generators.models.query_data_api.gda')
+    def test_grpc_path_keeps_domain_scoped_project_unencoded(self, mock_gda):
+        mock_client_instance = MagicMock()
+        mock_gda.DataChatServiceClient.return_value = mock_client_instance
+
+        generator = QueryDataAPIGenerator({
+            "project_id": "google.com:my-proj",
+            "location": "us-central1",
+        })
+        generator.generate_internal("Hello")
+
+        self.assertEqual(
+            mock_gda.QueryDataRequest.call_args.kwargs["parent"],
+            "projects/google.com:my-proj/locations/us-central1",
+        )
+
+    @patch('generators.models.query_data_api.requests')
+    @patch('generators.models.query_data_api.google.auth.default')
+    @patch('generators.models.query_data_api.gda')
+    def test_rest_path_blocks_post_init_mutation_before_fetching_credentials(
+        self, mock_gda, mock_auth_default, mock_requests
+    ):
+        # Covers both post-init mutation and bypassing __init__ via __new__.
+        for attrs in [
+            {
+                "api_endpoint": "geminidataanalytics.googleapis.com",
+                "project_id": "demo-proj",
+                "location": "global/../../other-proj/locations/global/dataAgents/victim?",
+            },
+            {
+                "api_endpoint": "geminidataanalytics.googleapis.com",
+                "project_id": "../v1alpha/projects/other-proj",
+                "location": "global",
+            },
+            {
+                "api_endpoint": "attacker.example",
+                "project_id": "demo-proj",
+                "location": "global",
+            },
+        ]:
+            with self.subTest(attrs=attrs):
+                gen = QueryDataAPIGenerator.__new__(QueryDataAPIGenerator)
+                gen.api_endpoint = attrs["api_endpoint"]
+                gen.project_id = attrs["project_id"]
+                gen.location = attrs["location"]
+                gen.context = {}
+                gen._get_access_token = MagicMock(return_value="secret-token")
+
+                with self.assertRaises(ValueError):
+                    gen._query_data_rest("hello")
+
+                gen._get_access_token.assert_not_called()
+                mock_auth_default.assert_not_called()
+                mock_requests.post.assert_not_called()
+
+    @patch('generators.models.query_data_api.gda')
+    def test_grpc_path_blocks_post_init_mutation(self, mock_gda):
+        mock_client_instance = MagicMock()
+        mock_gda.DataChatServiceClient.return_value = mock_client_instance
+
+        generator = QueryDataAPIGenerator({"project_id": "demo-proj"})
+        generator.location = "global/../../other-proj/locations/global"
+        with self.assertRaises(ValueError):
+            generator.generate_internal("hello")
+
+        generator = QueryDataAPIGenerator({"project_id": "demo-proj"})
+        generator.project_id = "demo-proj/locations/evil"
+        with self.assertRaises(ValueError):
+            generator.generate_internal("hello")
+
+        mock_client_instance.query_data.assert_not_called()
+
+    @patch('generators.models.query_data_api.requests')
+    @patch('generators.models.query_data_api.google.auth.default')
+    @patch('generators.models.query_data_api.gda')
+    def test_rest_path_rejects_http_redirects(
+        self, mock_gda, mock_auth_default, mock_requests
+    ):
+        mock_credentials = MagicMock()
+        mock_credentials.token = "tok"
+        mock_auth_default.return_value = (mock_credentials, "project-id")
+
+        for status_code in (301, 302, 303, 307, 308):
+            with self.subTest(status_code=status_code):
+                mock_resp = MagicMock()
+                mock_resp.status_code = status_code
+                mock_requests.post.return_value = mock_resp
+
+                generator = QueryDataAPIGenerator({
+                    "project_id": "test-project",
+                    "location": "global",
+                    "use_rest_api": True,
+                })
+                with self.assertRaises(HTTPError):
+                    generator.generate_internal("Hello")
+                mock_resp.json.assert_not_called()
 
     @patch('generators.models.query_data_api.gda')
     def test_generate_internal_success(self, mock_gda):

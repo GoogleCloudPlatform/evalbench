@@ -135,6 +135,8 @@ All of these require a `model_config` pointing at the LLM that performs the eval
 
 `goal_completion` also reads the optional `success_criteria` field of a scenario. If the field is set, the judge grades each criterion. If the field is not set, the judge splits `conversation_plan` into sub-goals. The simulated user does not see this field. See [Example: with and without `success_criteria`](/docs/configs/agentic-dataset-config.md#example-with-and-without-success_criteria).
 
+With `num_trials` above 1, a trial passes if its `goal_completion` score is at or above `pass_threshold` (default 100). See [Stats across trials](/docs/agentic-evals.md#stats-across-trials).
+
 ---
 
 ## Skills scorers
@@ -159,6 +161,8 @@ For evaluating agent skill packages rather than tool calls.
 |---|---|---|
 | `model_config` | *required* | Path to the model config for the judging LLM. |
 | `skills_dir` | sandbox paths | Directory to resolve `<skill_name>/SKILL.md` from. Falls back to sandbox paths when unset. |
+
+For sandbox safety, `SKILL.md` must be a regular, single-link UTF-8 file (≤ 256 KiB) with no symlinks inside the skill root. If a harness symlinks local skills into `fake_home` (for example `gemini_cli` `action: link`), set `skills_dir` or copy/install the skill instead.
 
 ---
 

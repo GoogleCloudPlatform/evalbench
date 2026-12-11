@@ -17,6 +17,7 @@ from .noop_agent import NoopAgentGenerator
 from .agent_runtime import AgentRuntimeGenerator
 from util.class_loader import load_custom_class
 from util.config import load_yaml_config
+from util.context import rpc_id_var
 
 # Backward compatibility alias
 _load_custom_class = load_custom_class
@@ -24,7 +25,8 @@ _load_custom_class = load_custom_class
 
 def _get_grpc_proxy(config):
     from .grpc_proxy import GrpcProxyModel
-    return GrpcProxyModel(config)
+    # The session ID comes from the RPC context, not from the model config.
+    return GrpcProxyModel(config, session_id=rpc_id_var.get(None))
 
 
 def _get_agent_grpc_proxy(config):

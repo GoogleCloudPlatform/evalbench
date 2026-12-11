@@ -20,15 +20,30 @@ from evaluator import get_orchestrator, get_streaming_orchestrator
 import reporting.report as report
 from reporting import get_reporters
 import reporting.analyzer as analyzer
-from util.config import update_google3_relative_paths, set_session_configs, config_to_df
+import reporting.runstats as runstats
+from util.config import (
+    allow_yaml_env_var,
+    is_session_resource_path,
+    update_google3_relative_paths,
+    set_session_configs,
+    config_to_df,
+    redact_secrets,
+)
 from util.config import with_agent_version
+from util import class_loader
 from util import get_SessionManager
 from util.scriptrunner import run_script
 import sys
 from util.sessionmgr import SESSION_RESOURCES_PATH
-from util.eval_executor import get_eval_executor
+from util.eval_executor import get_container_eval_executor, get_eval_executor
+from container.cancellation import new_rpc_token
+from container.config import (
+    containerization_requested,
+    is_containerization_allowed,
+    reject_server_owned_settings,
+)
 from util.sessionmgr import validate_session_id
-from dataset.dataset import load_dataset_from_json
+from dataset.dataset import load_dataset_from_json, server_env_names
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
 # eval_agent_pb2). Ensure evalproto is in sys.path so stubs resolve cleanly.
@@ -123,8 +138,50 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
                 "Missing or invalid client-rpc-id metadata",
             )
         rpc_id_var.set(client_rpc_id)
+        allow_yaml_env_var.set(False)
         SESSIONMANAGER.create_session(client_rpc_id)
         return await continuation(handler_call_details)
+
+
+_YAML_CONFIG_KEYS = frozenset({
+    "model_config",
+    "simulated_user_model_config",
+    "vuser_model_config",
+    "tools_generator_config",
+    "database_configs",
+    "endpoints_config",
+    "exceptions_config",
+})
+
+
+def _referenced_yaml_paths(config) -> set[str]:
+    """Collects resource paths referenced by keys loaded as YAML configs."""
+    paths: set[str] = set()
+    if isinstance(config, dict):
+        for key, value in config.items():
+            if key in _YAML_CONFIG_KEYS:
+                if isinstance(value, str):
+                    paths.add(value)
+                elif isinstance(value, list):
+                    paths.update(item for item in value if isinstance(item, str))
+            else:
+                paths.update(_referenced_yaml_paths(value))
+    elif isinstance(config, list):
+        for item in config:
+            paths.update(_referenced_yaml_paths(item))
+    return paths
+
+
+def _load_client_dataset(dataset_config_json, config) -> dict:
+    """Loads the dataset of a session. The dataset comes from the client.
+
+    A ${VAR} placeholder in it can read only the variables from
+    server_env_names(). This does not depend on the command that starts the
+    server.
+    """
+    return load_dataset_from_json(
+        dataset_config_json, config, allowed_env_names=server_env_names()
+    )
 
 
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
@@ -133,6 +190,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     def __init__(self) -> None:
         super().__init__()
         logging.info("EvalBench v1.0.0")
+        # The configs of a session come from the client.
+        class_loader.restrict_custom_classes()
 
     async def Ping(
         self,
@@ -160,24 +219,73 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         context,
     ) -> eval_response_pb2.EvalResponse:
         resource_map = {r.address: r.address for r in request.resources}
-        experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
+        try:
+            experiment_config = yaml.safe_load(
+                request.yaml_config.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as e:
+            logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        try:
+            # A run config that is sent here may only set run settings.
+            reject_server_owned_settings(experiment_config)
+        except ValueError as e:
+            logging.warning(f"EvalConfig rejected the run config: {e}")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        session_id = rpc_id_var.get()
+        session_dir = os.path.normpath(
+            os.path.join(SESSION_RESOURCES_PATH, session_id)
+        )
+        referenced_yaml = {
+            os.path.normpath(path)
+            if os.path.isabs(path)
+            else os.path.normpath(os.path.join(session_dir, path))
+            for path in _referenced_yaml_paths(experiment_config)
+        }
         update_google3_relative_paths(
-            experiment_config, rpc_id_var.get(), resource_map)
+            experiment_config, session_id, resource_map)
+        validated_yaml_paths: set[str] = set()
         for resource in request.resources:
-            if resource.address.endswith(".yaml"):
-                yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
+            resource_path = os.path.normpath(
+                os.path.join(session_dir, resource.address)
+            )
+            if (
+                resource.address.lower().endswith((".yaml", ".yml"))
+                or resource_path in referenced_yaml
+            ):
+                try:
+                    yaml_config = yaml.safe_load(
+                        resource.content.decode("utf-8"))
+                except (UnicodeDecodeError, yaml.YAMLError) as e:
+                    logging.warning(
+                        f"EvalConfig rejected invalid YAML resource "
+                        f"{resource.address!r}: {e}")
+                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                validated_yaml_paths.add(resource_path)
                 update_google3_relative_paths(
-                    yaml_config, rpc_id_var.get(), resource_map)
+                    yaml_config, session_id, resource_map)
                 resource.content = yaml.dump(yaml_config).encode("utf-8")
-        session = SESSIONMANAGER.get_session(rpc_id_var.get())
+        for ref_path in referenced_yaml - validated_yaml_paths:
+            if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
+                try:
+                    with open(ref_path, encoding="utf-8") as conf_data:
+                        yaml.safe_load(conf_data)
+                except (UnicodeDecodeError, yaml.YAMLError) as e:
+                    logging.warning(
+                        f"EvalConfig rejected invalid YAML resource "
+                        f"{ref_path!r}: {e}")
+                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        session = SESSIONMANAGER.get_session(session_id)
         try:
             SESSIONMANAGER.write_resource_files(
-                rpc_id_var.get(), request.resources)
+                session_id, request.resources)
         except ValueError as e:
             logging.warning(f"EvalConfig rejected resources: {e}")
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        set_session_configs(session, experiment_config)
-        session_id = rpc_id_var.get()
+        try:
+            set_session_configs(session, experiment_config, expand_env=False)
+        except (UnicodeDecodeError, yaml.YAMLError) as e:
+            logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
     async def ListEvalInputs(
@@ -191,7 +299,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # dataset_config is optional: some orchestrators drive their work from
         # the run config itself, in which case load_dataset_from_json returns {}.
         dataset_config_json = experiment_config.get("dataset_config")
-        dataset = load_dataset_from_json(
+        dataset = _load_client_dataset(
             dataset_config_json, experiment_config)
         for _, eval_inputs in dataset.items():
             for eval_input in eval_inputs:
@@ -203,6 +311,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         request_iterator: AsyncIterator[eval_request_pb2.EvalInputRequest],
         context: grpc.ServicerContext,
     ) -> eval_response_pb2.EvalResponse:
+        # Set when the caller goes away. The evaluation started below inherits
+        # it through its context, and a containerized run stops its cases.
+        rpc_cancelled = new_rpc_token()
         try:
             session_id = rpc_id_var.get()
             session = SESSIONMANAGER.get_session(session_id)
@@ -216,6 +327,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             config["session_id"] = session_id
             session_dir = os.path.join(SESSION_RESOURCES_PATH, session_id)
 
+            streaming_eval = session.get(
+                "streaming_eval", False) if session else False
+            containerized = (
+                not streaming_eval
+                and config.get("orchestrator") in ("geminicli", "agent")
+                and containerization_requested(config)
+                and is_containerization_allowed()
+            )
+            executor = (
+                get_container_eval_executor()
+                if containerized
+                else get_eval_executor()
+            )
+
             set_up_script = config.get("set_up_script")
             if set_up_script:
                 if os.path.exists(set_up_script):
@@ -225,10 +350,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
-
-            streaming_eval = session.get(
-                "streaming_eval", False) if session else False
-            executor = get_eval_executor()
 
             if streaming_eval:
                 evaluator = get_streaming_orchestrator(
@@ -280,6 +401,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 config,
                 with_agent_version(model_config, evaluator),
                 db_configs,
+                getattr(evaluator, "expected_trials", None),
             )
 
             logging.info(
@@ -301,7 +423,42 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     logging.error(
                         f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
 
+            # A containerized case that produced no result has a row in the
+            # results but no scores, so the summary does not show it. The
+            # results of the other cases are stored, and the run still counts
+            # as failed, as it does on the command line.
+            incomplete_reason = getattr(evaluator, "incomplete_reason", None)
+            if containerized and incomplete_reason:
+                logging.error(
+                    f"Eval: job {job_id} is incomplete. {incomplete_reason}")
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(
+                    f"Job {job_id} is incomplete. {incomplete_reason}")
+                return eval_response_pb2.EvalResponse(session_id=session_id)
+
             return eval_response_pb2.EvalResponse(response=response, session_id=session_id)
+
+        except asyncio.CancelledError:
+            # grpc.aio cancels this coroutine when the caller cancels the RPC,
+            # its deadline passes, its connection goes away, or the server
+            # shuts down. The evaluation thread cannot be interrupted, but
+            # its case containers can: stop them, so that they do not spend
+            # tokens on results nobody will collect.
+            #
+            # A done callback is not enough for this. With grpcio 1.80,
+            # `context.cancelled()` is False in it when the caller cancels,
+            # its deadline passes or its connection goes away.
+            rpc_cancelled.set()
+            logging.warning(
+                f"Eval RPC for session {rpc_id_var.get()} was cancelled "
+                f"before it finished.")
+            raise
+
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning(f"Eval rejected a custom class: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")
@@ -365,7 +522,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         config["grpc_in_queues"] = in_queue
         config["grpc_out_queue"] = out_queue
-        logging.info(f"CONFIG: {config}")
+        logging.info(f"CONFIG: {redact_secrets(config)}")
         generator = model_config.get("generator")
 
         if generator != "grpc_proxy":
@@ -380,7 +537,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # Load dataset and instantiate the Orchestrator. dataset_config is
         # optional (datasetless orchestrators drive from the run config).
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = load_dataset_from_json(dataset_config_json, config)
+        dataset_dict = _load_client_dataset(dataset_config_json, config)
 
         dataset = []
         for _, item_list in dataset_dict.items():
@@ -566,7 +723,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         # Load dataset and instantiate orchestrator
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = load_dataset_from_json(dataset_config_json, config)
+        dataset_dict = _load_client_dataset(dataset_config_json, config)
 
         dataset = []
         for _, item_list in dataset_dict.items():
@@ -618,6 +775,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     config,
                     with_agent_version(model_config, orchestrator),
                     db_configs,
+                    getattr(orchestrator, "expected_trials", None),
                 )
                 return job_id, summary
 
@@ -747,7 +905,8 @@ def _summary_count(value) -> float | int:
 
 
 def _process_results(
-    reporters, job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf, config, model_config, db_configs
+    reporters, job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf, config, model_config, db_configs,
+    expected_trials=None,
 ):
     config_df = config_to_df(
         job_id,
@@ -776,6 +935,11 @@ def _process_results(
     scores_df, summary_scores_df = analyzer.analyze_result(
         scores, config, num_prompts=num_prompts, num_trials=num_trials
     )
+    run_stats_df = runstats.compute_run_stats(
+        scores_df, config, job_id, run_time, expected_trials)
+    if run_stats_df is not None:
+        summary_scores_df = runstats.add_suite_stats(
+            summary_scores_df, scores_df, run_stats_df, config)
     summary_scores_df["job_id"] = job_id
     summary_scores_df["run_time"] = run_time
 
@@ -785,6 +949,8 @@ def _process_results(
         reporter.store(results_df, report.STORETYPE.EVALS)
         reporter.store(scores_df, report.STORETYPE.SCORES)
         reporter.store(summary_scores_df, report.STORETYPE.SUMMARY)
+        if run_stats_df is not None:
+            reporter.store_run_stats(run_stats_df)
 
     # k8s emptyDir /tmp does not auto cleanup, so we explicitly delete
     pathlib.Path(results_tf).unlink()
