@@ -45,6 +45,9 @@ These settings are **required only** for the `agent_runtime` generator, which co
 - **Prompt Customization:** Use `base_prompt` to provide initial context or instructions to the model if needed; otherwise, it can remain empty.
 - **Token Limits:** Adjust `max_tokens` based on the complexity and expected length of responses. A higher token limit allows for more detailed output but may also increase computational costs.
 - **Rate Limiting & Retries:** The `execs_per_minute` and `max_attempts` keys help control the query generation process, ensuring that you can stay below project quota limits.
+- **Custom generator class:** `generator_class` names a Python class (`module:ClassName`) that EvalBench loads in place of a built-in generator.
+  - On the eval server and in a case container, the config comes from a client. There, EvalBench loads a custom class only from the modules in `EVALBENCH_CUSTOM_CLASS_MODULES` (comma-separated). A module in the list also permits its submodules. The default is empty, so these processes load no custom class.
+  - A containerized run (`containerization: true`) does not accept `generator_class` for the agent model config.
 
 
 ## Example Configurations

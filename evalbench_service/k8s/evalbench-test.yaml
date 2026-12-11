@@ -51,6 +51,10 @@ spec:
         # are injected into the pod.
         - name: EVALBENCH_SERVER_CONTAINER
           value: evalbench-test-eval
+        # Comma-separated modules permitted for `generator_class` and
+        # `connector_class` in client configs. Empty blocks all custom classes.
+        - name: EVALBENCH_CUSTOM_CLASS_MODULES
+          value: ""
         imagePullPolicy: Always
         name: evalbench-test-eval
         # go/gke-shipshape
