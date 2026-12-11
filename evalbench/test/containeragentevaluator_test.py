@@ -906,10 +906,11 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 # saturated, only 2 tasks have entered the shared executor;
                 # measuring before releasing slots avoids ThreadPoolExecutor's
                 # brief handoff race between release_slot() and worker
-                # _idle_semaphore.release().
-                threads_while_saturated = len(
-                    _get_dispatch_executor()._threads
-                )
+                # _idle_semaphore.release(). Acquire _shutdown_lock so we wait
+                # for submit() to finish `_threads.add(t)` after `t.start()`.
+                executor = _get_dispatch_executor()
+                with executor._shutdown_lock:
+                    threads_while_saturated = len(executor._threads)
             finally:
                 release_gate.set()
                 for t in threads:
