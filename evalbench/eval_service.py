@@ -77,6 +77,21 @@ class EmptyEvalResultError(Exception):
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
 
 
+class ReportingError(RuntimeError):
+    """Raised when one or more reporters fail and fail_on_reporting_errors is True.
+
+    Translated to terminal gRPC INTERNAL so downstream clients do not treat
+    post-eval reporting failures as retriable UNKNOWN errors.
+    """
+
+
+class ReportingConfigError(ReportingError):
+    """Raised when the `reporting` section of a run config is malformed.
+
+    Translated to terminal gRPC INVALID_ARGUMENT.
+    """
+
+
 def _abort_handler(
     handler: Optional[grpc.RpcMethodHandler],
     code: grpc.StatusCode,
@@ -381,18 +396,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 await executor.run(ctx.run, evaluator.evaluate, dataset)
 
             job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = evaluator.process()
-            # Fallback to empty dict if reporting is present but null in YAML
-            reporters = get_reporters(
-                config.get("reporting") or {}, job_id, run_time
-            )
 
-            # Offload blocking results processing to a thread pool
+            # Offload blocking results processing and reporter setup to a thread pool
             logging.info("Offloading results processing to thread pool...")
             ctx = contextvars.copy_context()
             summary = await executor.run(
                 ctx.run,
                 _process_results,
-                reporters,
+                None,
                 job_id,
                 run_time,
                 results_tf,
@@ -402,6 +413,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 with_agent_version(model_config, evaluator),
                 db_configs,
                 getattr(evaluator, "expected_trials", None),
+                _should_fail_on_reporting_errors(
+                    config,
+                    has_summary=bool(config.get("summary_in_response")),
+                ),
             )
 
             logging.info(
@@ -463,6 +478,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except ReportingConfigError as e:
+            logging.warning(f"Eval rejected invalid reporting config: {e}")
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except ReportingError as e:
+            logging.error(f"Eval reporting failed: {e}")
+            context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
@@ -626,25 +653,38 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             # Process final scoring and reporting
             job_id, run_time, results_tf, scores_tf = orchestrator.process()
-            reporters = get_reporters(config.get(
-                "reporting") or {}, job_id, run_time)
 
             logging.info(
                 "Offloading interactive results processing to thread pool...")
 
-            summary = await executor.run(
-                ctx.run,
-                _process_results,
-                reporters,
-                job_id,
-                run_time,
-                results_tf,
-                scores_tf,
-                None,  # Added None for multi_trial_scores_tf
-                config,
-                with_agent_version(model_config, orchestrator),
-                db_configs,
-            )
+            try:
+                summary = await executor.run(
+                    ctx.run,
+                    _process_results,
+                    None,
+                    job_id,
+                    run_time,
+                    results_tf,
+                    scores_tf,
+                    None,  # Added None for multi_trial_scores_tf
+                    config,
+                    with_agent_version(model_config, orchestrator),
+                    db_configs,
+                    None,
+                    _should_fail_on_reporting_errors(config, has_summary=True),
+                )
+            except ReportingConfigError as e:
+                logging.warning(
+                    "Interact rejected invalid reporting config: %s", e
+                )
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return
+            except ReportingError as e:
+                logging.error("Interact reporting failed: %s", e)
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(str(e))
+                return
             logging.info(
                 f"Finished Interactive Job ID {job_id}. Summary: {summary}")
 
@@ -739,6 +779,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = get_eval_executor()
         ctx = contextvars.copy_context()
 
+        read_task = None
         try:
             def _cleanup_on_drop(ctx):
                 if session_id in AGENT_GRPC_PROXY_QUEUES:
@@ -759,14 +800,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     scores_tf,
                     multi_trial_scores_tf,
                 ) = orchestrator.process()
-                reporters = get_reporters(
-                    config.get("reporting") or {}, job_id, run_time
-                )
                 logging.info("Processing agent evaluation results...")
                 summary = await executor.run(
                     ctx.run,
                     _process_results,
-                    reporters,
+                    None,
                     job_id,
                     run_time,
                     results_tf,
@@ -776,6 +814,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     with_agent_version(model_config, orchestrator),
                     db_configs,
                     getattr(orchestrator, "expected_trials", None),
+                    _should_fail_on_reporting_errors(config, has_summary=True),
                 )
                 return job_id, summary
 
@@ -814,6 +853,19 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except ReportingConfigError as e:
+                        logging.warning(
+                            "AgentInteract rejected invalid reporting config: %s",
+                            e,
+                        )
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except ReportingError as e:
+                        logging.error("AgentInteract reporting failed: %s", e)
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details(str(e))
+                        return
                     except Exception as e:
                         logging.error(
                             "Agent Evaluator & Reporting task failed: %s",
@@ -887,6 +939,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 yield final_msg
 
         finally:
+            if read_task is not None and not read_task.done():
+                read_task.cancel()
             AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
             logging.info(
                 "Cleaned up agent proxy queues for session %s",
@@ -904,30 +958,150 @@ def _summary_count(value) -> float | int:
     return int(count) if count.is_integer() else round(count, 2)
 
 
-def _process_results(
-    reporters, job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf, config, model_config, db_configs,
-    expected_trials=None,
-):
-    config_df = config_to_df(
-        job_id,
-        run_time,
-        config,
-        model_config,
-        db_configs,
-    )
-    results = load_json(results_tf)
-    results_df = report.get_dataframe(results)
-    if results_df.empty:
-        raise EmptyEvalResultError(
-            "No matching evals were produced for this run. Check that the dataset, "
-            "dialect filters, and database configuration line up."
+def _should_fail_on_reporting_errors(config, *, has_summary: bool) -> bool:
+    """Returns whether reporting errors should fail the gRPC RPC.
+
+    Defaults to True across Eval, Interact, and AgentInteract (matching
+    evalbench.py) so callers never receive OK with missing reporting outputs.
+    Callers that receive a summary payload can opt into best-effort reporting
+    (OK + summary["reporting_errors"]) with `ignore_reporting_errors: true`.
+    """
+    if config.get("ignore_reporting_errors"):
+        if has_summary:
+            return False
+        logging.warning(
+            "ignore_reporting_errors requires summary_in_response=true on "
+            "Eval(); reporting errors will still fail this RPC."
         )
-    report.quick_summary(results_df)
-    scores = load_json(scores_tf)
-    if multi_trial_scores_tf:
-        multi_trial_scores = load_json(multi_trial_scores_tf)
-        if multi_trial_scores:
-            scores.extend(multi_trial_scores)
+    return True
+
+
+def _build_reporters(
+    reporting_config, job_id, run_time
+) -> tuple[list, list[dict[str, str]]]:
+    """Constructs each configured reporter with per-reporter error isolation."""
+    reporters = []
+    errors: list[dict[str, str]] = []
+    if reporting_config is None:
+        return reporters, errors
+    if not isinstance(reporting_config, dict):
+        msg = (
+            "Invalid 'reporting' config: expected a mapping, got "
+            f"{type(reporting_config).__name__}"
+        )
+        logging.error(msg)
+        errors.append({
+            "reporter": "reporting",
+            "stage": "config",
+            "error": msg,
+        })
+        return reporters, errors
+    for key, cfg in reporting_config.items():
+        try:
+            reporters.extend(get_reporters({key: cfg}, job_id, run_time))
+        except Exception as exc:
+            logging.exception(
+                "Reporter %s failed to initialize: %s",
+                key,
+                exc,
+            )
+            errors.append({
+                "reporter": str(key),
+                "stage": "init",
+                "error": str(exc),
+            })
+    return reporters, errors
+
+
+def _store_reports(
+    reporters, config_df, results_df, scores_df, summary_scores_df,
+    run_stats_df=None,
+) -> list[dict[str, str]]:
+    """Writes evaluation outputs to each configured reporter.
+
+    Isolates failures per reporter and per table/stage so an error on one table
+    (e.g. an unshrinkable row in EVALS) or one reporter does not prevent other
+    tables or reporters from flushing their outputs.
+
+    Returns:
+      A list of {"reporter": <class_name>, "stage": <table_name>,
+      "error": <message>} dicts for any failed writes.
+    """
+    writes = [
+        ("configs", lambda r: r.store(config_df, report.STORETYPE.CONFIGS)),
+        ("evals", lambda r: r.store(results_df, report.STORETYPE.EVALS)),
+        ("scores", lambda r: r.store(scores_df, report.STORETYPE.SCORES)),
+        ("summary", lambda r: r.store(summary_scores_df, report.STORETYPE.SUMMARY)),
+    ]
+    if run_stats_df is not None:
+        writes.append(("run_stats", lambda r: r.store_run_stats(run_stats_df)))
+
+    errors: list[dict[str, str]] = []
+    for reporter in reporters:
+        name = type(reporter).__name__
+        for stage, write_fn in writes:
+            try:
+                write_fn(reporter)
+            except Exception as exc:
+                logging.exception(
+                    "Reporter %s failed while storing %s: %s",
+                    name,
+                    stage,
+                    exc,
+                )
+                errors.append({
+                    "reporter": name,
+                    "stage": stage,
+                    "error": str(exc),
+                })
+    return errors
+
+
+def _process_results(
+    reporters,
+    job_id,
+    run_time,
+    results_tf,
+    scores_tf,
+    multi_trial_scores_tf,
+    config,
+    model_config,
+    db_configs,
+    expected_trials=None,
+    fail_on_reporting_errors=True,
+):
+    try:
+        config_df = config_to_df(
+            job_id,
+            run_time,
+            config,
+            model_config,
+            db_configs,
+        )
+        results = load_json(results_tf)
+        results_df = report.get_dataframe(results)
+        if results_df.empty:
+            raise EmptyEvalResultError(
+                "No matching evals were produced for this run. Check that the dataset, "
+                "dialect filters, and database configuration line up."
+            )
+        report.quick_summary(results_df)
+        scores = load_json(scores_tf)
+        if multi_trial_scores_tf:
+            multi_trial_scores = load_json(multi_trial_scores_tf)
+            if multi_trial_scores:
+                scores.extend(multi_trial_scores)
+    finally:
+        # k8s emptyDir /tmp does not auto cleanup, so always unlink temp files.
+        for temp_path in (results_tf, scores_tf, multi_trial_scores_tf):
+            if not temp_path:
+                continue
+            try:
+                pathlib.Path(temp_path).unlink(missing_ok=True)
+            except OSError as exc:
+                logging.warning(
+                    "Failed to unlink temp file %s: %s", temp_path, exc
+                )
 
     num_prompts = len(set(r.get("prompt_id")
                       for r in results if r.get("prompt_id")))
@@ -943,20 +1117,34 @@ def _process_results(
     summary_scores_df["job_id"] = job_id
     summary_scores_df["run_time"] = run_time
 
-    # Store the reports in specified outputs
-    for reporter in reporters:
-        reporter.store(config_df, report.STORETYPE.CONFIGS)
-        reporter.store(results_df, report.STORETYPE.EVALS)
-        reporter.store(scores_df, report.STORETYPE.SCORES)
-        reporter.store(summary_scores_df, report.STORETYPE.SUMMARY)
-        if run_stats_df is not None:
-            reporter.store_run_stats(run_stats_df)
+    if reporters is None:
+        reporters, reporting_errors = _build_reporters(
+            config.get("reporting"), job_id, run_time
+        )
+    else:
+        reporting_errors = []
 
-    # k8s emptyDir /tmp does not auto cleanup, so we explicitly delete
-    pathlib.Path(results_tf).unlink()
-    pathlib.Path(scores_tf).unlink()
-    if multi_trial_scores_tf:
-        pathlib.Path(multi_trial_scores_tf).unlink()
+    # Store the reports in specified outputs, isolating per-reporter failures
+    # so healthy reporters still flush even if another reporter fails.
+    reporting_errors.extend(
+        _store_reports(
+            reporters,
+            config_df,
+            results_df,
+            scores_df,
+            summary_scores_df,
+            run_stats_df,
+        )
+    )
+
+    if fail_on_reporting_errors and reporting_errors:
+        if all(err.get("stage") == "config" for err in reporting_errors):
+            raise ReportingConfigError(
+                f"Invalid reporting config for job {job_id}: {reporting_errors}"
+            )
+        raise ReportingError(
+            f"Reporting failed for job {job_id}: {reporting_errors}"
+        )
 
     # Build summary dict from summary_scores_df
     summary = {"total": 0, "scores": {}}
@@ -975,5 +1163,8 @@ def _process_results(
                 "p50": round(latencies.quantile(0.5), 2),
                 "p90": round(latencies.quantile(0.9), 2),
             }
+
+    if reporting_errors:
+        summary["reporting_errors"] = reporting_errors
 
     return summary
