@@ -30,6 +30,7 @@ from util.config import (
     redact_secrets,
 )
 from util.config import with_agent_version
+from util import class_loader
 from util import get_SessionManager
 from util.scriptrunner import run_script
 import sys
@@ -189,6 +190,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     def __init__(self) -> None:
         super().__init__()
         logging.info("EvalBench v1.0.0")
+        # The configs of a session come from the client.
+        class_loader.restrict_custom_classes()
 
     async def Ping(
         self,
@@ -450,6 +453,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 f"Eval RPC for session {rpc_id_var.get()} was cancelled "
                 f"before it finished.")
             raise
+
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning(f"Eval rejected a custom class: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")

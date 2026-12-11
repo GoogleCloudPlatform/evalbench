@@ -12,6 +12,7 @@ from dataset.evalinput import EvalInputRequest
 from evaluator.db_manager import build_db_queue
 from evaluator.evaluator import Evaluator
 from evaluator.orchestrator import Orchestrator
+from util.class_loader import CustomClassNotPermittedError
 
 
 class StreamingOrchestrator(Orchestrator):
@@ -114,6 +115,8 @@ class StreamingOrchestrator(Orchestrator):
             db_queue, prompt_gen, model_gen = self._get_or_create_resources(
                 db_key, queue_key, dialect, database, query_type, db_config
             )
+        except CustomClassNotPermittedError:
+            raise
         except Exception as e:
             logging.error(
                 f"Could not initialize resources for {database} on {dialect}: {e}"
