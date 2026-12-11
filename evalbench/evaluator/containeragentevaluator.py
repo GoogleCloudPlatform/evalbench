@@ -142,6 +142,12 @@ class ContainerAgentEvaluator:
                 "Containerized agent evaluation requires `model_config` to be "
                 "a path to a model YAML")
         model_config = load_yaml_config(model_config_path) or {}
+        if model_config.get("generator_class"):
+            # get_generator uses `generator_class` and ignores `generator`.
+            raise ValueError(
+                "Containerized eval execution does not support "
+                f"`generator_class`, but {model_config_path} sets it."
+            )
         generator = model_config.get("generator")
         if generator not in SUPPORTED_GENERATORS:
             raise ValueError(
