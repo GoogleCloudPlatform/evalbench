@@ -251,21 +251,26 @@ def compute_run_stats(
     scenario id. Without it, the stats count only the trials that have result
     rows.
 
+    An agent run with planned trials still has stats if no trial was scored.
     Returns None for a run with one trial and for a run that is not an agent
     run.
     """
-    df, metrics = _trial_rows(scores_df, config)
-    if df is None:
+    if config.get("orchestrator") not in AGENT_ORCHESTRATORS:
         return None
-    scorers = config.get("scorers") or {}
+    df, metrics = _trial_rows(scores_df, config)
     expected = expected_trials or {}
-    rows = [
-        _scenario_stats(
-            scenario_id, scenario_df, metrics, scorers,
-            expected.get(scenario_id, 0))
-        for scenario_id, scenario_df in df.groupby("prompt_id", sort=False)
-    ]
-    # A scenario with no result rows lost all its trials.
+    if df is None and not expected:
+        return None
+    rows = []
+    if df is not None:
+        scorers = config.get("scorers") or {}
+        rows = [
+            _scenario_stats(
+                scenario_id, scenario_df, metrics, scorers,
+                expected.get(scenario_id, 0))
+            for scenario_id, scenario_df in df.groupby("prompt_id", sort=False)
+        ]
+    # A scenario with no score rows lost all its scores.
     with_rows = {row["scenario_id"] for row in rows}
     rows += [
         _missing_scenario_stats(scenario_id, count)
