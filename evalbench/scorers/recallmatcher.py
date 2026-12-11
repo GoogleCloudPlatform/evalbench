@@ -78,19 +78,12 @@ class RecallMatcher(Comparator):
             generated_results_set)
         correct_predictions = len(common_results_set)
 
-        if golden_results == generated_results:
+        if golden_results_set == generated_results_set:
             precision = 1
             recall = 1
         else:
-            # Calculate precision and recall
-            recall = (
-                correct_predictions /
-                len(generated_results) if generated_results else 0
-            )
-            precision = (
-                correct_predictions /
-                len(golden_results) if golden_results else 0
-            )
+            recall = correct_predictions / dedup_generated_size if dedup_generated_size else 0
+            precision = correct_predictions / dedup_golden_size if dedup_golden_size else 0
 
         full_result = {
             "precision": precision,
