@@ -2,17 +2,84 @@ import datetime
 import json
 import os
 import pathlib
+import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+import uuid
+
+import grpc
+import yaml
 
 from eval_service import (
     EmptyEvalResultError,
+    EvalServicer,
+    ReportingConfigError,
+    ReportingError,
+    SessionManagerInterceptor,
     _build_reporters,
     _process_results,
     _should_fail_on_reporting_errors,
 )
+from evalproto import (
+    eval_config_pb2,
+    eval_connect_pb2,
+    eval_service_pb2_grpc,
+)
 from reporting.report import STORETYPE
+from util import get_SessionManager
+
+
+def _write_json_tempfile(payload) -> str:
+    fd, path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    return path
+
+
+def _basic_tempfiles() -> tuple[str, str]:
+    results_tf = _write_json_tempfile([
+        {
+            "id": "scenario-1",
+            "prompt_id": "scenario-1",
+            "generated_sql": "",
+            "generated_error": None,
+        }
+    ])
+    scores_tf = _write_json_tempfile([
+        {
+            "id": "scenario-1",
+            "prompt_id": "scenario-1",
+            "comparator": "goal_completion",
+            "score": 100,
+            "generated_sql": "",
+            "generated_error": None,
+        }
+    ])
+    return results_tf, scores_tf
+
+
+async def _empty_stream():
+    if False:
+        yield None
+
+
+class _FakeOrchestrator:
+    """Minimal orchestrator stub returning real temp JSON files for RPC tests."""
+
+    def __init__(self, job_id: str, *, include_multi_trial: bool = True):
+        self._job_id = job_id
+        self._include_multi_trial = include_multi_trial
+
+    def evaluate(self, dataset):
+        return None
+
+    def process(self):
+        results_tf, scores_tf = _basic_tempfiles()
+        run_time = datetime.datetime(2026, 11, 18, 3, 20, 0)
+        if self._include_multi_trial:
+            return self._job_id, run_time, results_tf, scores_tf, None
+        return self._job_id, run_time, results_tf, scores_tf
 
 
 class BigQueryReporter(MagicMock):
@@ -26,31 +93,10 @@ class CsvReporter(MagicMock):
 class TestEvalServiceProcessResultsReporting(unittest.TestCase):
 
     def _write_json_tempfile(self, payload) -> str:
-        fd, path = tempfile.mkstemp(suffix=".json")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        return path
+        return _write_json_tempfile(payload)
 
     def _basic_tempfiles(self) -> tuple[str, str]:
-        results_tf = self._write_json_tempfile([
-            {
-                "id": "scenario-1",
-                "prompt_id": "scenario-1",
-                "generated_sql": "",
-                "generated_error": None,
-            }
-        ])
-        scores_tf = self._write_json_tempfile([
-            {
-                "id": "scenario-1",
-                "prompt_id": "scenario-1",
-                "comparator": "goal_completion",
-                "score": 100,
-                "generated_sql": "",
-                "generated_error": None,
-            }
-        ])
-        return results_tf, scores_tf
+        return _basic_tempfiles()
 
     def test_should_fail_on_reporting_errors_defaults_true_and_requires_summary(
         self,
@@ -61,10 +107,14 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
         self.assertTrue(
             _should_fail_on_reporting_errors({}, has_summary=True)
         )
-        self.assertTrue(
-            _should_fail_on_reporting_errors(
-                {"ignore_reporting_errors": True}, has_summary=False
+        with self.assertLogs("absl", level="WARNING") as logs:
+            self.assertTrue(
+                _should_fail_on_reporting_errors(
+                    {"ignore_reporting_errors": True}, has_summary=False
+                )
             )
+        self.assertTrue(
+            any("summary_in_response=true" in msg for msg in logs.output)
         )
         self.assertFalse(
             _should_fail_on_reporting_errors(
@@ -84,7 +134,9 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
         )
         csv_reporter = CsvReporter()
 
-        with self.assertRaisesRegex(RuntimeError, "unshrinkable eval row"):
+        with self.assertRaisesRegex(
+            ReportingError, "unshrinkable eval row"
+        ) as raised:
             _process_results(
                 reporters=[bq_reporter, csv_reporter],
                 job_id="job-default-fail",
@@ -99,6 +151,7 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
                 model_config={"generator": "agy_cli"},
                 db_configs=[],
             )
+        self.assertNotIsInstance(raised.exception, ReportingConfigError)
 
         # Even though EVALS failed on bq_reporter, CONFIGS/SCORES/SUMMARY still ran.
         self.assertEqual(
@@ -344,7 +397,9 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
 
         mock_get_reporters.side_effect = _get_reporters_side_effect
 
-        with self.assertRaisesRegex(RuntimeError, "GCP project ID"):
+        with self.assertRaisesRegex(
+            ReportingError, "GCP project ID"
+        ) as raised:
             _process_results(
                 reporters=None,
                 job_id="job-partial-init-err",
@@ -360,6 +415,7 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
                 model_config={"generator": "agy_cli"},
                 db_configs=[],
             )
+        self.assertNotIsInstance(raised.exception, ReportingConfigError)
 
         self.assertEqual(csv_reporter.store.call_count, 4)
         self.assertFalse(os.path.exists(results_tf))
@@ -376,7 +432,9 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
         )
         for bad_cfg in (["bigquery"], [], "csv", 123):
             results_tf, scores_tf = self._basic_tempfiles()
-            with self.assertRaisesRegex(RuntimeError, "expected a mapping"):
+            with self.assertRaisesRegex(
+                ReportingConfigError, "expected a mapping"
+            ):
                 _process_results(
                     reporters=None,
                     job_id="job-bad-cfg",
@@ -394,6 +452,36 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
                 )
             self.assertFalse(os.path.exists(results_tf))
             self.assertFalse(os.path.exists(scores_tf))
+
+        results_tf, scores_tf = self._basic_tempfiles()
+        summary = _process_results(
+            reporters=None,
+            job_id="job-bad-cfg-opt-in",
+            run_time=datetime.datetime(2026, 11, 18, 3, 20, 0),
+            results_tf=results_tf,
+            scores_tf=scores_tf,
+            multi_trial_scores_tf=None,
+            config={
+                "orchestrator": "geminicli",
+                "scorers": {"goal_completion": {}},
+                "reporting": ["bigquery"],
+            },
+            model_config={"generator": "agy_cli"},
+            db_configs=[],
+            fail_on_reporting_errors=False,
+        )
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(summary["scores"]["goal_completion"], 1)
+        self.assertEqual(
+            summary["reporting_errors"],
+            [{
+                "reporter": "reporting",
+                "stage": "config",
+                "error": "Invalid 'reporting' config: expected a mapping, got list",
+            }],
+        )
+        self.assertFalse(os.path.exists(results_tf))
+        self.assertFalse(os.path.exists(scores_tf))
 
     def test_store_run_stats_failure_is_isolated_with_stage_label(self):
         results_tf, scores_tf = self._basic_tempfiles()
@@ -486,6 +574,434 @@ class TestEvalServiceProcessResultsReporting(unittest.TestCase):
         self.assertFalse(os.path.exists(results_tf))
         self.assertFalse(os.path.exists(scores_tf))
         self.assertFalse(os.path.exists(multi_trial_tf))
+
+
+class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
+    """End-to-end gRPC reporting error tests across Eval, Interact, and AgentInteract."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._model_paths = {}
+        for name, generator in (
+            ("eval", "agy_cli"),
+            ("interact", "grpc_proxy"),
+            ("agent", "agent_grpc_proxy"),
+        ):
+            path = os.path.join(self.tmp, f"{name}_model.yaml")
+            with open(path, "w", encoding="utf-8") as handle:
+                yaml.safe_dump({"generator": generator}, handle)
+            self._model_paths[name] = path
+
+        self.server = grpc.aio.server(
+            interceptors=[SessionManagerInterceptor("SessionManagerInterceptor")]
+        )
+        eval_service_pb2_grpc.add_EvalServiceServicer_to_server(
+            EvalServicer(), self.server
+        )
+        port = self.server.add_insecure_port("127.0.0.1:0")
+        await self.server.start()
+        self.channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        self.stub = eval_service_pb2_grpc.EvalServiceStub(self.channel)
+
+    async def asyncTearDown(self):
+        await self.channel.close()
+        await self.server.stop(grace=0)
+
+    def _new_metadata(self):
+        session_id = uuid.uuid4().hex
+        self.addCleanup(get_SessionManager().delete_session, session_id)
+        return [("client-rpc-id", session_id)]
+
+    async def _configure(self, metadata, config, *, bidirectional: bool = False):
+        if bidirectional:
+            conn_resp = await self.stub.Connect(
+                eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+                metadata=metadata,
+            )
+            self.assertEqual(conn_resp.response, "ack")
+        cfg_resp = await self.stub.EvalConfig(
+            eval_config_pb2.EvalConfigRequest(
+                yaml_config=yaml.safe_dump(config).encode("utf-8")
+            ),
+            metadata=metadata,
+        )
+        self.assertEqual(cfg_resp.response, "ack")
+
+    def _failing_bq_and_healthy_csv(self):
+        bq_reporter = BigQueryReporter()
+        bq_reporter.store.side_effect = RuntimeError("403 Quota exceeded")
+        csv_reporter = CsvReporter()
+
+        def _fake_get_reporters(reporting_cfg, job_id, run_time):
+            if "bigquery" in reporting_cfg:
+                return [bq_reporter]
+            if "csv" in reporting_cfg:
+                return [csv_reporter]
+            return []
+
+        return bq_reporter, csv_reporter, _fake_get_reporters
+
+    async def test_eval_rpc_default_reporting_failure_returns_internal(self):
+        for summary_in_response in (False, True):
+            with self.subTest(summary_in_response=summary_in_response):
+                metadata = self._new_metadata()
+                _, csv_reporter, fake_get_reporters = (
+                    self._failing_bq_and_healthy_csv()
+                )
+                config = {
+                    "orchestrator": "geminicli",
+                    "model_config": self._model_paths["eval"],
+                    "scorers": {"goal_completion": {}},
+                    "summary_in_response": summary_in_response,
+                    "reporting": {
+                        "bigquery": {},
+                        "csv": {"output_directory": self.tmp},
+                    },
+                }
+                await self._configure(metadata, config)
+
+                with (
+                    patch(
+                        "eval_service.get_orchestrator",
+                        return_value=_FakeOrchestrator("job-rpc-eval-fail"),
+                    ),
+                    patch(
+                        "eval_service.get_reporters",
+                        side_effect=fake_get_reporters,
+                    ),
+                ):
+                    with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                        await self.stub.Eval(_empty_stream(), metadata=metadata)
+
+                self.assertEqual(
+                    raised.exception.code(), grpc.StatusCode.INTERNAL
+                )
+                self.assertIn("403 Quota exceeded", raised.exception.details())
+                self.assertEqual(csv_reporter.store.call_count, 4)
+
+    async def test_eval_rpc_ignore_reporting_errors_requires_summary_in_response(
+        self,
+    ):
+        # Without summary_in_response, ignore_reporting_errors cannot surface
+        # reporting_errors and still fails with terminal INTERNAL.
+        metadata_no_summary = self._new_metadata()
+        _, csv_no_summary, fake_get_reporters_1 = (
+            self._failing_bq_and_healthy_csv()
+        )
+        await self._configure(
+            metadata_no_summary,
+            {
+                "orchestrator": "geminicli",
+                "model_config": self._model_paths["eval"],
+                "scorers": {"goal_completion": {}},
+                "ignore_reporting_errors": True,
+                "reporting": {
+                    "bigquery": {},
+                    "csv": {"output_directory": self.tmp},
+                },
+            },
+        )
+        with (
+            patch(
+                "eval_service.get_orchestrator",
+                return_value=_FakeOrchestrator("job-rpc-no-summary"),
+            ),
+            patch(
+                "eval_service.get_reporters",
+                side_effect=fake_get_reporters_1,
+            ),
+        ):
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await self.stub.Eval(
+                    _empty_stream(), metadata=metadata_no_summary
+                )
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertEqual(csv_no_summary.store.call_count, 4)
+
+        # With summary_in_response=True, ignore_reporting_errors returns OK
+        # with reporting_errors embedded in the JSON summary.
+        metadata_with_summary = self._new_metadata()
+        _, csv_with_summary, fake_get_reporters_2 = (
+            self._failing_bq_and_healthy_csv()
+        )
+        await self._configure(
+            metadata_with_summary,
+            {
+                "orchestrator": "geminicli",
+                "model_config": self._model_paths["eval"],
+                "scorers": {"goal_completion": {}},
+                "summary_in_response": True,
+                "ignore_reporting_errors": True,
+                "reporting": {
+                    "bigquery": {},
+                    "csv": {"output_directory": self.tmp},
+                },
+            },
+        )
+        with (
+            patch(
+                "eval_service.get_orchestrator",
+                return_value=_FakeOrchestrator("job-rpc-opt-in"),
+            ),
+            patch(
+                "eval_service.get_reporters",
+                side_effect=fake_get_reporters_2,
+            ),
+        ):
+            resp = await self.stub.Eval(
+                _empty_stream(), metadata=metadata_with_summary
+            )
+        payload = json.loads(resp.response)
+        self.assertEqual(payload["job_id"], "job-rpc-opt-in")
+        self.assertEqual(payload["summary"]["total"], 1)
+        self.assertEqual(
+            [e["stage"] for e in payload["summary"]["reporting_errors"]],
+            ["configs", "evals", "scores", "summary"],
+        )
+        self.assertEqual(csv_with_summary.store.call_count, 4)
+
+    async def test_eval_rpc_malformed_reporting_config_returns_invalid_argument(
+        self,
+    ):
+        metadata = self._new_metadata()
+        await self._configure(
+            metadata,
+            {
+                "orchestrator": "geminicli",
+                "model_config": self._model_paths["eval"],
+                "scorers": {"goal_completion": {}},
+                "reporting": ["bigquery"],
+            },
+        )
+        with patch(
+            "eval_service.get_orchestrator",
+            return_value=_FakeOrchestrator("job-rpc-bad-cfg"),
+        ):
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await self.stub.Eval(_empty_stream(), metadata=metadata)
+
+        self.assertEqual(
+            raised.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+        )
+        self.assertIn("expected a mapping", raised.exception.details())
+
+    async def test_interact_rpc_reporting_codes_and_opt_in_summary(self):
+        # 1. Default failure -> terminal INTERNAL + healthy CSV still flushed.
+        metadata_fail = self._new_metadata()
+        _, csv_fail, fake_get_reporters_1 = self._failing_bq_and_healthy_csv()
+        await self._configure(
+            metadata_fail,
+            {
+                "orchestrator": "interact",
+                "model_config": self._model_paths["interact"],
+                "scorers": {"goal_completion": {}},
+                "reporting": {
+                    "bigquery": {},
+                    "csv": {"output_directory": self.tmp},
+                },
+            },
+            bidirectional=True,
+        )
+        with (
+            patch(
+                "eval_service.get_orchestrator",
+                return_value=_FakeOrchestrator(
+                    "job-interact-fail", include_multi_trial=False
+                ),
+            ),
+            patch(
+                "eval_service.get_reporters",
+                side_effect=fake_get_reporters_1,
+            ),
+        ):
+            call = self.stub.Interact(_empty_stream(), metadata=metadata_fail)
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                async for _ in call:
+                    pass
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertIn("403 Quota exceeded", raised.exception.details())
+        self.assertEqual(csv_fail.store.call_count, 4)
+
+        # 2. Malformed reporting config -> terminal INVALID_ARGUMENT.
+        metadata_bad = self._new_metadata()
+        await self._configure(
+            metadata_bad,
+            {
+                "orchestrator": "interact",
+                "model_config": self._model_paths["interact"],
+                "scorers": {"goal_completion": {}},
+                "reporting": ["bigquery"],
+            },
+            bidirectional=True,
+        )
+        with patch(
+            "eval_service.get_orchestrator",
+            return_value=_FakeOrchestrator(
+                "job-interact-bad", include_multi_trial=False
+            ),
+        ):
+            call = self.stub.Interact(_empty_stream(), metadata=metadata_bad)
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                async for _ in call:
+                    pass
+        self.assertEqual(
+            raised.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+        )
+        self.assertIn("expected a mapping", raised.exception.details())
+
+        # 3. Opt-in ignore_reporting_errors -> final summary message with errors.
+        metadata_opt_in = self._new_metadata()
+        _, csv_opt_in, fake_get_reporters_2 = self._failing_bq_and_healthy_csv()
+        await self._configure(
+            metadata_opt_in,
+            {
+                "orchestrator": "interact",
+                "model_config": self._model_paths["interact"],
+                "scorers": {"goal_completion": {}},
+                "ignore_reporting_errors": True,
+                "reporting": {
+                    "bigquery": {},
+                    "csv": {"output_directory": self.tmp},
+                },
+            },
+            bidirectional=True,
+        )
+        with (
+            patch(
+                "eval_service.get_orchestrator",
+                return_value=_FakeOrchestrator(
+                    "job-interact-opt-in", include_multi_trial=False
+                ),
+            ),
+            patch(
+                "eval_service.get_reporters",
+                side_effect=fake_get_reporters_2,
+            ),
+        ):
+            messages = [
+                msg
+                async for msg in self.stub.Interact(
+                    _empty_stream(), metadata=metadata_opt_in
+                )
+            ]
+        self.assertEqual(len(messages), 1)
+        payload = json.loads(messages[0].payload)
+        self.assertEqual(payload["job_id"], "job-interact-opt-in")
+        self.assertEqual(
+            [e["stage"] for e in payload["summary"]["reporting_errors"]],
+            ["configs", "evals", "scores", "summary"],
+        )
+        self.assertEqual(csv_opt_in.store.call_count, 4)
+
+    async def test_agent_interact_rpc_reporting_codes_and_opt_in_summary(self):
+        # 1. Default failure -> terminal INTERNAL + healthy CSV still flushed.
+        metadata_fail = self._new_metadata()
+        _, csv_fail, fake_get_reporters_1 = self._failing_bq_and_healthy_csv()
+        await self._configure(
+            metadata_fail,
+            {
+                "orchestrator": "agent",
+                "model_config": self._model_paths["agent"],
+                "scorers": {"goal_completion": {}},
+                "reporting": {
+                    "bigquery": {},
+                    "csv": {"output_directory": self.tmp},
+                },
+            },
+            bidirectional=True,
+        )
+        with (
+            patch(
+                "eval_service.get_orchestrator",
+                return_value=_FakeOrchestrator("job-agent-fail"),
+            ),
+            patch(
+                "eval_service.get_reporters",
+                side_effect=fake_get_reporters_1,
+            ),
+        ):
+            call = self.stub.AgentInteract(
+                _empty_stream(), metadata=metadata_fail
+            )
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                async for _ in call:
+                    pass
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertIn("403 Quota exceeded", raised.exception.details())
+        self.assertEqual(csv_fail.store.call_count, 4)
+
+        # 2. Malformed reporting config -> terminal INVALID_ARGUMENT.
+        metadata_bad = self._new_metadata()
+        await self._configure(
+            metadata_bad,
+            {
+                "orchestrator": "agent",
+                "model_config": self._model_paths["agent"],
+                "scorers": {"goal_completion": {}},
+                "reporting": ["bigquery"],
+            },
+            bidirectional=True,
+        )
+        with patch(
+            "eval_service.get_orchestrator",
+            return_value=_FakeOrchestrator("job-agent-bad"),
+        ):
+            call = self.stub.AgentInteract(
+                _empty_stream(), metadata=metadata_bad
+            )
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                async for _ in call:
+                    pass
+        self.assertEqual(
+            raised.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+        )
+        self.assertIn("expected a mapping", raised.exception.details())
+
+        # 3. Opt-in ignore_reporting_errors -> final summary message with errors.
+        metadata_opt_in = self._new_metadata()
+        _, csv_opt_in, fake_get_reporters_2 = self._failing_bq_and_healthy_csv()
+        await self._configure(
+            metadata_opt_in,
+            {
+                "orchestrator": "agent",
+                "model_config": self._model_paths["agent"],
+                "scorers": {"goal_completion": {}},
+                "ignore_reporting_errors": True,
+                "reporting": {
+                    "bigquery": {},
+                    "csv": {"output_directory": self.tmp},
+                },
+            },
+            bidirectional=True,
+        )
+        with (
+            patch(
+                "eval_service.get_orchestrator",
+                return_value=_FakeOrchestrator("job-agent-opt-in"),
+            ),
+            patch(
+                "eval_service.get_reporters",
+                side_effect=fake_get_reporters_2,
+            ),
+        ):
+            messages = [
+                msg
+                async for msg in self.stub.AgentInteract(
+                    _empty_stream(), metadata=metadata_opt_in
+                )
+            ]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].correlation_id, "final_summary")
+        self.assertEqual(
+            messages[0].session_summary.job_id, "job-agent-opt-in"
+        )
+        summary = json.loads(messages[0].session_summary.summary_json)
+        self.assertEqual(
+            [e["stage"] for e in summary["reporting_errors"]],
+            ["configs", "evals", "scores", "summary"],
+        )
+        self.assertEqual(csv_opt_in.store.call_count, 4)
 
 
 if __name__ == "__main__":

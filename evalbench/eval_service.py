@@ -77,6 +77,21 @@ class EmptyEvalResultError(Exception):
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
 
 
+class ReportingError(RuntimeError):
+    """Raised when one or more reporters fail and fail_on_reporting_errors is True.
+
+    Translated to terminal gRPC INTERNAL so downstream clients do not treat
+    post-eval reporting failures as retriable UNKNOWN errors.
+    """
+
+
+class ReportingConfigError(ReportingError):
+    """Raised when the `reporting` section of a run config is malformed.
+
+    Translated to terminal gRPC INVALID_ARGUMENT.
+    """
+
+
 def _abort_handler(
     handler: Optional[grpc.RpcMethodHandler],
     code: grpc.StatusCode,
@@ -466,6 +481,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
+        except ReportingConfigError as e:
+            logging.warning(f"Eval rejected invalid reporting config: {e}")
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except ReportingError as e:
+            logging.error(f"Eval reporting failed: {e}")
+            context.set_code(grpc.StatusCode.INTERNAL)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except Exception as e:
             display_config = "Unknown"
             # Attempt retrieval of configuration details if successfully loaded
@@ -630,21 +657,34 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             logging.info(
                 "Offloading interactive results processing to thread pool...")
 
-            summary = await executor.run(
-                ctx.run,
-                _process_results,
-                None,
-                job_id,
-                run_time,
-                results_tf,
-                scores_tf,
-                None,  # Added None for multi_trial_scores_tf
-                config,
-                with_agent_version(model_config, orchestrator),
-                db_configs,
-                None,
-                _should_fail_on_reporting_errors(config, has_summary=True),
-            )
+            try:
+                summary = await executor.run(
+                    ctx.run,
+                    _process_results,
+                    None,
+                    job_id,
+                    run_time,
+                    results_tf,
+                    scores_tf,
+                    None,  # Added None for multi_trial_scores_tf
+                    config,
+                    with_agent_version(model_config, orchestrator),
+                    db_configs,
+                    None,
+                    _should_fail_on_reporting_errors(config, has_summary=True),
+                )
+            except ReportingConfigError as e:
+                logging.warning(
+                    "Interact rejected invalid reporting config: %s", e
+                )
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return
+            except ReportingError as e:
+                logging.error("Interact reporting failed: %s", e)
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(str(e))
+                return
             logging.info(
                 f"Finished Interactive Job ID {job_id}. Summary: {summary}")
 
@@ -739,6 +779,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = get_eval_executor()
         ctx = contextvars.copy_context()
 
+        read_task = None
         try:
             def _cleanup_on_drop(ctx):
                 if session_id in AGENT_GRPC_PROXY_QUEUES:
@@ -812,6 +853,19 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except ReportingConfigError as e:
+                        logging.warning(
+                            "AgentInteract rejected invalid reporting config: %s",
+                            e,
+                        )
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except ReportingError as e:
+                        logging.error("AgentInteract reporting failed: %s", e)
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details(str(e))
+                        return
                     except Exception as e:
                         logging.error(
                             "Agent Evaluator & Reporting task failed: %s",
@@ -885,6 +939,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 yield final_msg
 
         finally:
+            if read_task is not None and not read_task.done():
+                read_task.cancel()
             AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
             logging.info(
                 "Cleaned up agent proxy queues for session %s",
@@ -1082,7 +1138,11 @@ def _process_results(
     )
 
     if fail_on_reporting_errors and reporting_errors:
-        raise RuntimeError(
+        if all(err.get("stage") == "config" for err in reporting_errors):
+            raise ReportingConfigError(
+                f"Invalid reporting config for job {job_id}: {reporting_errors}"
+            )
+        raise ReportingError(
             f"Reporting failed for job {job_id}: {reporting_errors}"
         )
 
