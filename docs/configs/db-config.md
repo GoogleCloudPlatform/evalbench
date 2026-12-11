@@ -32,6 +32,9 @@ The YAML configuration file is structured as follows:
   - For IAM authentication (e.g., AlloyDB, CloudSQL), omit `user_name` and `password`. The user name will be derived from Application Default Credentials (ADC).
 - **Optional Parameters:**
   - `max_executions_per_minute` is optional and can be adjusted according to your application's needs.
+- **Custom connector class:**
+  - `connector_class` names a Python class (`module:ClassName`) that EvalBench loads in place of a built-in connector.
+  - On the eval server and in a case container, EvalBench loads it only from the modules in `EVALBENCH_CUSTOM_CLASS_MODULES`. See the [model config notes](/docs/configs/model-config.md#important-notes).
 - **Secret Management:**
   - Use `secret_manager_path` if you want to keep your password secure by storing it in GCP Secret Manager instead of directly in the file.
 
