@@ -37,6 +37,7 @@ from util.eval_executor import get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
     containerization_requested,
+    is_containerization_allowed,
     reject_server_owned_settings,
 )
 from util.sessionmgr import validate_session_id
@@ -251,6 +252,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             config["session_id"] = session_id
             session_dir = os.path.join(SESSION_RESOURCES_PATH, session_id)
 
+            streaming_eval = session.get(
+                "streaming_eval", False) if session else False
+            containerized = (
+                not streaming_eval
+                and config.get("orchestrator") in ("geminicli", "agent")
+                and containerization_requested(config)
+                and is_containerization_allowed()
+            )
+            executor = (
+                get_container_eval_executor()
+                if containerized
+                else get_eval_executor()
+            )
+
             set_up_script = config.get("set_up_script")
             if set_up_script:
                 if os.path.exists(set_up_script):
@@ -260,19 +275,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
-
-            streaming_eval = session.get(
-                "streaming_eval", False) if session else False
-            containerized = (
-                not streaming_eval
-                and config.get("orchestrator") in ("geminicli", "agent")
-                and containerization_requested(config)
-            )
-            executor = (
-                get_container_eval_executor()
-                if containerized
-                else get_eval_executor()
-            )
 
             if streaming_eval:
                 evaluator = get_streaming_orchestrator(

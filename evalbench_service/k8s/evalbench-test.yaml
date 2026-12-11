@@ -23,6 +23,12 @@ spec:
         env:
         - name: EVAL_DB_PASSWORD
           value: pantheon
+        - name: EVAL_GCP_PROJECT_ID
+          value: cloud-db-nl2sql
+        - name: GOOGLE_CLOUD_PROJECT
+          value: cloud-db-nl2sql
+        - name: EVAL_GCP_PROJECT_REGION
+          value: us-central1
         # The pod's own identity, so containerized eval-case Jobs can name it
         # as owner and be garbage-collected with it.
         - name: POD_NAME
@@ -41,6 +47,10 @@ spec:
         # containerized eval cases (`containerization: true` in run configs).
         - name: EVALBENCH_WORKER_POOLS
           value: evalbench-worker-pool-1,evalbench-worker-pool-2
+        # Identifies this container for self-image digest pinning if sidecars
+        # are injected into the pod.
+        - name: EVALBENCH_SERVER_CONTAINER
+          value: evalbench-test-eval
         # Comma-separated modules permitted for `generator_class` and
         # `connector_class` in client configs. Empty blocks all custom classes.
         - name: EVALBENCH_CUSTOM_CLASS_MODULES
