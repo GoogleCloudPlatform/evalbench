@@ -228,6 +228,78 @@ class TestStoreReports(unittest.TestCase):
         self.assertFalse(success)
         mock_store.assert_called_once()
 
+    @patch('evalbench.evalbench.get_reporters')
+    def test_build_reporters_isolates_init_failure_and_preserves_siblings(
+            self, mock_get_reporters):
+        from evalbench.evalbench import _build_reporters
+
+        csv_reporter = CsvReporter()
+
+        def _fake_get_reporters(reporting_cfg, job_id, run_time):
+            if "bigquery" in reporting_cfg:
+                raise ValueError("Unsupported BigQuery write_mode: 'bad'")
+            return [csv_reporter]
+
+        mock_get_reporters.side_effect = _fake_get_reporters
+
+        reporters, failed = _build_reporters(
+            {"bigquery": {"write_mode": "bad"}, "csv": {"output_directory": "x"}},
+            "job123",
+            "2026-11-18",
+        )
+        self.assertEqual(reporters, [csv_reporter])
+        self.assertEqual(failed, ["bigquery"])
+        self.assertEqual(_build_reporters(None, "job123", "t"), ([], []))
+        self.assertEqual(_build_reporters({}, "job123", "t"), ([], []))
+        self.assertEqual(_build_reporters(["bigquery"], "job123", "t"), ([], ["reporting"]))
+
+    @patch('evalbench.evalbench.load_json', return_value=[])
+    @patch('evalbench.evalbench.analyzer.analyze_result')
+    @patch('evalbench.evalbench.config_to_df')
+    @patch('evalbench.evalbench.get_orchestrator')
+    @patch('evalbench.evalbench.load_yaml_config')
+    @patch('evalbench.evalbench.load_dataset_from_json')
+    @patch('evalbench.evalbench.set_session_configs')
+    @patch('evalbench.evalbench.load_session_configs')
+    @patch('evalbench.evalbench.get_reporters')
+    def test_eval_flushes_csv_when_bigquery_init_fails_and_returns_false(
+            self, mock_get_reporters, mock_load_session, mock_set_session,
+            mock_load_dataset, mock_load_yaml, mock_get_orch,
+            mock_config_to_df, mock_analyze, mock_load_json):
+        import pandas as pd
+
+        csv_reporter = CsvReporter()
+
+        def _fake_get_reporters(reporting_cfg, job_id, run_time):
+            if "bigquery" in reporting_cfg:
+                raise ValueError("chunk_size must be greater than 0, got -1")
+            if "csv" in reporting_cfg:
+                return [csv_reporter]
+            return []
+
+        mock_get_reporters.side_effect = _fake_get_reporters
+        reporting_cfg = {
+            "bigquery": {"gcp_project_id": "test-project", "chunk_size": -1},
+            "csv": {"output_directory": "results"},
+        }
+        mock_load_yaml.return_value = {"reporting": reporting_cfg}
+        mock_set_session.side_effect = (
+            lambda session, parsed_config: session.update(
+                {"dataset_config": "fake_ds.json"}))
+        mock_load_session.return_value = ({"reporting": reporting_cfg}, [{}], {}, {})
+        mock_analyze.return_value = (pd.DataFrame(), pd.DataFrame())
+        mock_evaluator = MagicMock()
+        mock_evaluator.incomplete_reason = None
+        mock_evaluator.process.return_value = (
+            "job123", "10s", "results.json", "scores.json", None)
+        mock_get_orch.return_value = mock_evaluator
+
+        success = evalbench_eval("fake_config.yaml")
+
+        self.assertFalse(success)
+        self.assertEqual(csv_reporter.store.call_count, 4)
+        csv_reporter.print_dashboard_links.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()
