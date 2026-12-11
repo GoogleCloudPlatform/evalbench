@@ -1,6 +1,7 @@
 from google.cloud import secretmanager_v1
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 import sqlparse
+from sqlparse import tokens as sqlparse_tokens
 import logging
 import hashlib
 import pickle
@@ -140,13 +141,103 @@ def rows_to_dicts(columns, rows) -> list[dict]:
 # "rows-v2:" keeps the columns that share a name (see rows_to_dicts).
 CACHE_KEY_PREFIX = "rows-v2:"
 
+_ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
+    "COMMIT",
+    "END",
+    "ROLLBACK",
+    "BEGIN",
+    "START",
+    "SAVEPOINT",
+    "RELEASE",
+    "PREPARE",
+    "DEALLOCATE",
+    "EXECUTE",
+    "DO",
+    "CALL",
+    "XA",
+    "LOCK",
+    "UNLOCK",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "UNDROP",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "PRAGMA",
+    "REINDEX",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REPAIR",
+    "FLUSH",
+    "RESET",
+    "EXPORT",
+    "LOAD",
+})
+
+_ROLLBACK_DISALLOWED_SET_TARGETS = frozenset({
+    "AUTOCOMMIT",
+    "IMPLICIT_TRANSACTIONS",
+    "TRANSACTION",
+})
+
+
+def validate_rollback_query(query: Optional[str]) -> Optional[str]:
+    """Rejects transaction-control, DDL, and session-escape SQL when rollback=True."""
+    if not query or not query.strip():
+        return None
+    for statement in sqlparse.parse(query):
+        tokens = [
+            tok for tok in statement.flatten()
+            if not tok.is_whitespace and tok.ttype not in sqlparse_tokens.Comment
+        ]
+        idx = 0
+        while idx < len(tokens) and tokens[idx].value in ("(", ";"):
+            idx += 1
+        if idx >= len(tokens):
+            continue
+        first_kw = tokens[idx].value.upper()
+        if first_kw in _ROLLBACK_DISALLOWED_KEYWORDS:
+            return (
+                f"Statement '{first_kw}' is not allowed when rollback=True."
+            )
+        if first_kw == "SET":
+            for tok in tokens[idx + 1:]:
+                if tok.ttype in sqlparse_tokens.Literal:
+                    continue
+                ident = tok.value.upper().strip("`\"[]@")
+                if ident in _ROLLBACK_DISALLOWED_SET_TARGETS:
+                    return (
+                        f"SET '{ident}' is not allowed when rollback=True."
+                    )
+    return None
+
+
+def validate_rollback_queries(*queries: Optional[str]) -> Optional[str]:
+    """Validates one or more SQL query strings for rollback=True execution."""
+    for query in queries:
+        error = validate_rollback_query(query)
+        if error:
+            return error
+    return None
+
 
 def with_cache_execute(
     query: str,
     cache_scope,
     execution_method,
     cache_client: Any,
+    rollback: bool = False,
 ) -> Tuple[Any, Any, Any]:
+    if rollback:
+        error = validate_rollback_query(query)
+        if error:
+            return [], None, error
+
     try:
         # Format the query for consistency
         query = sqlparse.format(query, reindent=True, keyword_case="upper")
@@ -166,7 +257,10 @@ def with_cache_execute(
         logging.warning(f"Failed to retrieve query from cache: {e}")
 
     # Execute the query using the internal execute method
-    result, _, error = execution_method(query)
+    if rollback:
+        result, _, error = execution_method(query, rollback=True)
+    else:
+        result, _, error = execution_method(query)
 
     # If successful, store the result in the cache
     if not error:

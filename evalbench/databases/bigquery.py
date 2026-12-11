@@ -2,7 +2,11 @@ from google.cloud import bigquery
 import logging
 import re
 from .db import DB
-from .util import with_cache_execute, DatabaseSchema
+from .util import (
+    validate_rollback_queries,
+    with_cache_execute,
+    DatabaseSchema,
+)
 from util.rate_limit import rate_limit, ResourceExhaustedError
 from typing import List, Optional, Tuple, Any, Dict
 import json
@@ -53,15 +57,40 @@ class BQDB(DB):
     ) -> Tuple[Any, Any, Any]:
         if query.strip() == "":
             return None, None, None
+        if rollback:
+            query_replaced = query.replace("{{dataset}}", self.db_name)
+            eval_query_replaced = (
+                eval_query.replace("{{dataset}}", self.db_name)
+                if eval_query is not None
+                else None
+            )
+            error = validate_rollback_queries(query_replaced, eval_query_replaced)
+            if error:
+                return [], [], error
         if not use_cache or not self.cache_client or eval_query:
             return self._execute(query, eval_query, rollback)
         return with_cache_execute(
-            query, f"{self.project_id}.{self.db_name}", self._execute, self.cache_client
+            query,
+            f"{self.project_id}.{self.db_name}",
+            self._execute,
+            self.cache_client,
+            rollback=rollback,
         )
 
     def _execute(
         self, query: str, eval_query: Optional[str] = None, rollback=False
     ) -> Tuple[Any, Any, Any]:
+        if rollback:
+            query_replaced = query.replace("{{dataset}}", self.db_name)
+            eval_query_replaced = (
+                eval_query.replace("{{dataset}}", self.db_name)
+                if eval_query is not None
+                else None
+            )
+            error = validate_rollback_queries(query_replaced, eval_query_replaced)
+            if error:
+                return [], [], error
+
         def _run_execute(query: str, eval_query: Optional[str] = None, rollback=False):
             result: List = []
             eval_result: List = []
