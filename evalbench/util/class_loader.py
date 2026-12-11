@@ -1,6 +1,7 @@
 """Utility for dynamically loading custom classes via module paths."""
 
 import importlib
+import inspect
 import os
 import sys
 import threading
@@ -12,6 +13,10 @@ PERMITTED_MODULES_SETTING = "EVALBENCH_CUSTOM_CLASS_MODULES"
 
 # True after restrict_custom_classes().
 _restricted = False
+
+
+class CustomClassNotPermittedError(PermissionError):
+    """Raised when a restricted process blocks a custom class."""
 
 
 def restrict_custom_classes() -> None:
@@ -44,7 +49,7 @@ def _check_permitted_module(class_path: str, mod_name: str) -> None:
     if any(mod_name == name or mod_name.startswith(name + ".")
            for name in allowed):
         return
-    raise PermissionError(
+    raise CustomClassNotPermittedError(
         f"This process does not load the custom class '{class_path}'. "
         f"The {PERMITTED_MODULES_SETTING} variable sets the permitted modules "
         "of the eval server and of a case container."
@@ -119,8 +124,13 @@ def load_custom_class(class_path: str):
         )
 
     loaded = getattr(mod, cls_name)
-    # A permitted module can import a class from a different module, for
-    # example "from subprocess import Popen". A restricted process loads
-    # only a class that a permitted module defines.
+    # A restricted process loads only classes, not functions or modules, and
+    # only classes that a permitted module defines (not re-exports like
+    # "from subprocess import Popen").
+    if _restricted and not inspect.isclass(loaded):
+        raise CustomClassNotPermittedError(
+            f"This process loads only classes for '{class_path}', not "
+            f"{type(loaded).__name__}."
+        )
     _check_permitted_module(class_path, getattr(loaded, "__module__", None) or "")
     return loaded

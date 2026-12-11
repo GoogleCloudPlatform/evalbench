@@ -1,5 +1,6 @@
 """Tests for the custom classes that a restricted process can load."""
 
+import asyncio
 import collections
 import collections.abc
 import os
@@ -9,14 +10,27 @@ import tempfile
 import threading
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import grpc
 
 from container import case_runner
+from container import config as container_config
 from databases import get_database
+from dataset.evalinput import EvalInputRequest
+import eval_service
 from eval_service import EvalServicer
+from evaluator.dataagentorchestrator import DataAgentOrchestrator
+from evaluator.interactorchestrator import InteractOrchestrator
+from evaluator.oneshotorchestrator import OneShotOrchestrator
+from evaluator.streamingorchestrator import StreamingOrchestrator
 from generators.models import get_generator
 from util import class_loader
-from util.class_loader import load_custom_class
+from util.class_loader import (
+    CustomClassNotPermittedError,
+    load_custom_class,
+)
+from util.context import rpc_id_var
 
 # The values of `restricted` for _load.
 _LOCAL, _SERVER = False, True
@@ -90,6 +104,22 @@ class EvalServerTest(unittest.TestCase):
             self.assertIs(
                 _load("permitted_module:Popen", _LOCAL),
                 subprocess.Popen)
+
+    def test_rejects_a_non_class_callable_in_a_permitted_module(self):
+        module = types.ModuleType("permitted_module")
+
+        def helper(cfg):
+            return cfg
+
+        helper.__module__ = "permitted_module"
+        module.helper = helper
+
+        with patch.dict(sys.modules, {"permitted_module": module}):
+            with self.assertRaises(CustomClassNotPermittedError):
+                _load("permitted_module:helper", _SERVER, "permitted_module")
+            self.assertIs(
+                _load("permitted_module:helper", _LOCAL),
+                helper)
 
     def test_does_not_import_a_rejected_module(self):
         with patch.object(class_loader.importlib, "import_module") as imported:
@@ -181,6 +211,163 @@ class RestrictedProcessTest(unittest.TestCase):
             self.assertIs(
                 load_custom_class("collections:OrderedDict"),
                 collections.OrderedDict)
+
+    def test_case_container_inherits_custom_class_modules_env(self):
+        self.assertIn(
+            class_loader.PERMITTED_MODULES_SETTING,
+            container_config.DEFAULT_INHERITED_ENV)
+        cfg = container_config.ContainerizationConfig()
+        resolved = cfg.resolved_env({
+            class_loader.PERMITTED_MODULES_SETTING: "my_custom_pkg",
+        })
+        self.assertEqual(
+            resolved.get(class_loader.PERMITTED_MODULES_SETTING),
+            "my_custom_pkg")
+
+
+class ErrorPropagationTest(unittest.TestCase):
+    """Blocked custom classes propagate through DB orchestrators and Eval."""
+
+    def setUp(self):
+        patcher = patch.object(class_loader, "_restricted", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(class_loader.PERMITTED_MODULES_SETTING, None)
+
+    def test_oneshot_orchestrator_propagates_blocked_connector_class(self):
+        orch = OneShotOrchestrator(
+            config={"runners": {"eval_runners": 1}, "model_config": "unused"},
+            db_configs={"sql": [{"connector_class": "subprocess:Popen"}]},
+            setup_config={},
+        )
+        with patch("evaluator.oneshotorchestrator.breakdown_datasets") as bd:
+            bd.return_value = (
+                {"sql": {"db1": {"dql": [{"id": "1"}]}}},
+                1,
+                1,
+            )
+            with self.assertRaises(CustomClassNotPermittedError):
+                orch.evaluate([{"dialect": "sql", "database": "db1"}])
+
+    def test_oneshot_orchestrator_propagates_blocked_generator_class(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = os.path.join(tmp, "model.yaml")
+            with open(model_path, "w") as f:
+                f.write('generator_class: "subprocess:Popen"\n')
+            orch = OneShotOrchestrator(
+                config={
+                    "runners": {"eval_runners": 1},
+                    "model_config": model_path,
+                },
+                db_configs={"sql": [{"db_type": "sqlite"}]},
+                setup_config={},
+            )
+            with patch("evaluator.oneshotorchestrator.breakdown_datasets") as bd, \
+                    patch("evaluator.oneshotorchestrator.databases.get_database"), \
+                    patch("evaluator.oneshotorchestrator.prompts.get_generator"):
+                bd.return_value = (
+                    {"sql": {"db1": {"dql": [{"id": "1"}]}}},
+                    1,
+                    1,
+                )
+                with self.assertRaises(CustomClassNotPermittedError):
+                    orch.evaluate([{"dialect": "sql", "database": "db1"}])
+
+    def test_interact_orchestrator_propagates_blocked_connector_class(self):
+        orch = InteractOrchestrator(
+            config={"model_config": "unused"},
+            db_configs={},
+            setup_config={},
+        )
+        with self.assertRaises(CustomClassNotPermittedError):
+            orch.evaluate_sub_dataset(
+                {"sql": {"db1": {"dql": []}}},
+                {"connector_class": "subprocess:Popen"},
+                "sql",
+                "db1",
+                None,
+                {"lock": threading.Lock(), "registered_models": {}},
+            )
+
+    def test_dataagent_orchestrator_propagates_blocked_connector_class(self):
+        orch = DataAgentOrchestrator(
+            config={"model_config": "unused"},
+            db_configs={},
+            setup_config={},
+        )
+        with self.assertRaises(CustomClassNotPermittedError):
+            orch.evaluate_sub_dataset(
+                {"sql": {"db1": {"dql": []}}},
+                {"connector_class": "subprocess:Popen"},
+                "sql",
+                "db1",
+                None,
+                {"lock": threading.Lock(), "registered_models": {}},
+            )
+
+    def test_streaming_orchestrator_propagates_blocked_connector_class(self):
+        orch = StreamingOrchestrator(
+            config={"model_config": "unused"},
+            db_configs={"sql": [{"connector_class": "subprocess:Popen"}]},
+            setup_config={},
+        )
+        item = EvalInputRequest(
+            id="1",
+            query_type="dql",
+            database="db1",
+            nl_prompt="SELECT 1",
+            dialects=["sql"],
+            golden_sql={},
+            eval_query={},
+            setup_sql={},
+            cleanup_sql={},
+            tags=[],
+            other={},
+        )
+        with self.assertRaises(CustomClassNotPermittedError):
+            orch.evaluate_item(item)
+
+    def test_eval_rpc_returns_permission_denied_for_blocked_custom_class(self):
+        servicer = EvalServicer()
+        context = MagicMock()
+        fake_orch = MagicMock()
+        fake_orch.evaluate.side_effect = CustomClassNotPermittedError(
+            "blocked by EVALBENCH_CUSTOM_CLASS_MODULES"
+        )
+
+        async def empty_requests():
+            if False:
+                yield None
+
+        async def call_eval():
+            token = rpc_id_var.set("sess-1")
+            try:
+                with patch.object(
+                    eval_service.SESSIONMANAGER,
+                    "get_session",
+                    return_value={"streaming_eval": False},
+                ), patch.object(
+                    eval_service,
+                    "load_session_configs",
+                    return_value=({}, {}, {}, {}),
+                ), patch.object(
+                    eval_service,
+                    "get_orchestrator",
+                    return_value=fake_orch,
+                ):
+                    return await servicer.Eval(empty_requests(), context)
+            finally:
+                rpc_id_var.reset(token)
+
+        asyncio.run(call_eval())
+
+        context.set_code.assert_called_once_with(
+            grpc.StatusCode.PERMISSION_DENIED)
+        details = context.set_details.call_args[0][0]
+        self.assertIn(class_loader.PERMITTED_MODULES_SETTING, details)
 
 
 if __name__ == "__main__":

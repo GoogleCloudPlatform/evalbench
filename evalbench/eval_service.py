@@ -379,6 +379,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 f"before it finished.")
             raise
 
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning(f"Eval rejected a custom class: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
