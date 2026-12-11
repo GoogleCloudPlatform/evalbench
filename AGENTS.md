@@ -188,7 +188,7 @@ reporting:
 Specifies tested version, model ID, and environment variables.
 
 ```yaml
-gemini_cli_version: "@google/gemini-cli@0.36.0"
+gemini_cli_version: "@google/gemini-cli@0.73.0"
 generator: gemini_cli
 env:
   GOOGLE_CLOUD_PROJECT: "my-evaluation-project"
