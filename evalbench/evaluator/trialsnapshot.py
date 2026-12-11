@@ -39,7 +39,7 @@ class TrialSnapshot:
 
     def __init__(self, fake_home: Optional[str], work_dirs: Iterable[str]):
         self._fake_home = os.path.abspath(fake_home) if fake_home else None
-        self._work_dirs = sorted({os.path.abspath(d) for d in work_dirs})
+        self._work_dirs = sorted({os.path.abspath(d) for d in work_dirs if d})
         self._root: Optional[str] = None  # The directory of the copies.
         self._saved: List[_SavedDir] = []
 

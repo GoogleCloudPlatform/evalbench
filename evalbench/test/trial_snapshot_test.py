@@ -290,6 +290,19 @@ def test_nothing_to_save_makes_no_snapshot(tmp_path):
     mock_mkdtemp.assert_not_called()
 
 
+def test_empty_work_dir_entry_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "keep.txt").write_text("cwd file")
+    with patch("evaluator.trialsnapshot.tempfile.mkdtemp") as mock_mkdtemp:
+        snapshot = TrialSnapshot(None, [""])
+        snapshot.save()
+        snapshot.restore()
+        snapshot.remove()
+
+    mock_mkdtemp.assert_not_called()
+    assert (tmp_path / "keep.txt").read_text() == "cwd file"
+
+
 def test_check_resettable(tmp_path):
     dataset_dir = tmp_path / "dataset"
     (dataset_dir / "workspaces" / "dbt").mkdir(parents=True)
