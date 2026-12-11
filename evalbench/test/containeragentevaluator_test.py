@@ -915,12 +915,12 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 )
                 # While all 6 RPCs are active and both cluster slots are
                 # saturated, only 2 tasks have entered the shared executor;
-                # measuring before releasing slots avoids ThreadPoolExecutor's
-                # brief handoff race between release_slot() and worker
-                # _idle_semaphore.release().
-                threads_while_saturated = len(
-                    _get_dispatch_executor()._threads
-                )
+                # measure before releasing the slots to avoid the worker
+                # handoff race. A worker can enter backend.wait before
+                # submit() registers it, so take the submit lock to count.
+                executor = _get_dispatch_executor()
+                with executor._shutdown_lock:
+                    threads_while_saturated = len(executor._threads)
             finally:
                 release_gate.set()
                 for t in threads:
