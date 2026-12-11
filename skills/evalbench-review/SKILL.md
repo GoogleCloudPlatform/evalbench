@@ -4,11 +4,11 @@ description: >-
   Review a change in the EvalBench repo across four axes: (a) verification
   (tests, style, CI gates), (b) architecture & runtime contracts (base classes,
   registration, PYTHONPATH imports, security & sandbox isolation, multi-trial,
-  concurrency, ALTS/gRPC transport, OneMCP/MCP auth, local runs), (c) build &
-  deployment (Docker/Podman image, GKE prod/test/worker pools, Cloud Run, Cloud
-  Build, wheel/PyInstaller packaging), and (d) PR hygiene and code health. Use
-  for reviewing a working diff, branch against main, or PR touching scorers,
-  generators, eval_server/eval_client, evaluators, container runners,
+  concurrency, ALTS/gRPC transport, Google Managed MCP auth, local runs), (c)
+  build & deployment (Docker/Podman image, GKE prod/test/worker pools, Cloud
+  Run, Cloud Build, wheel/PyInstaller packaging), and (d) PR hygiene and code
+  health. Use for reviewing a working diff, branch against main, or PR touching
+  scorers, generators, eval_server/eval_client, evaluators, container runners,
   orchestrators, work items, datasets, configs, reporting, viewer, CI workflows,
   Dockerfile, Makefile, run scripts, or k8s manifests.
 allowed-tools: Read, Grep, Glob, Bash(git diff *), Bash(git log *), Bash(git status *), Bash(git merge-base *), Bash(git stash list), Bash(python -m pytest *), Bash(python -m grpc_tools.protoc *), Bash(pycodestyle *), Bash(make proto), Bash(uv lock --check), Bash(docker build *), Bash(gh pr view *), Bash(gh pr diff *)
@@ -88,7 +88,7 @@ Then classify the change, because it determines what "working" means:
 | `evalbench/evalproto/*.proto` | Regenerate and commit `*_pb2*.py`/`*.pyi` stubs via `make proto` (`verify-package.yml` builds wheels without running `protoc`), preserve wire compatibility with mirrored downstream clients (no field renumbering, type changes, or unused fields), and keep `EvalService`, `summary_in_response`, and stream-termination contracts intact |
 | `evalbench/eval_server.py`, `evalbench/eval_service.py`, `evalbench/client/`, `evalbench/util/bindhost.py`, `evalbench/util/health.py` | ALTS vs. `--localhost`/`EVALBENCH_INSECURE=true` parity, loopback (`127.0.0.1`) vs. `EVALBENCH_HOST=0.0.0.0`/`[::]` binding, `/healthz` & `/readyz` event-loop heartbeat, `client-rpc-id` validation, session isolation, `"Session not configured"` recovery, `summary_in_response` schema, keepalive & `"Server started"` |
 | `evalbench/scorers/` | Unit test for the scorer + registration in `DEFAULT_SCORERS` (or `multi_trial_score.py`) reachable from a run config + `generate_json` / non-zero-coerced judge errors + multi-trial/cache parity + symlink/FIFO safety when reading sandbox files |
-| `evalbench/generators/models/` | Unit test with the CLI/SDK stubbed; `AgentCliGenerator` contract; OneMCP/Google API MCP ADC-only auth (no OAuth DCR), token refresh, `oauth.scopes`, Workload Identity + explicit ADC, reused local `fake_home*` vs. server `/tmp_sessions`; never hit a live model in a test |
+| `evalbench/generators/models/` | Unit test with the CLI/SDK stubbed; `AgentCliGenerator` contract; Google Managed MCP ADC-only auth (no OAuth DCR), token refresh, `oauth.scopes`, Workload Identity + explicit ADC, reused local `fake_home*` vs. server `/tmp_sessions`; never hit a live model in a test |
 | `evalbench/evaluator/`, `evalbench/work/`, `evalbench/mp/` | Evaluator/orchestrator tests + concurrency (`util/eval_executor.py`, `mprunner.py`) and multi-trial reset (`trialsnapshot.py`) invariants |
 | `evalbench/container/` | K8s Job backend unit tests + lazy `kubernetes` import, server-owned pool config (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch), RBAC-free `evalbench-case-ksa`, no plaintext secrets, `ownerReferences`, bounded polling, `EVALBENCH_ALLOW_LOCAL_KUBECONFIG` guard |
 | `evalbench/databases/` | The dialect's test (may be skipped under `SKIP_CLOUD_TESTS=true` or without creds — say so explicitly) + DB identity in Redis cache keys |
@@ -159,7 +159,7 @@ isolation, and `mp/mprunner.py` / `util/eval_executor.py` concurrency invariants
 
 If the diff touches gRPC/ALTS (`evalproto/*.proto`, `eval_server.py`,
 `eval_service.py`, `eval_client.py`, `bindhost.py`, `health.py`),
-`summary_in_response` or resource path rewriting, OneMCP/Google API MCP auth,
+`summary_in_response` or resource path rewriting, Google Managed MCP auth,
 agent sandboxes or credentials, GKE/containerization, Docker/Podman, or local
 run scripts, also read
 [references/runtime-environments.md](references/runtime-environments.md).
@@ -180,14 +180,14 @@ The failures that recur most in this repo, checked first:
   environment-specific comes from the run config, model config, env vars
   (`EVAL_GCP_PROJECT_ID`), or the scenario's `env` block. A hardcoded
   `gcp_project_id` in runtime YAML overrides `EVAL_GCP_PROJECT_ID` for
-  downstream deployments (such as OneMCP).
+  downstream deployments (such as Google Managed MCP deployments).
 - **ALTS vs. local/Docker mismatch.** ALTS works only on GCP (GKE/GCE).
   `eval_server.py --localhost` binds `127.0.0.1` without ALTS (#722), so
   containers publishing port `50051` with `--localhost` must set
   `EVALBENCH_HOST=0.0.0.0`, clients need `EVALBENCH_INSECURE=true`, and kubelet
   probes must stay on HTTP `:8000` (`/healthz`, `/readyz`), never ALTS `:50051`
   (#673).
-- **OneMCP / Google API MCP auth breakage.** Google API MCP endpoints do not
+- **Google Managed MCP auth breakage.** Google Managed MCP endpoints do not
   support OAuth dynamic client registration and reject plain gcloud user
   tokens. Keep ADC tokens, per-connection/per-turn refresh (`headersHelper` /
   `EVALBENCH_GCLOUD_MCP_TOKEN`), `X-Goog-User-Project`, `oauth.scopes`
@@ -257,8 +257,8 @@ so `evalbench.yaml` must keep `replicas: 1` + `strategy: type: Recreate` and
 API `POD_NAME`/`POD_UID`/`POD_NAMESPACE`, `EVALBENCH_WORKER_POOLS`, and the
 `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch contract for per-case Jobs;
 keep Docker (`--net=host`) vs. Podman (IPv6 disabled) differences in mind; and
-remember `/tmp_sessions` does not exist on Cloud Run. For full ALTS, OneMCP,
-GKE, Docker, and local-run failure modes, see
+remember `/tmp_sessions` does not exist on Cloud Run. For full ALTS, Google
+Managed MCP, GKE, Docker, and local-run failure modes, see
 [references/runtime-environments.md](references/runtime-environments.md).
 
 **Never run** `make deploy*`, `push*`, `undeploy*`, `redeploy*`, `run-*-job`, or

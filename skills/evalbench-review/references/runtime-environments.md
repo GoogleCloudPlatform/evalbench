@@ -1,6 +1,6 @@
 # Runtime environments and integrations
 
-EvalBench runs across GKE (with ALTS/DirectPath), OneMCP and Google API MCP
+EvalBench runs across GKE (with ALTS/DirectPath), Google Managed MCP
 endpoints, Cloud Run, Docker/Podman containers, local developer runs, and
 external gRPC/CI consumers. A change that passes unit tests locally can still
 break another target or a downstream client.
@@ -8,7 +8,7 @@ break another target or a downstream client.
 ## Contents
 
 - [1. ALTS, gRPC transport, and host binding](#1-alts-grpc-transport-and-host-binding)
-- [2. OneMCP and Google API MCP endpoints](#2-onemcp-and-google-api-mcp-endpoints)
+- [2. Google Managed MCP endpoints](#2-google-managed-mcp-endpoints)
 - [3. GKE production, test, and containerized worker pods](#3-gke-production-test-and-containerized-worker-pods)
 - [4. Docker, Podman, and Cloud Build containers](#4-docker-podman-and-cloud-build-containers)
 - [5. Local CLI, local gRPC server, and packaged runs](#5-local-cli-local-grpc-server-and-packaged-runs)
@@ -66,17 +66,17 @@ local Docker/Podman containers, and standard Cloud Build containers.
 
 ---
 
-## 2. OneMCP and Google API MCP endpoints
+## 2. Google Managed MCP endpoints
 
-OneMCP and Google API MCP servers (such as `https://<service>.googleapis.com/mcp`
+Google Managed MCP servers (such as `https://<service>.googleapis.com/mcp`
 or custom subpaths like `https://<host>/mcp/<service>`) have strict auth, URL,
 and multi-project constraints across all four agent CLI harnesses.
 
 ### Auth and token refresh contracts
 
-- **No OAuth Dynamic Client Registration (DCR).** Google API MCP endpoints leave
-  `initialize` and `tools/list` unauthenticated and require a bearer token only
-  on `tools/call`. They reject plain `gcloud auth print-access-token` user
+- **No OAuth Dynamic Client Registration (DCR).** Google Managed MCP endpoints
+  leave `initialize` and `tools/list` unauthenticated and require a bearer token
+  only on `tools/call`. They reject plain `gcloud auth print-access-token` user
   tokens and require an **ADC** token (`gcloud auth application-default
   print-access-token`). A rejected or expired token returns HTTP `401` with a
   `WWW-Authenticate` header, which causes Claude Code to attempt OAuth 2.0 DCR
@@ -111,13 +111,13 @@ and multi-project constraints across all four agent CLI harnesses.
   versioned or service-specific subpaths (for example `/mcp/<service>`) or
   non-production hostnames (staging/autopush).
 - **Preserve `X-Goog-User-Project` and explicit ADC paths (#549, #630, #703, #724).**
-  Google API MCP servers require `headers.X-Goog-User-Project` for billing and
-  quota. On GKE, the legacy `/etc/evalbench-sa-key/key.json` key is retired in
-  favor of Workload Identity / metadata server (`#703`). However, multi-project
-  or cross-org GKE deployments (including OneMCP deployments) may supply an
-  explicit `GOOGLE_APPLICATION_CREDENTIALS` file (such as an external-account
-  or impersonated ADC JSON) in the model config `env:`. Check that credential
-  staging:
+  Google Managed MCP servers require `headers.X-Goog-User-Project` for billing
+  and quota. On GKE, the legacy `/etc/evalbench-sa-key/key.json` key is retired
+  in favor of Workload Identity / metadata server (`#703`). However,
+  multi-project or cross-org GKE deployments (including Google Managed MCP
+  deployments) may supply an explicit `GOOGLE_APPLICATION_CREDENTIALS` file
+  (such as an external-account or impersonated ADC JSON) in the model config
+  `env:`. Check that credential staging:
   1. Honors an explicit `GOOGLE_APPLICATION_CREDENTIALS` path without copying
      host ADC files onto the shared `/tmp_sessions` volume (`#724`).
   2. Falls back cleanly to the metadata server when no ADC file is set (`#630`,
@@ -126,11 +126,11 @@ and multi-project constraints across all four agent CLI harnesses.
   3. Preserves `quota_project_id` / `GOOGLE_CLOUD_QUOTA_PROJECT` handling in
      `agy_cli.py` (`#549`, `#703`) and per-session `CLOUDSDK_CONFIG` isolation.
 - **Avoid hardcoded team GCP project IDs in runtime configs.** Downstream
-  deployments (such as separate OneMCP GKE and Cloud Run instances) rely on
-  `EVAL_GCP_PROJECT_ID` to choose their Vertex AI project. Because a non-empty
-  `gcp_project_id` in YAML overrides `EVAL_GCP_PROJECT_ID` in `util/gcp.py`
-  (as in `viewer/config/gemini_summarizer_model.yaml`), do not introduce new
-  hardcoded project IDs in checked-in service or viewer configs.
+  deployments (such as separate Google Managed MCP GKE and Cloud Run instances)
+  rely on `EVAL_GCP_PROJECT_ID` to choose their Vertex AI project. Because a
+  non-empty `gcp_project_id` in YAML overrides `EVAL_GCP_PROJECT_ID` in
+  `util/gcp.py` (as in `viewer/config/gemini_summarizer_model.yaml`), do not
+  introduce new hardcoded project IDs in checked-in service or viewer configs.
 - **Canonical tool naming and judge visibility.** All generators must normalize
   MCP tool names to `<server>__<tool>` via `generators/models/tool_naming.py`.
   Note that `goal_completion` needs `include_tool_calls: true` when scoring MCP

@@ -138,7 +138,7 @@ internals; a work item that talks to reporting directly.
     shared `/tmp_sessions` volume (#724), while still honoring explicit
     `GOOGLE_APPLICATION_CREDENTIALS` and Workload Identity / metadata fallback
     (#630, #703).
-  - For OneMCP / Google API MCP endpoints (`authProviderType: google_credentials`):
+  - For Google Managed MCP endpoints (`authProviderType: google_credentials`):
     preserve ADC-only bearer tokens (no OAuth DCR), per-connection/per-turn
     refresh (`headersHelper` in `claude_code.py`, `EVALBENCH_GCLOUD_MCP_TOKEN`
     in `codex_cli.py`, #485), `X-Goog-User-Project` headers, validated
