@@ -21,6 +21,7 @@ from evaluator.progress_reporter import (
 )
 import generators.models as models
 import generators.prompts as prompts
+from util.class_loader import CustomClassNotPermittedError
 
 
 class OneShotOrchestrator(Orchestrator):
@@ -128,6 +129,8 @@ class OneShotOrchestrator(Orchestrator):
                                 "A runner thread timed out and failed to complete within"
                                 f" {timeout_seconds} seconds."
                             )
+                        except CustomClassNotPermittedError:
+                            raise
                         except Exception as e:
 
                             logging.error(f"A runner thread failed: {e}")
@@ -174,6 +177,8 @@ class OneShotOrchestrator(Orchestrator):
             # Setup the core connection just once (for all query types in
             # database)
             core_db = databases.get_database(db_config, actual_db_name)
+        except CustomClassNotPermittedError:
+            raise
         except Exception as e:
             skip_database(sub_datasets[dialect]
                           [database], progress_reporting, None)
