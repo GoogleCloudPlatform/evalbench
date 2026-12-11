@@ -1,5 +1,44 @@
 # Changelog
 
+## [1.24.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.23.0...v1.24.0) (2026-12-11)
+
+
+### Features
+
+* **ci:** switch PR review agent to Antigravity SDK instead of gemini cli ([0c1b3f0](https://github.com/GoogleCloudPlatform/evalbench/commit/0c1b3f01c89a28d08d65e1cbc9d981198cf032eb))
+* **ci:** switch PR review agent to Antigravity SDK with REST review posting ([ed8a11c](https://github.com/GoogleCloudPlatform/evalbench/commit/ed8a11cdffb772030d3de2df35cc176911269f6b))
+* **container:** add EVALBENCH_CONTAINERIZATION_ENABLED server kill switch ([70103c2](https://github.com/GoogleCloudPlatform/evalbench/commit/70103c288d613ed4205223f5fbe2be0d58301558))
+* **container:** add EVALBENCH_CONTAINERIZATION_ENABLED server kill switch ([f0cde44](https://github.com/GoogleCloudPlatform/evalbench/commit/f0cde44e8ec423963c2979c6570a1e1441a8cfd3))
+* **container:** add GKE worker-pool setup, RBAC manifests, example config, and docs ([4dbf797](https://github.com/GoogleCloudPlatform/evalbench/commit/4dbf7970a554fe163ee17090886e0bad075a57f0))
+* **container:** add GKE worker-pool setup, RBAC manifests, example config, and docs ([db97367](https://github.com/GoogleCloudPlatform/evalbench/commit/db97367f96b13afd8db0be1f327db4ed6783f5b6))
+* **container:** manage worker pools on the server and accept boolean containerization ([3d0d996](https://github.com/GoogleCloudPlatform/evalbench/commit/3d0d996e985fcab1ec8901e72de89578f1da74d6))
+* **container:** manage worker pools on the server and accept boolean containerization ([380112e](https://github.com/GoogleCloudPlatform/evalbench/commit/380112e2f4c64a94b6eefdb3f62da0be13503b22))
+* **viewer:** show the min, median, and max of the numeric metrics ([#745](https://github.com/GoogleCloudPlatform/evalbench/issues/745)) ([0d3ab33](https://github.com/GoogleCloudPlatform/evalbench/commit/0d3ab3336effd71ce44634412d5b3c06507e926d))
+
+
+### Bug Fixes
+
+* **ci:** harden head SHA consistency and file/fallback edge cases in PR reviewer ([f919081](https://github.com/GoogleCloudPlatform/evalbench/commit/f919081f6e26a1908b64d81f764016342ebf0450))
+* **ci:** harden WIF credential deny policy, project env fallback, and fork PR guard ([43b5d1d](https://github.com/GoogleCloudPlatform/evalbench/commit/43b5d1d71c4c209dac099a0d2808ce8dfbfc61cf))
+* **ci:** push harness cache image only after verify passes ([#770](https://github.com/GoogleCloudPlatform/evalbench/issues/770)) ([7e9052c](https://github.com/GoogleCloudPlatform/evalbench/commit/7e9052c10241778a57dad62943ce5d2a8c93cf27))
+* **ci:** remove pull_request_target trigger to satisfy zizmor scan ([cbfde31](https://github.com/GoogleCloudPlatform/evalbench/commit/cbfde311fcb954d62378f729a0a8c303547b786d))
+* **databases:** remove mysql.* SELECT grant from MySQL DQL user ([e1ff6a7](https://github.com/GoogleCloudPlatform/evalbench/commit/e1ff6a79ce16fb9322d0b6e727b0c82d47fc2b40))
+* **databases:** remove mysql.* SELECT grant from MySQL DQL user ([a52e80e](https://github.com/GoogleCloudPlatform/evalbench/commit/a52e80ea569aa3664fd8488b83cabe5faf199b93))
+* **deps:** remove the unused pyOpenSSL pin and update packages with advisories ([#747](https://github.com/GoogleCloudPlatform/evalbench/issues/747)) ([624c8e7](https://github.com/GoogleCloudPlatform/evalbench/commit/624c8e7b833e19984f9eea4710589a2dad9baae6))
+* **gemini_cli:** bump pinned @google/gemini-cli to 0.73.0 ([#777](https://github.com/GoogleCloudPlatform/evalbench/issues/777)) ([0cdcb08](https://github.com/GoogleCloudPlatform/evalbench/commit/0cdcb080c9fbc8ed3f62f488ddef7a4fb6670dc7))
+* **generators:** validate project_id and location in QueryDataAPIGene… ([200b758](https://github.com/GoogleCloudPlatform/evalbench/commit/200b7583b69381123733395babcf5a4570bea99c))
+* **generators:** validate project_id and location in QueryDataAPIGenerator ([52d8f7a](https://github.com/GoogleCloudPlatform/evalbench/commit/52d8f7a419611dfb06c731e97e3b4d702696c50e))
+* **reporting:** keep planned agent trials in reports when scores are empty ([92d746a](https://github.com/GoogleCloudPlatform/evalbench/commit/92d746a32c79c3b7c4f282b61dd884ac498a8374))
+* **reporting:** retain planned trials when scores are empty ([7e7af39](https://github.com/GoogleCloudPlatform/evalbench/commit/7e7af399c38b70747f15a032172140748e45c980))
+* **reporting:** skip hardlinks and validate blob_name in GCS artifact uploads ([2b61741](https://github.com/GoogleCloudPlatform/evalbench/commit/2b617410707d223a09e63de591dd67a458cabe5a))
+* **reporting:** skip hardlinks and validate blob_name in GCS artifact uploads ([0a7b20c](https://github.com/GoogleCloudPlatform/evalbench/commit/0a7b20c7ec170ac0f1a9af6dcb628a7d3b158175))
+* **scorers:** handle duplicate SQL rows in RecallMatcher ([aa836c2](https://github.com/GoogleCloudPlatform/evalbench/commit/aa836c20484b24496866e769251d48982a47d78a))
+* **scorers:** ignore duplicate rows in recall match ([72d8b73](https://github.com/GoogleCloudPlatform/evalbench/commit/72d8b737283f609600f80e348083c97428bbf3ae))
+* **scorers:** prevent SKILL.md symlink leaks and FIFO hangs in SkillsBestPractices ([69afb32](https://github.com/GoogleCloudPlatform/evalbench/commit/69afb3296967c912ebaa37640b211b6e00bfdd53))
+* **scorers:** prevent SKILL.md symlink leaks and FIFO hangs in SkillsBestPractices ([a55ee91](https://github.com/GoogleCloudPlatform/evalbench/commit/a55ee91fbfcdc38bf7682ed225388eb3952a473f))
+* **server:** limit the custom classes that the eval server loads ([#734](https://github.com/GoogleCloudPlatform/evalbench/issues/734)) ([1a8f246](https://github.com/GoogleCloudPlatform/evalbench/commit/1a8f2467413b14974e8ba069bdb1f7a8c5493c83))
+* **server:** reject !ENV tags in client configs and isolate SafeLoader ([#769](https://github.com/GoogleCloudPlatform/evalbench/issues/769)) ([41af9f1](https://github.com/GoogleCloudPlatform/evalbench/commit/41af9f1bace3ea1fc68676ec5ba20d5d8fca7541))
+
 ## [1.23.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.22.0...v1.23.0) (2026-12-08)
 
 
