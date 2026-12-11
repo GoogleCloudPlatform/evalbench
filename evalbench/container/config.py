@@ -93,6 +93,13 @@ DEFAULT_INHERITED_ENV = (
 # (`EVALBENCH_MAX_CONCURRENT_PER_POOL`) nor a local config overrides it.
 DEFAULT_MAX_CONCURRENT_PER_POOL = 8
 
+# Server-side kill switch: set to a falsy value (`false`, `0`, `no`, `off`)
+# to disable containerized execution for all new runs and fall back to
+# in-process execution without waiting for clients to edit run configs.
+CONTAINERIZATION_ENABLED_ENV = "EVALBENCH_CONTAINERIZATION_ENABLED"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+
 # What a run config that is sent to the eval server may set under
 # `containerization:`: only whether to enable containerization (either the
 # shorthand `containerization: true|false` or `containerization: {enabled:
@@ -202,9 +209,10 @@ class ContainerizationConfig:
         containerization: true
 
     Worker pools and concurrency come from the eval server deployment
-    (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_MAX_CONCURRENT_PER_POOL`). Local
-    CLI or programmatic configs may also pass a mapping with explicit
-    overrides.
+    (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_MAX_CONCURRENT_PER_POOL`), and local
+    CLI or programmatic configs may pass a mapping with explicit overrides.
+    Setting `EVALBENCH_CONTAINERIZATION_ENABLED` to a falsy value disables
+    containerization for all new runs regardless of run config.
     """
 
     enabled: bool = False
@@ -343,6 +351,33 @@ def clamp_poll_interval(seconds: float) -> float:
     return value
 
 
+def is_containerization_allowed(
+    environ: Optional[dict] = None,
+) -> bool:
+    """Whether the server kill switch allows containerized execution.
+
+    Reads `EVALBENCH_CONTAINERIZATION_ENABLED`. Unset or empty means allowed
+    (each run config still opts in with `containerization: true`). Falsy values
+    (`0`, `false`, `no`, `off`, case-insensitive) disable containerization for
+    all new runs so operators can roll back to in-process execution without
+    changing client configs. Unrecognized values raise `ValueError` so a typo
+    cannot silently bypass the switch.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(CONTAINERIZATION_ENABLED_ENV)
+    if raw is None:
+        return True
+    normalized = raw.strip().lower()
+    if not normalized or normalized in _TRUTHY_ENV_VALUES:
+        return True
+    if normalized in _FALSY_ENV_VALUES:
+        return False
+    raise ValueError(
+        f"{CONTAINERIZATION_ENABLED_ENV} must be a boolean "
+        f"('true'/'false', '1'/'0', 'yes'/'no', 'on'/'off'), got {raw!r}."
+    )
+
+
 def containerization_requested(config: Optional[dict]) -> bool:
     """Whether the run config opts into containerized execution.
 
@@ -445,6 +480,15 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
             f"{type(enabled).__name__}"
         )
     if not enabled:
+        return ContainerizationConfig(enabled=False)
+
+    if not is_containerization_allowed():
+        logging.warning(
+            "Containerized eval execution disabled by %s=%r; running "
+            "in-process.",
+            CONTAINERIZATION_ENABLED_ENV,
+            os.environ.get(CONTAINERIZATION_ENABLED_ENV),
+        )
         return ContainerizationConfig(enabled=False)
 
     backend = str(raw.get("backend", "gke")).lower()
