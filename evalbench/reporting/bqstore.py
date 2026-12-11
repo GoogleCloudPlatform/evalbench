@@ -561,33 +561,6 @@ def _requeue_split_batches(
     return sub_batches[0]
 
 
-def _iter_streaming_batches(
-    rows: Sequence[dict[str, Any]],
-    max_rows: int,
-    max_bytes: int | None = None,
-) -> Iterator[list[dict[str, Any]]]:
-    """Splits JSON rows by both count and serialized byte size for insertAll."""
-    if max_rows <= 0:
-        raise ValueError(f"max_rows must be greater than 0, got {max_rows}")
-    if max_bytes is None:
-        max_bytes = _MAX_STREAMING_REQUEST_BYTES
-    capped_rows = min(max_rows, _MAX_STREAMING_ROWS_PER_REQUEST)
-    batch: list[dict[str, Any]] = []
-    batch_bytes = 0
-    for row in rows:
-        row_bytes = _serialized_row_bytes(row)
-        if batch and (
-            len(batch) >= capped_rows or batch_bytes + row_bytes > max_bytes
-        ):
-            yield batch
-            batch = []
-            batch_bytes = 0
-        batch.append(row)
-        batch_bytes += row_bytes
-    if batch:
-        yield batch
-
-
 def _extract_missing_field_paths(
     errors: Sequence[dict[str, Any]],
 ) -> list[str | None]:
@@ -913,11 +886,12 @@ class BigQueryReporter(Reporter):
                 chunk = chunk.copy()
                 for col in chunk.columns:
                     if str(col).lower() in _SUMMARY_AND_SCORES_INT_COLS_LOWER:
-                        chunk[col] = (
-                            pd.to_numeric(chunk[col], errors="coerce")
-                            .round()
-                            .astype("Int64")
-                        )
+                        numeric = pd.to_numeric(chunk[col], errors="coerce")
+                        if pd.api.types.is_float_dtype(numeric):
+                            numeric = numeric.replace(
+                                [float("inf"), float("-inf")], float("nan")
+                            )
+                        chunk[col] = numeric.round().astype("Int64")
                 float_cols = chunk.select_dtypes(
                     include=["float64", "float32"]
                 ).columns

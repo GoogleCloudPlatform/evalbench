@@ -34,8 +34,8 @@ from reporting.bqstore import (
     _fit_row_to_limit,
     _infer_schema,
     _is_transient_insert_error,
-    _iter_streaming_batches,
     _serialized_row_bytes,
+    _split_aligned_batches,
     _split_dataframe,
 )
 from reporting.report import STORETYPE
@@ -669,16 +669,22 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertNotIn("d_from_dt", rows[1])
         self.assertNotIn("json_str_col", rows[1])
 
-    def test_iter_streaming_batches_splits_by_byte_size(self):
+    def test_split_aligned_batches_splits_by_byte_size(self):
         rows = [
             {"id": "1", "payload": "a" * 80},
             {"id": "2", "payload": "b" * 80},
             {"id": "3", "payload": "c" * 80},
         ]
+        positions = [0, 1, 2]
+        row_ids = ["id-1", "id-2", "id-3"]
         # Each row is ~103 JSON bytes + 64-byte insertAll wrapper (~167 bytes).
-        batches = list(_iter_streaming_batches(rows, max_rows=10, max_bytes=220))
+        batches = _split_aligned_batches(
+            positions, rows, row_ids, max_rows=10, max_bytes=220
+        )
         self.assertEqual(len(batches), 3)
-        self.assertEqual([b[0]["id"] for b in batches], ["1", "2", "3"])
+        self.assertEqual([b[0] for b in batches], [[0], [1], [2]])
+        self.assertEqual([b[1][0]["id"] for b in batches], ["1", "2", "3"])
+        self.assertEqual([b[2] for b in batches], [["id-1"], ["id-2"], ["id-3"]])
 
     def test_float_rounding_is_limited_to_summary_and_scores_int_columns(self):
         schema = [
@@ -1081,27 +1087,55 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
             )
 
         load_reporter = BigQueryReporter(
-            {"gcp_project_id": "test-project", "write_mode": "load"},
+            {
+                "gcp_project_id": "test-project",
+                "dataset_location": "EU",
+                "chunk_size": 2,
+                "write_mode": "load",
+            },
             job_id="job-load",
             run_time=self.run_time,
         )
         self.assertEqual(load_reporter.write_mode, "load")
         self.assertEqual(self.reporter.write_mode, "streaming")
 
-        mock_job = MagicMock()
+        mock_jobs = [MagicMock(), MagicMock(), MagicMock()]
         self.mock_client.load_table_from_dataframe.side_effect = [
             ServiceUnavailable("503 retry"),
-            mock_job,
-            mock_job,
+            mock_jobs[0],
+            mock_jobs[1],
+            mock_jobs[2],
         ]
+        # 3 rows with chunk_size=2 exercises multi-chunk loading, integer
+        # rounding, and ±inf -> <NA> coercion on _SUMMARY_AND_SCORES_INT_COLS.
         summary_df = pd.DataFrame([
             {
                 "metric_name": "goal_completion",
                 "metric_score": "95.6",
                 "correct_results_count": "N/A",
+                "total_results_count": 2,
+                "totalLatencyMs": "inf",
                 "pass_rate": 0.5,
                 "legacy_ratio": 10.0,
-            }
+            },
+            {
+                "metric_name": "exact_match",
+                "metric_score": float("inf"),
+                "correct_results_count": float("-inf"),
+                "total_results_count": 3,
+                "totalLatencyMs": "-inf",
+                "pass_rate": 0.25,
+                "legacy_ratio": 20.5,
+            },
+            {
+                "metric_name": "turn_count",
+                "metric_score": "2.5",
+                "correct_results_count": "1.0",
+                "total_results_count": 4,
+                "totalLatencyMs": 12.4,
+                "pass_rate": 1.0,
+                "legacy_ratio": float("nan"),
+            },
         ])
         load_reporter.store(summary_df, STORETYPE.SUMMARY)
         load_reporter.store_run_stats(
@@ -1109,18 +1143,78 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         )
 
         self.mock_client.insert_rows_json.assert_not_called()
-        self.assertEqual(self.mock_client.load_table_from_dataframe.call_count, 3)
+        # Dataset is ensured once with configured location and exists_ok=True.
+        self.mock_client.create_dataset.assert_called_once()
+        created_ds = self.mock_client.create_dataset.call_args.args[0]
+        self.assertEqual(created_ds.dataset_id, "evalbench")
+        self.assertEqual(created_ds.location, "EU")
+        self.assertTrue(
+            self.mock_client.create_dataset.call_args.kwargs["exists_ok"]
+        )
+
+        # 1 transient failure + 2 summary chunks + 1 run_stats chunk = 4 calls.
+        self.assertEqual(self.mock_client.load_table_from_dataframe.call_count, 4)
         self.assertEqual(mock_sleep.call_count, 1)
-        loaded_summary = self.mock_client.load_table_from_dataframe.call_args_list[1].args[0]
-        self.assertEqual(loaded_summary["metric_score"].iloc[0], 96)
-        self.assertTrue(pd.isna(loaded_summary["correct_results_count"].iloc[0]))
-        self.assertEqual(loaded_summary["pass_rate"].dtype, "float64")
-        self.assertEqual(loaded_summary["legacy_ratio"].iloc[0], "10")
-        loaded_stats_call = self.mock_client.load_table_from_dataframe.call_args_list[2]
+        for job in mock_jobs:
+            job.result.assert_called_once()
+
+        # Verify LoadJobConfig fields on the load calls.
+        for call in self.mock_client.load_table_from_dataframe.call_args_list:
+            job_config = call.kwargs["job_config"]
+            self.assertTrue(job_config.autodetect)
+            self.assertTrue(job_config.allow_quoted_newlines)
+            self.assertEqual(
+                job_config.schema_update_options,
+                [
+                    bigquery.SchemaUpdateOption.ALLOW_FIELD_ADDITION,
+                    bigquery.SchemaUpdateOption.ALLOW_FIELD_RELAXATION,
+                ],
+            )
+            self.assertEqual(
+                job_config.write_disposition,
+                bigquery.job.WriteDisposition.WRITE_APPEND,
+            )
+
+        chunk0 = self.mock_client.load_table_from_dataframe.call_args_list[1].args[0]
+        chunk1 = self.mock_client.load_table_from_dataframe.call_args_list[2].args[0]
+        self.assertEqual(len(chunk0), 2)
+        self.assertEqual(len(chunk1), 1)
+        self.assertEqual(chunk0["metric_score"].iloc[0], 96)
+        self.assertTrue(pd.isna(chunk0["correct_results_count"].iloc[0]))
+        self.assertEqual(chunk0["total_results_count"].iloc[0], 2)
+        self.assertTrue(pd.isna(chunk0["totalLatencyMs"].iloc[0]))
+        self.assertTrue(pd.isna(chunk0["metric_score"].iloc[1]))
+        self.assertTrue(pd.isna(chunk0["correct_results_count"].iloc[1]))
+        self.assertTrue(pd.isna(chunk0["totalLatencyMs"].iloc[1]))
+        self.assertEqual(chunk0["pass_rate"].dtype, "float64")
+        self.assertEqual(chunk0["legacy_ratio"].iloc[0], "10")
+        self.assertEqual(chunk1["metric_score"].iloc[0], 2)
+        self.assertEqual(chunk1["correct_results_count"].iloc[0], 1)
+        self.assertEqual(chunk1["totalLatencyMs"].iloc[0], 12)
+        self.assertTrue(pd.isna(chunk1["legacy_ratio"].iloc[0]))
+
+        loaded_stats_call = self.mock_client.load_table_from_dataframe.call_args_list[3]
         self.assertEqual(
             loaded_stats_call.args[1], "test-project.evalbench.run_stats"
         )
-        self.assertEqual(list(loaded_stats_call.args[0].columns), ["scenario_id", "_3p_score"])
+        self.assertEqual(
+            list(loaded_stats_call.args[0].columns), ["scenario_id", "_3p_score"]
+        )
+
+        # Retry exhaustion: 5 consecutive transient errors re-raise with backoff.
+        self.mock_client.load_table_from_dataframe.reset_mock()
+        mock_sleep.reset_mock()
+        self.mock_client.load_table_from_dataframe.side_effect = (
+            TooManyRequests("429 quota")
+        )
+        with self.assertRaises(TooManyRequests):
+            load_reporter.store(
+                pd.DataFrame([{"job_id": "j1"}]), STORETYPE.CONFIGS
+            )
+        self.assertEqual(self.mock_client.load_table_from_dataframe.call_count, 5)
+        self.assertEqual(
+            [c.args[0] for c in mock_sleep.call_args_list], [2, 4, 8, 16]
+        )
 
     def test_coerce_json_value_recurses_into_record_and_repeated_struct(self):
         schema = [
@@ -1268,6 +1362,161 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertEqual(calls[1].kwargs["row_ids"], [orig_ids[0]])
         self.assertEqual(calls[2].kwargs["row_ids"], [orig_ids[1]])
 
+    @patch("reporting.bqstore.time.sleep")
+    def test_queued_batch_resplits_by_byte_size_after_earlier_schema_change(
+        self, mock_sleep
+    ):
+        # Batch 1 = [r0], queued batch 2 = [r1, r2] under RECORD schema.
+        # After batch 1 hits NotFound and refreshes schema RECORD -> STRING,
+        # re-coercing queued batch 2 grows [r1, r2] past max_bytes so it must
+        # re-split into [r1] and [r2] before calling insert_rows_json.
+        record_table = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField(
+                    "meta",
+                    "RECORD",
+                    fields=[
+                        bigquery.SchemaField("a", "STRING"),
+                        bigquery.SchemaField("b", "STRING"),
+                    ],
+                ),
+            ],
+        )
+        string_table = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField("meta", "STRING"),
+            ],
+        )
+        self.mock_client.get_table.side_effect = [record_table, string_table]
+        self.mock_client.insert_rows_json.side_effect = [
+            NotFound("recreated"),
+            [],
+            [],
+            [],
+        ]
+        df = pd.DataFrame([
+            {"id": "r0-" + "z" * 40, "meta": {"a": "x", "b": "y"}},
+            {"id": "r1", "meta": {"a": "x", "b": "y"}},
+            {"id": "r2", "meta": {"a": "p", "b": "q"}},
+        ])
+        record_rows = _dataframe_to_json_rows(
+            df, record_table.schema, STORETYPE.EVALS
+        )
+        string_rows = _dataframe_to_json_rows(
+            df, string_table.schema, STORETYPE.EVALS
+        )
+        max_bytes = _serialized_row_bytes(record_rows[1]) + _serialized_row_bytes(
+            record_rows[2]
+        )
+        self.assertGreater(
+            _serialized_row_bytes(record_rows[0])
+            + _serialized_row_bytes(record_rows[1]),
+            max_bytes,
+        )
+        self.assertGreater(
+            _serialized_row_bytes(string_rows[1])
+            + _serialized_row_bytes(string_rows[2]),
+            max_bytes,
+        )
+
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", max_bytes):
+            self.reporter.store(df, STORETYPE.EVALS)
+
+        calls = self.mock_client.insert_rows_json.call_args_list
+        self.assertEqual(len(calls), 4)
+        # Call 0 (NotFound) and Call 1 (retry) both sent [r0] with same row_id.
+        self.assertEqual([r["id"] for r in calls[0].args[1]], [df["id"].iloc[0]])
+        self.assertEqual([r["id"] for r in calls[1].args[1]], [df["id"].iloc[0]])
+        self.assertEqual(
+            calls[0].kwargs["row_ids"], calls[1].kwargs["row_ids"]
+        )
+        # Queued batch 2 ([r1, r2]) was re-coerced to STRING and re-split.
+        self.assertEqual([r["id"] for r in calls[2].args[1]], ["r1"])
+        self.assertEqual([r["id"] for r in calls[3].args[1]], ["r2"])
+        self.assertIsInstance(calls[2].args[1][0]["meta"], str)
+        self.assertIsInstance(calls[3].args[1][0]["meta"], str)
+        for call in calls[1:]:
+            self.assertLessEqual(
+                sum(_serialized_row_bytes(r) for r in call.args[1]), max_bytes
+            )
+
+    @patch("reporting.bqstore.time.sleep")
+    def test_no_such_field_schema_lag_resplits_re_coerced_batch_by_byte_size(
+        self, mock_sleep
+    ):
+        record_table = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField(
+                    "meta",
+                    "RECORD",
+                    fields=[
+                        bigquery.SchemaField("a", "STRING"),
+                        bigquery.SchemaField("b", "STRING"),
+                    ],
+                ),
+                bigquery.SchemaField("new_col", "STRING"),
+            ],
+        )
+        string_table = bigquery.Table(
+            "test-project.evalbench.results",
+            schema=[
+                bigquery.SchemaField("id", "STRING"),
+                bigquery.SchemaField("meta", "STRING"),
+                bigquery.SchemaField("new_col", "STRING"),
+            ],
+        )
+        self.mock_client.get_table.side_effect = [record_table, string_table]
+        self.mock_client.insert_rows_json.side_effect = [
+            [
+                {
+                    "index": 0,
+                    "errors": [{
+                        "reason": "invalid",
+                        "message": "no such field: new_col.",
+                    }],
+                },
+                {
+                    "index": 1,
+                    "errors": [{"reason": "stopped", "message": ""}],
+                },
+            ],
+            [],
+            [],
+        ]
+        df = pd.DataFrame([
+            {"id": "r1", "meta": {"a": "x", "b": "y"}, "new_col": "v1"},
+            {"id": "r2", "meta": {"a": "p", "b": "q"}, "new_col": "v2"},
+        ])
+        raw_pair = _dataframe_to_json_rows(
+            df, record_table.schema, STORETYPE.EVALS
+        )
+        escaped_pair = _dataframe_to_json_rows(
+            df, string_table.schema, STORETYPE.EVALS
+        )
+        raw_total = sum(_serialized_row_bytes(r) for r in raw_pair)
+        escaped_total = sum(_serialized_row_bytes(r) for r in escaped_pair)
+        self.assertGreater(escaped_total, raw_total)
+
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", raw_total):
+            self.reporter.store(df, STORETYPE.EVALS)
+
+        calls = self.mock_client.insert_rows_json.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls[0].args[1]), 2)
+        orig_ids = calls[0].kwargs["row_ids"]
+        self.assertEqual([r["id"] for r in calls[1].args[1]], ["r1"])
+        self.assertEqual([r["id"] for r in calls[2].args[1]], ["r2"])
+        self.assertEqual(calls[1].kwargs["row_ids"], [orig_ids[0]])
+        self.assertEqual(calls[2].kwargs["row_ids"], [orig_ids[1]])
+        self.assertIsInstance(calls[1].args[1][0]["meta"], str)
+        self.assertIsInstance(calls[2].args[1][0]["meta"], str)
+
     def test_chunk_size_validation_and_max_rows_per_request_cap(self):
         for bad in (-1, 0, True, False, 1.5, "abc"):
             with self.assertRaises(ValueError, msg=f"chunk_size={bad!r}"):
@@ -1279,13 +1528,30 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(_split_dataframe(pd.DataFrame([{"a": 1}]), -1))
         with self.assertRaises(ValueError):
-            list(_iter_streaming_batches([{"a": 1}], max_rows=0))
+            _split_aligned_batches([0], [{"a": 1}], ["id-0"], max_rows=0, max_bytes=1024)
 
-        # Per-request rows are capped at _MAX_STREAMING_ROWS_PER_REQUEST.
-        rows = [{"id": str(i)} for i in range(5)]
+        # Live _stream() caps per-request rows at _MAX_STREAMING_ROWS_PER_REQUEST
+        # even when chunk_size is larger.
+        large_chunk_reporter = BigQueryReporter(
+            {"gcp_project_id": "test-project", "chunk_size": 10},
+            job_id="job-cap",
+            run_time=self.run_time,
+        )
+        table_obj = bigquery.Table(
+            "test-project.evalbench.configs",
+            schema=[bigquery.SchemaField("id", "STRING")],
+        )
+        self.mock_client.get_table.return_value = table_obj
+        self.mock_client.insert_rows_json.return_value = []
+        df = pd.DataFrame([{"id": str(i)} for i in range(5)])
         with patch("reporting.bqstore._MAX_STREAMING_ROWS_PER_REQUEST", 2):
-            batches = list(_iter_streaming_batches(rows, max_rows=100))
-        self.assertEqual([len(b) for b in batches], [2, 2, 1])
+            large_chunk_reporter.store(df, STORETYPE.CONFIGS)
+        calls = self.mock_client.insert_rows_json.call_args_list
+        self.assertEqual([len(c.args[1]) for c in calls], [2, 2, 1])
+        self.assertEqual(
+            [r["id"] for c in calls for r in c.args[1]],
+            ["0", "1", "2", "3", "4"],
+        )
 
     def test_skipped_oversized_row_error_message_scopes_to_table(self):
         table_obj = bigquery.Table(
