@@ -2,14 +2,25 @@
 
 How to actually run EvalBench's checks, and what a healthy result looks like.
 
+## Contents
+
+- [Environment prerequisites](#environment-prerequisites)
+- [The checks](#the-checks)
+- [Verifying things pytest cannot see](#verifying-things-pytest-cannot-see)
+- [Judging test quality, not just test presence](#judging-test-quality-not-just-test-presence)
+
 ## Environment prerequisites
 
 Three things bite before any test runs.
 
-### 1. Protobuf stubs are gitignored and must be generated
+### 1. Protobuf stubs must stay in sync with `.proto` files
 
-Without them every test module fails at collection with
-`ImportError: cannot import name 'eval_request_pb2' from 'evalproto'`.
+Generated stubs under `evalbench/evalproto/` are tracked in git for wheel
+packaging (#589), while `.github/workflows/pytest.yml` and the Dockerfile run
+`make proto` on every run. Because `verify-package.yml` builds wheels directly
+from git without running `protoc`, PRs that edit `evalbench/evalproto/*.proto`
+must also commit regenerated `*_pb2*.py`/`*.pyi` stubs. Run `make proto`
+locally whenever `.proto` files change or committed stubs drift from them:
 
 ```bash
 make proto
@@ -61,8 +72,13 @@ python -m pip install <pkg> --index-url https://pypi.org/simple
 ### Unit tests (`.github/workflows/pytest.yml`)
 
 ```bash
-cd evalbench && SKIP_CLOUD_TESTS=true python -m pytest -q --ignore=evalbenchtest
+cd evalbench && SKIP_CLOUD_TESTS=true python -m pytest test -q
 ```
+
+Target `test` explicitly (matching CI's `pytest evalbench/test`). Running
+`pytest` at `evalbench/` root also collects `util/test_setup_databases.py`,
+which imports `evalbench.util.flags` alongside `util.flags` and triggers
+`absl.flags.DuplicateFlagError`.
 
 Targeted, while iterating:
 
@@ -170,6 +186,25 @@ A scorer key that isn't registered in `DEFAULT_SCORERS` (in `scorers/score.py`)
 or marked `delegated: true` is silently ignored at runtime — no error, just a
 missing metric. Check `scorers/score.py` to confirm it lands.
 
+### Local gRPC server/client smoke check (without ALTS)
+
+When a change touches `eval_server.py`, `eval_service.py`, `eval_client.py`,
+`util/bindhost.py`, or `util/health.py`, remember that ALTS is unavailable
+outside GCP (#336, #722). Start the server with `--localhost` (binds
+`127.0.0.1:50051`) and connect with `EVALBENCH_INSECURE=true`:
+
+```bash
+PYTHONPATH="$PWD/evalbench:$PWD/evalbench/evalproto" \
+  python evalbench/eval_server.py --localhost &
+EVALBENCH_INSECURE=true python .ci/release/wait_for_grpc.py --timeout 30 --insecure
+curl -sf http://127.0.0.1:8000/readyz
+```
+
+If starting the server with `--localhost` inside a container that publishes port
+`50051`, also set `EVALBENCH_HOST=0.0.0.0`. For local containerized K8s runs,
+EvalBench refuses local kubeconfig unless `EVALBENCH_ALLOW_LOCAL_KUBECONFIG=1`
+is set (#752).
+
 ### A real single-scenario run
 
 Only when tests genuinely can't cover the path, and only after asking the user
@@ -202,10 +237,19 @@ draft warning. Don't report it as a finding.
 
 A green suite proves less than it looks. For each new or modified test, check:
 
-- **It would fail without the change.** If the assertion holds on both sides of
-  the diff, it isn't covering the change.
+- **Mutation check — it would fail without the fix (#568, #633, #766).** Trace
+  reverting the key guard (for example replacing `setdefault` with plain
+  assignment, dropping a lock, or removing a validation branch) and confirm the
+  test fails. Pin the real regression symptom (such as an HTTP `401` rejection)
+  and cover failure paths of mocked helpers (such as a failing `git clone`).
 - **It asserts on values, not just absence of exceptions.** `self.assertEqual(score, 100.0)`
   beats "it ran".
+- **Deterministic concurrency and end-to-end contract tests (#766).** Test
+  thread races with `threading.Barrier` rather than `time.sleep`, and test
+  evaluator-to-scorer handoffs end-to-end instead of hand-crafted dicts alone.
+- **No production guards added solely for test shortcuts (#707).** Reject
+  `hasattr` checks added to production code only to accommodate `object.__new__`
+  test shortcuts. Fix the test fixture instead.
 - **It stubs the model, CLI or database.** A test that reaches a live Vertex
   endpoint is non-deterministic, slow, and will fail in CI. Existing patterns:
   `util/fake_mcp_server.py`, and the autouse stubs opted out of by the
@@ -215,3 +259,18 @@ A green suite proves less than it looks. For each new or modified test, check:
 - **It matches house style.** Tests are `unittest.TestCase` classes in
   `evalbench/test/<subject>_test.py`, with the `sys.path.append` preamble that
   makes the package importable when run directly.
+
+### Empirical evidence for CI-blind paths
+
+GitHub Actions runs offline (`SKIP_CLOUD_TESTS=true`) and does not trigger Cloud
+Build pipelines. Ask for real-run evidence from the **current** revision when a
+PR changes:
+
+- **BigQuery schemas or multi-trial reporting** — live write verification with
+  `num_trials > 1` (`#716`, `#729`).
+- **Cloud Build configs (`.ci/*.cloudbuild.yaml`)** — manual trigger or dry-run
+  verification because PR checks do not run them (`#643`).
+- **LLM judge prompts** — multi-run stability comparison showing score variance
+  before and after the prompt change (`#685`).
+- **GKE, harness credential, or containerization flows** — verified output from
+  the affected runtime (GKE and/or local, `#617`, `#703`, `#709`, `#715`).
