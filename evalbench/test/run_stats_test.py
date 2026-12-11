@@ -330,7 +330,11 @@ def test_store_reports_stores_run_stats_only_if_the_job_has_them():
     assert multi_trial.run_stats == [stats]
 
 
-def test_grpc_service_stores_run_stats(tmp_path):
+@pytest.mark.parametrize("scores, pass_rate, unscored", [
+    ([100, 0], 0.5, 1),
+    ([], None, 3),
+])
+def test_grpc_service_stores_run_stats(tmp_path, scores, pass_rate, unscored):
     # The generated gRPC code imports the proto modules by their bare names.
     proto_dir = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -345,14 +349,22 @@ def test_grpc_service_stores_run_stats(tmp_path):
         [{"eval_id": f"s1_trial_{trial}", "prompt_id": "s1"}
          for trial in range(2)]))
     scores_file = tmp_path / "scores.json"
-    scores_file.write_text(json.dumps(_goal_rows("s1", [100, 0])))
+    scores_file.write_text(json.dumps(_goal_rows("s1", scores)))
 
-    reporter = _Recorder()
+    reporter = CsvReporter({"output_directory": str(tmp_path)}, "job-1", None)
     eval_service._process_results(
         [reporter], "job-1", "now", str(results_file), str(scores_file),
         None, config, {}, [], {"s1": 3})
 
-    assert len(reporter.run_stats) == 1
-    assert list(reporter.run_stats[0]["pass_rate"]) == [0.5]
-    # The job planned 3 trials, and 2 have rows.
-    assert list(reporter.run_stats[0]["unscored_trials"]) == [1]
+    stats = pd.read_csv(tmp_path / "job-1" / "run_stats.csv")
+    assert len(stats) == 1
+    row = stats.iloc[0]
+    assert row["scenario_id"] == "s1"
+    assert row["num_trials"] == 3
+    assert row["scored_trials"] == len(scores)
+    assert row["unscored_trials"] == unscored
+    assert row["status"] == "ERROR"
+    if pass_rate is None:
+        assert pd.isna(row["pass_rate"])
+    else:
+        assert row["pass_rate"] == pass_rate
