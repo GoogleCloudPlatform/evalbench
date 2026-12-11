@@ -199,9 +199,8 @@ datasets/model_configs/gemini_2.5_pro_test_model.yaml
 datasets/model_configs/gemini_3_flash_test_model.yaml
 datasets/model_configs/codex_cli_dak_model.yaml
 
-# Gemini CLI runtime artifacts (keep committed custom commands)
-.gemini/*
-!.gemini/commands/
+# Local Gemini/Antigravity runtime artifacts
+.gemini/
 gha-creds-*.json
 
 
