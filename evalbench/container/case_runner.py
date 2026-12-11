@@ -37,7 +37,7 @@ if os.path.isdir(_PROTO_DIR) and _PROTO_DIR not in sys.path:
     sys.path.insert(0, _PROTO_DIR)
 
 from container.backend import RESULT_BEGIN, RESULT_END  # noqa: E402
-from container.spec import EvalCaseSpec  # noqa: E402
+from container.spec import CONTAINER_WORK_DIR_ROOT, EvalCaseSpec  # noqa: E402
 from util.safepath import contained_path  # noqa: E402
 
 
@@ -99,6 +99,37 @@ def _materialize_env_files(spec: EvalCaseSpec, session_dir: str) -> None:
         logging.info("case: materialized env file %s", path)
 
 
+def _prepare_work_dir(
+    work_dir: str,
+    generator,
+    work_dir_root: str = CONTAINER_WORK_DIR_ROOT,
+) -> None:
+    """Creates the scenario work_dir and gives container-managed paths to a
+    non-root agent user.
+
+    Case pods run as root so Claude Code can drop privileges to `claudeuser`.
+    `EvalCaseSpec.build` re-roots scenario work dirs under
+    `CONTAINER_WORK_DIR_ROOT`, which is outside the sandbox home. Give only
+    paths strictly below that root to the generator's non-root account so a
+    crafted spec cannot chown arbitrary container paths.
+    """
+    os.makedirs(work_dir, exist_ok=True)
+    account_fn = getattr(generator, "_non_root_account", None)
+    account = account_fn() if callable(account_fn) else None
+    if account is None or os.path.islink(work_dir):
+        return
+    root_real = os.path.realpath(work_dir_root)
+    work_real = os.path.realpath(work_dir)
+    if (
+        work_real == root_real
+        or os.path.commonpath([work_real, root_real]) != root_real
+    ):
+        return
+    from generators.models.claude_code import _chown_tree
+
+    _chown_tree(work_dir, account.pw_uid, account.pw_gid)
+
+
 def run_case(case_dir: str) -> dict:
     """Runs the case described by `case_dir` and returns its result payload."""
     from dataset.evalgeminicliinput import EvalGeminiCliRequest
@@ -119,7 +150,7 @@ def run_case(case_dir: str) -> dict:
 
     work_dir = spec.scenario.get("resolved_work_dir")
     if work_dir:
-        os.makedirs(work_dir, exist_ok=True)
+        _prepare_work_dir(work_dir, evaluator.generator)
 
     item = EvalGeminiCliRequest(
         id=str(spec.case_id), payload=json.dumps(spec.scenario))
