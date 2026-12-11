@@ -6,12 +6,15 @@ import logging
 import re
 import requests
 import threading
+import urllib.parse
+from requests.exceptions import HTTPError
 from typing import Dict, Any
 from google.api_core.exceptions import (
     ResourceExhausted,
     ServiceUnavailable,
     DeadlineExceeded,
 )
+from util.gcp import validate_gcp_location, validate_gcp_project_id
 from util.rate_limit import ResourceExhaustedError
 
 # Per-call gRPC deadline in seconds. The API may take a while to respond, but
@@ -61,6 +64,26 @@ def _validate_api_endpoint(endpoint: Any) -> str:
             "service"
         )
     return host
+
+
+def _build_rest_url(
+    api_endpoint: Any, project_id: Any, location: Any
+) -> str:
+    """Validates inputs and constructs the GDA QueryData REST URL.
+
+    Re-validates host, project_id, and location right before URL construction
+    (protecting against post-init mutation or bypassed __init__) and
+    percent-encodes path segments to match OnePlatform REST transcoding.
+    """
+    host = _validate_api_endpoint(api_endpoint)
+    validated_project = validate_gcp_project_id(project_id)
+    validated_location = validate_gcp_location(location)
+    encoded_project = urllib.parse.quote(validated_project, safe="")
+    encoded_location = urllib.parse.quote(validated_location, safe="")
+    return (
+        f"https://{host}/v1beta/projects/{encoded_project}"
+        f"/locations/{encoded_location}:queryData"
+    )
 
 
 # Shared default generation options settings. generate_debug_info is added
@@ -127,12 +150,18 @@ class QueryDataAPIGenerator(QueryGenerator):
     def __init__(self, querygenerator_config: Dict[str, Any]):
         super().__init__(querygenerator_config)
         self.name = "query_data_api"
-        self.project_id = querygenerator_config.get("project_id")
-        self.location = querygenerator_config.get("location", "global")
+        # Validated before the client is built so neither the gRPC client nor
+        # the REST path can send ADC credentials to a caller-chosen host or
+        # traverse out of the :queryData REST path.
+        self.project_id = validate_gcp_project_id(
+            querygenerator_config.get("project_id")
+        )
+        raw_location = querygenerator_config.get("location")
+        self.location = validate_gcp_location(
+            "global" if raw_location is None else raw_location
+        )
         self.context = querygenerator_config.get("context", {})
         self.use_rest_api = querygenerator_config.get("use_rest_api", False)
-        # Validated before the client is built so neither the gRPC client nor
-        # the REST path can send ADC credentials to a caller-chosen host.
         self.api_endpoint = _validate_api_endpoint(
             querygenerator_config.get("api_endpoint")
             or _DEFAULT_API_ENDPOINT
@@ -181,8 +210,10 @@ class QueryDataAPIGenerator(QueryGenerator):
         Executes query via GDA gRPC client library.
         """
         logger = logging.getLogger(__name__)
+        validated_project = validate_gcp_project_id(self.project_id)
+        validated_location = validate_gcp_location(self.location)
         try:
-            parent = f"projects/{self.project_id}/locations/{self.location}"
+            parent = f"projects/{validated_project}/locations/{validated_location}"
             context_obj = gda.QueryDataContext(**self.context)
             gen_options = gda.GenerationOptions(**_DEFAULT_GENERATION_OPTIONS)
 
@@ -194,7 +225,7 @@ class QueryDataAPIGenerator(QueryGenerator):
             )
 
             logger.info(
-                f"Invoking QueryData API for project {self.project_id}"
+                f"Invoking QueryData API for project {validated_project}"
             )
             response = self.client.query_data(
                 request=request, timeout=_REQUEST_TIMEOUT_SECONDS
@@ -218,12 +249,8 @@ class QueryDataAPIGenerator(QueryGenerator):
         missing from PyPI SDK protos.
         """
         logger = logging.getLogger(__name__)
+        url = _build_rest_url(self.api_endpoint, self.project_id, self.location)
         access_token = self._get_access_token()
-
-        url = (
-            f"https://{self.api_endpoint}/v1beta/projects/{self.project_id}"
-            f"/locations/{self.location}:queryData"
-        )
 
         payload = {
             "prompt": prompt,
@@ -243,12 +270,22 @@ class QueryDataAPIGenerator(QueryGenerator):
             url,
             json=payload,
             headers=headers,
-            timeout=_REQUEST_TIMEOUT_SECONDS
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
 
         if resp.status_code in (429, 503, 504):
             raise ResourceExhaustedError(
                 f"GDA REST API rate limited / unavailable ({resp.status_code})"
+            )
+
+        # requests.Response.raise_for_status() only raises for 4xx/5xx, not 3xx;
+        # guard with isinstance(..., int) because MagicMock responses in tests
+        # may leave status_code unset.
+        if isinstance(resp.status_code, int) and 300 <= resp.status_code < 400:
+            raise HTTPError(
+                f"Unexpected redirect ({resp.status_code}) from GDA REST API",
+                response=resp,
             )
 
         resp.raise_for_status()
