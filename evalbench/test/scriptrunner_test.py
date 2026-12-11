@@ -1,0 +1,90 @@
+"""Tests for run_script: the exit code, and the timeout that kills the script."""
+
+import os
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from util import scriptrunner
+from util.config import get_script_timeout
+from util.scriptrunner import TIMEOUT_RETURN_CODE, run_script
+
+
+class TestScriptTimeoutConfig(unittest.TestCase):
+
+    def test_unset_uses_the_default(self):
+        self.assertIsNone(get_script_timeout({}))
+        self.assertEqual(get_script_timeout({}, 3600.0), 3600.0)
+
+    def test_reads_the_same_formats_as_eval_case_timeout(self):
+        self.assertEqual(get_script_timeout({"script_timeout": 90}), 90.0)
+        self.assertEqual(
+            get_script_timeout({"script_timeout": "30m"}, 3600.0), 1800.0)
+
+    def test_rejects_zero_and_text_that_is_not_a_duration(self):
+        for bad in (0, "0s", "soon"):
+            with self.assertRaises(ValueError, msg=bad):
+                get_script_timeout({"script_timeout": bad})
+
+
+class TestRunScript(unittest.TestCase):
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def _script(self, body: str) -> str:
+        path = os.path.join(self.dir, "script.sh")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        return path
+
+    def _log(self, label: str) -> str:
+        path = os.path.join(self.dir, f"{label}_execution.log")
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_returns_the_exit_code_and_logs_the_output(self):
+        script = self._script("echo hello\nexit 3\n")
+        self.assertEqual(run_script(script, self.dir, "setup"), 3)
+        self.assertIn("hello", self._log("setup"))
+
+    def test_a_script_that_finishes_in_time_is_not_killed(self):
+        script = self._script("echo done\n")
+        self.assertEqual(
+            run_script(script, self.dir, "setup", timeout_seconds=30), 0)
+        self.assertNotIn("timed out", self._log("setup"))
+
+    def test_timeout_kills_the_script_and_its_child_processes(self):
+        # The child writes a line every 0.1s. It also holds the output pipe,
+        # so run_script returns only after the child is gone too.
+        script = self._script(
+            '( while true; do echo x >> "$1/beat"; sleep 0.1; done ) &\n'
+            "sleep 300\n")
+        start = time.monotonic()
+        code = run_script(script, self.dir, "setup", timeout_seconds=1)
+        self.assertEqual(code, TIMEOUT_RETURN_CODE)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertIn("timed out after 1s", self._log("setup"))
+
+        beat = os.path.join(self.dir, "beat")
+        size = os.path.getsize(beat)
+        time.sleep(0.5)
+        self.assertEqual(
+            os.path.getsize(beat), size, "The child process still runs.")
+
+    def test_timeout_kills_a_script_that_ignores_sigterm(self):
+        # `trap '' TERM` makes bash and its children ignore SIGTERM, so only
+        # the SIGKILL after the grace period stops them.
+        script = self._script("trap '' TERM\nsleep 300\n")
+        start = time.monotonic()
+        with patch.object(scriptrunner, "_KILL_GRACE_SECONDS", 0.5):
+            code = run_script(script, self.dir, "setup", timeout_seconds=1)
+        self.assertEqual(code, TIMEOUT_RETURN_CODE)
+        self.assertLess(time.monotonic() - start, 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -393,3 +393,19 @@ def get_eval_case_timeout(config: dict) -> Optional[float]:
 
     val = config.get("eval_case_timeout")
     return parse_timeout_seconds(val) if val is not None else None
+
+
+def get_script_timeout(
+    config: dict, default: Optional[float] = None
+) -> Optional[float]:
+    """Returns the `script_timeout` of the run config in seconds, or `default`.
+
+    The limit applies to each run of set_up_script and of tear_down_script.
+    Raises ValueError if the value is 0, because no script can obey it.
+    """
+    val = parse_timeout_seconds((config or {}).get("script_timeout"))
+    if val is None:
+        return default
+    if val <= 0:
+        raise ValueError("script_timeout must be more than 0.")
+    return val

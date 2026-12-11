@@ -2,7 +2,9 @@
 
 Every evaluation entry point (`Eval`, `Interact`, `AgentInteract`) offloads
 its blocking work -- running the orchestrator, then processing results -- to
-a thread, and holds that thread for the whole run: minutes to hours.
+a thread, and holds that thread for the whole run: minutes to hours. `Eval`
+also runs its set-up and tear-down scripts here, one before and one after its
+evaluation.
 
 Those used to go to the event loop's *default* executor, which has two
 problems:
