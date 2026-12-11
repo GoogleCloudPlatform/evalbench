@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from container.config import (
+    CONTAINERIZATION_ENABLED_ENV,
     DEFAULT_CASE_TIMEOUT_SECONDS,
     DEFAULT_CPU_LIMIT,
     DEFAULT_CPU_REQUEST,
@@ -21,6 +22,7 @@ from container.config import (
     WorkerPool,
     clamp_poll_interval,
     containerization_requested,
+    is_containerization_allowed,
     load_containerization_config,
     reject_server_owned_settings,
 )
@@ -748,6 +750,83 @@ class TestEphemeralStorageDefaults(unittest.TestCase):
         self.assertEqual(
             resources["requests"]["ephemeral-storage"],
             DEFAULT_EPHEMERAL_STORAGE_REQUEST)
+
+
+class TestContainerizationKillSwitch(unittest.TestCase):
+
+    def test_unset_empty_and_truthy_values_allow_containerization(self):
+        self.assertTrue(is_containerization_allowed({}))
+        for raw in ("", "   ", "1", "true", "TRUE", " yes ", "On"):
+            with self.subTest(raw=raw):
+                self.assertTrue(
+                    is_containerization_allowed(
+                        {CONTAINERIZATION_ENABLED_ENV: raw}
+                    )
+                )
+
+    def test_falsy_values_disable_containerization(self):
+        for raw in ("0", "false", "FALSE", " no ", "Off"):
+            with self.subTest(raw=raw):
+                self.assertFalse(
+                    is_containerization_allowed(
+                        {CONTAINERIZATION_ENABLED_ENV: raw}
+                    )
+                )
+
+    def test_unrecognized_values_raise_value_error(self):
+        for bad in ("flase", "disabled", "enabled", "2", "maybe"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                    ValueError, CONTAINERIZATION_ENABLED_ENV
+                ):
+                    is_containerization_allowed(
+                        {CONTAINERIZATION_ENABLED_ENV: bad}
+                    )
+
+    def test_loader_falls_back_with_warning_even_without_worker_pools(self):
+        with patch.dict(
+            os.environ, {CONTAINERIZATION_ENABLED_ENV: "false"}, clear=True
+        ):
+            for cfg in (
+                {"containerization": True},
+                {"containerization": {"enabled": True}},
+                _raw(),
+            ):
+                with self.subTest(cfg=cfg):
+                    with self.assertLogs(level="WARNING") as logs:
+                        loaded = load_containerization_config(cfg)
+                    self.assertFalse(loaded.enabled)
+                    self.assertTrue(
+                        any(
+                            CONTAINERIZATION_ENABLED_ENV in m
+                            and "in-process" in m
+                            for m in logs.output
+                        ),
+                        logs.output,
+                    )
+
+    def test_in_process_runs_ignore_invalid_kill_switch_value(self):
+        with patch.dict(
+            os.environ, {CONTAINERIZATION_ENABLED_ENV: "flase"}, clear=True
+        ):
+            for cfg in ({}, {"containerization": False}):
+                with self.subTest(cfg=cfg):
+                    self.assertFalse(load_containerization_config(cfg).enabled)
+            with self.assertRaisesRegex(
+                ValueError, CONTAINERIZATION_ENABLED_ENV
+            ):
+                load_containerization_config({"containerization": True})
+
+    def test_run_config_guard_still_rejects_server_keys_when_disabled(self):
+        with patch.dict(
+            os.environ, {CONTAINERIZATION_ENABLED_ENV: "false"}, clear=True
+        ):
+            with self.assertRaisesRegex(
+                ValueError, r"cannot set containerization\.worker_pools"
+            ):
+                reject_server_owned_settings(
+                    {"containerization": {"enabled": True, "worker_pools": ["p"]}}
+                )
 
 
 if __name__ == "__main__":
