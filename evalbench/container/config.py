@@ -245,8 +245,9 @@ class ContainerizationConfig:
     ttl_seconds_after_finished: int = 900
     # Kubernetes-side deadline. None means "derive from the eval case timeout".
     job_timeout_seconds: Optional[float] = None
-    # Optional cap (seconds) on how long a case may wait for a free worker-pool
-    # slot when every pool is full. None means wait indefinitely.
+    # Optional admission cap (seconds) on how long a containerized run may wait
+    # for its first free worker-pool slot when every pool is full. None means
+    # wait indefinitely.
     slot_wait_timeout_seconds: Optional[float] = None
     taint_key: str = DEFAULT_TAINT_KEY
     taint_value: str = DEFAULT_TAINT_VALUE
