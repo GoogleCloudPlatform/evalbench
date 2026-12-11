@@ -1,0 +1,68 @@
+############################################################
+### Dataset / Eval Items
+############################################################
+dataset_config: datasets/claude-code-tools/claude-code.evalset.json
+dataset_format: agent-format
+
+orchestrator: agent
+model_config: datasets/model_configs/claude_code_model.yaml
+simulated_user_model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+
+############################################################
+### Containerized Execution
+############################################################
+# Runs each scenario in its own short-lived Kubernetes Job on dedicated GKE
+# worker node pools instead of as a subprocess inside the eval server pod.
+# Create the worker pools, RBAC, and `evalbench-case-ksa` once on the cluster:
+#
+#   PROJECT=<gcp-project> CLUSTER=<gke-cluster> LOCATION=<zone-or-region> \
+#     CASE_GSA=<case-gsa>@<gcp-project>.iam.gserviceaccount.com \
+#     evalbench_service/k8s/worker_pools.sh create
+#
+# Worker pools, concurrency, per-case resources, Job timeouts, image, namespace,
+# and service account are managed by the eval server deployment
+# (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_MAX_CONCURRENT_PER_POOL`). Remote run
+# configs only opt in or out (`containerization: true` or `false`).
+# See docs/containerized_evals.md.
+containerization: true
+
+# Per-case timeout enforced inside the case container (the server derives the
+# Kubernetes Job activeDeadlineSeconds as eval_case_timeout + 10m).
+eval_case_timeout: 30m
+
+# Ignored while containerization is enabled (one case per container); kept so
+# switching `containerization: false` still runs cleanly in-process.
+runners:
+  agent_runners: 1
+
+############################################################
+### Scorer Related Configs
+############################################################
+scorers:
+  trajectory_matcher: {}
+  goal_completion:
+    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+  behavioral_metrics:
+    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+  parameter_analysis:
+    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+  turn_count: {}
+  agent_steps: {}
+  end_to_end_latency: {}
+  tool_call_latency: {}
+  token_consumption: {}
+  tokens_processed: {}
+  effective_billed_tokens: {}
+
+############################################################
+### Reporting Related Configs
+############################################################
+reporting:
+  csv:
+    output_directory: 'results'
+  # Optional: each case pod zips and uploads its own sandbox home to
+  # gs://<bucket>/<path_prefix>/<job_id>/<case_id>.zip before exiting.
+  # Grant CASE_GSA create-only object writes on a dedicated bucket/prefix.
+  # gcs_artifacts:
+  #   bucket: '<your-sandbox-artifacts-bucket>'
+  #   path_prefix: 'sandbox-artifacts'
