@@ -10,7 +10,75 @@ from .tool_naming import canonical_tool_name
 import logging
 import os
 import shutil
+import stat
 import sys
+
+
+def write_owner_only_file(
+    path: str, content: str | bytes, base_dir: str
+) -> None:
+    """Writes a file with mode 0600 without following symlinks or hardlinks.
+
+    Walks each directory segment below ``base_dir`` with
+    ``O_DIRECTORY | O_NOFOLLOW``, opens the target with
+    ``O_NOFOLLOW | O_NONBLOCK``, rejects non-regular files and hardlinks
+    (``st_nlink > 1``), and calls ``fchmod(fd, 0o600)`` before truncating and
+    writing.
+    """
+    abs_base = os.path.abspath(base_dir)
+    abs_path = os.path.abspath(path)
+    if (
+        os.path.commonpath([abs_base, abs_path]) != abs_base
+        or abs_path == abs_base
+    ):
+        raise ValueError(
+            f"Path {path!r} escapes base directory {base_dir!r}"
+        )
+    rel_path = os.path.relpath(abs_path, abs_base)
+    parts = rel_path.split(os.sep)
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(
+            f"Path {path!r} is not a valid child of {base_dir!r}"
+        )
+
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        dir_flags |= os.O_CLOEXEC
+        file_flags |= os.O_CLOEXEC
+
+    dir_fd = os.open(abs_base, dir_flags)
+    try:
+        for segment in parts[:-1]:
+            try:
+                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(segment, 0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+
+        fd = os.open(parts[-1], file_flags, 0o600, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing to write non-regular file: {abs_path}")
+            if st.st_nlink > 1:
+                raise OSError(f"Refusing to write hardlinked file: {abs_path}")
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, 0)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(data)
+        finally:
+            if fd != -1:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
 
 
 class AgentCliGenerator(QueryGenerator):
@@ -29,7 +97,10 @@ class AgentCliGenerator(QueryGenerator):
     def _is_shared_sandbox() -> bool:
         """Returns True on the eval server, where the session sandboxes share
         one volume."""
-        return sys.argv[0].endswith("eval_server.py")
+        return (
+            bool(sys.argv)
+            and os.path.basename(sys.argv[0]) == "eval_server.py"
+        )
 
     def _setup_gcloud_credentials(self, env: dict, real_home: str, fake_home: str):
         """Makes gcloud credentials available to the sandboxed CLI.

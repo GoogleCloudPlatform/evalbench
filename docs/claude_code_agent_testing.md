@@ -333,9 +333,11 @@ setup:
 
 ### How it works under the hood
 
-1. `ClaudeCodeGenerator._setup_mcp_servers` writes the translated config to `<fake_home>/.claude/mcp_servers.json`
+1. `ClaudeCodeGenerator._setup_mcp_servers` writes the translated config to `<fake_home>/.claude/mcp_servers.json` with mode `0600`
 2. The CLI is invoked with `--mcp-config <path>` so it loads only the configured servers (no host-machine pollution)
 3. Each scenario runs in a sandboxed `HOME` (`.venv/fake_home_claude/` locally, `/tmp_sessions/<session_id>/fake_home` in gRPC mode)
+
+> **Server mode (`eval_server.py`):** EvalBench does not copy host ADC files or `~/.claude/.credentials.json` onto `/tmp_sessions`, and it omits static `Authorization` bearer tokens from `mcp_servers.json`. Explicit `GOOGLE_APPLICATION_CREDENTIALS` paths stay in place, `CLOUDSDK_CONFIG` points to `<fake_home>/.config/gcloud`, and `headersHelper` mints a fresh Google bearer token on each MCP connection.
 
 ---
 
