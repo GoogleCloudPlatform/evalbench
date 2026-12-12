@@ -38,6 +38,8 @@ if os.path.isdir(_PROTO_DIR) and _PROTO_DIR not in sys.path:
 
 from container.backend import RESULT_BEGIN, RESULT_END  # noqa: E402
 from container.spec import EvalCaseSpec  # noqa: E402
+from util import class_loader  # noqa: E402
+from util.config import disable_yaml_env_expansion  # noqa: E402
 from util.safepath import contained_path  # noqa: E402
 
 
@@ -105,6 +107,8 @@ def run_case(case_dir: str) -> dict:
     from evaluator.agentevaluator import AgentEvaluator
 
     spec = EvalCaseSpec.load_from_dir(case_dir)
+    if not spec.allow_yaml_env:
+        disable_yaml_env_expansion()
     config = spec.resolve_model_paths(case_dir)
     logging.info(
         "case: running %s (job %s) on worker pool %s",
@@ -317,6 +321,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     _configure_logging()
+    # The case config comes from a client, as on the eval server.
+    class_loader.restrict_custom_classes()
 
     case_id = os.environ.get("EVALBENCH_CASE_ID", "unknown")
     try:

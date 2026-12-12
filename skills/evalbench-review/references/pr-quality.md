@@ -8,6 +8,15 @@ and the [Google Style Guides](https://google.github.io/styleguide/) —
 specifically [pyguide](https://google.github.io/styleguide/pyguide.html), since
 this repo is Python throughout (the viewer is Mesop, not TypeScript).
 
+## Contents
+
+- [Size](#size)
+- [Description](#description)
+- [Public open-source hygiene](#public-open-source-hygiene)
+- [Documentation quality](#documentation-quality)
+- [The five properties](#the-five-properties)
+- [Reviewer conduct](#reviewer-conduct)
+
 ## Size
 
 Defect-detection rates fall as diffs grow: reviewers miss more the longer the
@@ -93,6 +102,10 @@ The best exemplar in this repo is commit `6a81e49` (#508): it states what was
 added, why it exists, the mechanism, and the fallback behavior — in prose, in
 the commit body.
 
+Check factual claims in the PR description against the diff: verify claimed
+speedup numbers (`#643`), test counts (`#715`), and stated defaults so stale
+summaries from earlier commits do not land in git history.
+
 ### Titles drive the release
 
 `release-please-config.json` maps Conventional Commit prefixes to changelog
@@ -107,12 +120,31 @@ resulting `vX.Y.Z` tag to PyPI (`google-evalbench`):
 | `docs:` | hidden | no changelog entry |
 
 So the prefix isn't cosmetic — a behavior change titled `chore:` disappears
-from the changelog, and a docs fix titled `feat:` bumps the minor version for
-nothing. An optional scope is conventional here (`fix(deps):`, `refactor(mcp):`).
-Breaking changes need `!` or a `BREAKING CHANGE:` footer.
+from the changelog, a new user-facing config option (such as a new reporting or
+scorer option, `#758`) belongs under `feat:`, and a docs fix titled `feat:`
+bumps the minor version for nothing. An optional scope is conventional here
+(`fix(deps):`, `refactor(mcp):`). Breaking changes need `!` or a
+`BREAKING CHANGE:` footer.
 
 Flag a mismatched prefix as `pr-hygiene` — it's cheap to fix before merge and
 permanent afterward.
+
+## Public open-source hygiene
+
+`GoogleCloudPlatform/evalbench` is a public repository. Flag internal GCP
+project names, internal URLs, internal cluster or service names, or internal
+operational details in code, CI configs, tests, docs, or PR descriptions
+(`#541`, `#549`, `#657`, `#658`). Do not flag references that already exist in
+the repository's checked-in deployment manifests unless the PR adds new
+internal details.
+
+## Documentation quality
+
+- Write user-facing docs in short, plain sentences from the user's point of
+  view instead of dumping internal implementation details (`#541`, `#626`).
+- State runtime caveats and safe defaults explicitly: in-process vs.
+  containerized behavior, `delegated: true` reporter limits, and recommended
+  defaults such as `pass_threshold=100` (`#713`, `#716`, `#766`).
 
 ## The five properties
 
@@ -188,8 +220,14 @@ not a finding.
 
 ## Reviewer conduct
 
-- **Separate blocking from non-blocking.** Prefix optional suggestions with
-  "Nit:" so the author knows what actually gates the merge.
+- **Structure the review clearly.** Start with a concise summary of what you
+  verified, then group findings into **Blocking** (must fix before merge),
+  **Should fix** (important correctness, contract, or coverage gaps), and
+  **Follow-ups (non-blocking) / Nits** (including concrete split proposals for
+  oversized PRs). Prefix optional suggestions with "Nit:".
+- **Ask for a short design doc before deep-reviewing major shifts.** When a PR
+  changes core architecture or security boundaries without prior alignment,
+  request a brief design summary or split plan before auditing every line.
 - **Cite a principle or a precedent, not taste.** "This duplicates
   `util/rate_limit.py`" is actionable; "I'd have done this differently" is not.
 - **Approve when it improves the codebase**, not when it reaches perfection. A
