@@ -201,32 +201,49 @@ def get_scorer_instance(
 def construction_error_metric_name(scorer_name: str, config: dict) -> str:
     """Use a named scorer's public metric name even if construction fails.
 
-    Default scorers are not wrapped. Multi-row category names are unknowable
-    before construction, so this chooses the configured public scorer name.
+    Default scorers are not wrapped. Named binary rubrics have a
+    determinable first criterion index of zero. Other dynamic category
+    names may be unknowable before construction, so use the public name.
     """
     if not isinstance(config, dict) or config.get("delegated", False):
         return scorer_name
     if scorer_name == "python_scorer":
-        return _python_scorer_public_name(config, fallback=scorer_name)
+        return str(_python_scorer_public_name(config, fallback=scorer_name))
     if scorer_name in DEFAULT_SCORERS:
         return scorer_name
 
     target_type = config.get("type")
+    cfg = config
     if not target_type:
         for default_type in DEFAULT_SCORERS:
             if isinstance(config.get(default_type), dict):
                 target_type = default_type
+                cfg = config[default_type]
                 break
 
     if isinstance(target_type, str) and target_type in DEFAULT_SCORERS:
-        return config.get("scorer_name") or scorer_name
+        public_name = str(config.get("scorer_name") or scorer_name)
+        if target_type == "python_scorer":
+            base_name = _python_scorer_public_name(
+                cfg, fallback=target_type)
+            if isinstance(base_name, str):
+                return namedscorer.resolve_named_scorer_name(
+                    public_name, base_name, target_type)
+        if target_type == "binary_rubric_scorer":
+            return namedscorer.resolve_named_scorer_name(
+                public_name, "binary_rubric_scorer_0", target_type)
+        return public_name
     return scorer_name
 
 
 def _scorer_error_row(eval_output_item, scorer_name: str, exc: Exception) -> dict:
-    """Record grader failures as unscored using the existing score row fields."""
+    """Record grader failures using the existing score row fields.
+
+    Agent reporting excludes these errors from scored verdicts;
+    non-agent reporting retains its existing failure accounting.
+    """
     return {
-        "comparator": scorer_name,
+        "comparator": str(scorer_name),
         "score": 0,
         "comparison_error": f"{type(exc).__name__}: {exc}",
         "comparison_logs": None,
