@@ -337,6 +337,8 @@ setup:
 2. The CLI is invoked with `--mcp-config <path>` so it loads only the configured servers (no host-machine pollution)
 3. Each scenario runs in a sandboxed `HOME` (`.venv/fake_home_claude/` locally, `/tmp_sessions/<session_id>/fake_home` in gRPC mode)
 
+> **Server mode (`eval_server.py`):** EvalBench does not copy host ADC or `~/.claude/.credentials.json` into the session sandbox, and it omits the static `Authorization` header from `mcp_servers.json`. Authenticate with Workload Identity, `ANTHROPIC_API_KEY`, or an explicit `GOOGLE_APPLICATION_CREDENTIALS` path. `headersHelper` mints MCP tokens per connection.
+
 ---
 
 ## Scorers

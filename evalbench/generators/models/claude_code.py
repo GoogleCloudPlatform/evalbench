@@ -1,4 +1,4 @@
-from .agent_cli import AgentCliGenerator
+from .agent_cli import AgentCliGenerator, write_owner_only_file
 from . import mcp_client
 from .tool_naming import canonicalize_claude_tool_name
 import subprocess
@@ -41,7 +41,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         # If running via eval_server.py (gRPC), use session-specific path in shared volume
-        self._shared_sandbox = sys.argv[0].endswith("eval_server.py")
+        self._shared_sandbox = self._is_shared_sandbox()
         if self._shared_sandbox:
             session_id = querygenerator_config.get("session_id")
             if not session_id:
@@ -104,19 +104,32 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
                 # If GOOGLE_APPLICATION_CREDENTIALS is already set (e.g.,
                 # Cloud Run mounts ADC at a specific path), copy that single
-                # file into the fake home and point the env var at it.
+                # file into the fake home in local runs. On the eval server,
+                # keep the explicit path in place so credentials are not copied
+                # onto /tmp_sessions.
                 explicit_adc = self.env.get("GOOGLE_APPLICATION_CREDENTIALS")
                 if (
                     explicit_adc
                     and os.path.exists(explicit_adc)
                     and not explicit_adc.startswith("/etc/")
                 ):
-                    os.makedirs(fake_gcloud_dir, exist_ok=True)
-                    fake_adc_path = os.path.join(
-                        fake_gcloud_dir, "application_default_credentials.json")
-                    if os.path.abspath(explicit_adc) != os.path.abspath(fake_adc_path):
-                        shutil.copy2(explicit_adc, fake_adc_path)
-                    self.env["GOOGLE_APPLICATION_CREDENTIALS"] = fake_adc_path
+                    if not self._shared_sandbox:
+                        fake_adc_path = os.path.join(
+                            fake_gcloud_dir,
+                            "application_default_credentials.json",
+                        )
+                        if os.path.abspath(explicit_adc) != os.path.abspath(
+                            fake_adc_path
+                        ):
+                            with open(explicit_adc, "rb") as src_f:
+                                write_owner_only_file(
+                                    fake_adc_path,
+                                    src_f.read(),
+                                    base_dir=self.fake_home,
+                                )
+                        self.env["GOOGLE_APPLICATION_CREDENTIALS"] = (
+                            fake_adc_path
+                        )
                 else:
                     # Local dev: copy the whole gcloud config dir so fresh
                     # `gcloud auth login` credentials (credentials.db,
@@ -140,26 +153,43 @@ class ClaudeCodeGenerator(AgentCliGenerator):
                             logging.warning(f"Could not copy gcloud directory: {e}")
                     fake_adc_path = os.path.join(
                         fake_gcloud_dir, "application_default_credentials.json")
-                    if os.path.exists(fake_adc_path) and "GOOGLE_APPLICATION_CREDENTIALS" not in self.env:
+                    if (
+                        not self._shared_sandbox
+                        and os.path.exists(fake_adc_path)
+                        and "GOOGLE_APPLICATION_CREDENTIALS" not in self.env
+                    ):
                         self.env["GOOGLE_APPLICATION_CREDENTIALS"] = fake_adc_path
 
                 if "CLOUDSDK_CONFIG" not in self.env:
                     self.env["CLOUDSDK_CONFIG"] = fake_gcloud_dir
 
+        # Keep gcloud config inside fake_home on the eval server even when
+        # use_vertex is false (for example API-key mode).
+        if self._shared_sandbox and "CLOUDSDK_CONFIG" not in self.env:
+            self.env["CLOUDSDK_CONFIG"] = os.path.join(
+                self.fake_home, ".config", "gcloud")
+
         # Copy Claude Code auth credentials from real home to fake home so the
-        # CLI can authenticate in the sandboxed environment. Restricted to a
-        # tight allowlist of auth-only files: copying everything (e.g.
-        # settings.json, CLAUDE.md) silently overrides the eval's model config
-        # — settings.json `env`, `model`, and `enabledPlugins` would leak the
-        # local developer's setup into the run.
+        # CLI can authenticate in local sandboxed runs. Skipped on the eval
+        # server so host OAuth tokens are not copied onto /tmp_sessions.
+        # Restricted to a tight allowlist of auth-only files: copying everything
+        # (e.g. settings.json, CLAUDE.md) silently overrides the eval's model
+        # config -- settings.json `env`, `model`, and `enabledPlugins` would
+        # leak the local developer's setup into the run.
         _AUTH_FILE_ALLOWLIST = {".credentials.json"}
         real_claude_dir = os.path.join(self.real_home, ".claude")
-        if os.path.exists(real_claude_dir):
+        if not self._shared_sandbox and os.path.exists(real_claude_dir):
             for fname in _AUTH_FILE_ALLOWLIST:
                 src = os.path.join(real_claude_dir, fname)
                 dst = os.path.join(self.claude_config_dir, fname)
-                if os.path.isfile(src) and not os.path.exists(dst):
-                    shutil.copy2(src, dst)
+                if (
+                    os.path.isfile(src)
+                    and os.path.abspath(src) != os.path.abspath(dst)
+                ):
+                    with open(src, "rb") as src_f:
+                        write_owner_only_file(
+                            dst, src_f.read(), base_dir=self.fake_home
+                        )
 
         self.claude_code_version = querygenerator_config.get(
             "claude_code_version", "claude"
@@ -236,8 +266,11 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
         self.mcp_config_path = os.path.join(
             self.claude_config_dir, "mcp_servers.json")
-        with open(self.mcp_config_path, "w") as f:
-            json.dump(mcp_config, f, indent=2)
+        write_owner_only_file(
+            self.mcp_config_path,
+            json.dumps(mcp_config, indent=2),
+            base_dir=getattr(self, "fake_home", self.claude_config_dir),
+        )
 
         logging.info(f"MCP server config written to {self.mcp_config_path}")
 
@@ -315,9 +348,14 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             config.setdefault(
                 "headersHelper", self._google_credentials_headers_helper(scopes=scopes))
 
-            # Baked static token: the initial value and the fallback for when
-            # headersHelper can't run. headersHelper output takes precedence.
-            if "Authorization" not in headers:
+            # Baked static token: local-only initial value and fallback for
+            # when headersHelper can't run. Skipped in shared-sandbox server
+            # mode so host bearer tokens are not written onto /tmp_sessions;
+            # headersHelper mints a fresh token on every connection.
+            if (
+                "Authorization" not in headers
+                and not self._is_shared_sandbox()
+            ):
                 token = self._fetch_gcloud_access_token(scopes=scopes)
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
@@ -386,6 +424,10 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         HOME is never overridden (doing so points gcloud at the empty
         fake-home config and both commands fail).
         """
+        if scopes:
+            mcp_client.validate_oauth_scopes(scopes)
+        if self._is_shared_sandbox():
+            return ""
         token_env = os.environ.copy()
         adc = self.env.get("GOOGLE_APPLICATION_CREDENTIALS")
         if adc and os.path.exists(adc):
@@ -394,7 +436,6 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # any MCP server that happens to accept it.
         commands = []
         if scopes:
-            mcp_client.validate_oauth_scopes(scopes)
             scopes_str = ",".join(scopes)
             commands.append(
                 [
