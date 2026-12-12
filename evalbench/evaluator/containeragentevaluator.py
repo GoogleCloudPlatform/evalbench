@@ -536,7 +536,8 @@ class ContainerAgentEvaluator:
 
         One difference: each trial is its own case, so the trials of a
         scenario run at the same time. `AgentEvaluator` runs them one after
-        another.
+        another. Each case has its own process, so `shared_sub_goals` is not
+        set.
         """
         trials_of_scenarios = [
             _check_num_trials(

@@ -3,7 +3,13 @@ import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
+from scorers import goalcompletionrate
 from scorers.goalcompletionrate import GoalCompletionRate
+from scorers.prompt.goalcompletion import (
+    SUB_GOALS_RULE,
+    build_goal_completion_prompt,
+    build_sub_goals_prompt,
+)
 
 PLAN = "List the instances, then validate state."
 
@@ -425,6 +431,177 @@ class TestGoalCompletionCriteria(ScorerTestCase):
         self.assertEqual(50.0, score)
 
 
+class TestGoalCompletionTrials(unittest.TestCase):
+    """In a multi-trial run, each trial of a scenario has the same sub-goals."""
+
+    SUB_GOALS = ["The agent lists the instances.", "The agent validates state."]
+
+    def setUp(self):
+        goalcompletionrate._PLAN_SUB_GOALS.clear()
+        self.addCleanup(goalcompletionrate._PLAN_SUB_GOALS.clear)
+        patcher = patch("scorers.goalcompletionrate.get_generator")
+        # A bare MagicMock has every attribute, so it would take JSON mode.
+        self.judge = MagicMock(spec=["generate"])
+        patcher.start().return_value = self.judge
+        self.addCleanup(patcher.stop)
+
+    def replies(self, *replies):
+        """Sets the replies of the judge, in call order."""
+        self.judge.generate.side_effect = [
+            r if isinstance(r, str) else json.dumps(r) for r in replies]
+
+    def prompts(self):
+        return [c.args[0] for c in self.judge.generate.call_args_list]
+
+    def sub_goals(self, goals=SUB_GOALS):
+        return {"sub_goals": [{"goal": goal} for goal in goals]}
+
+    def verdicts(self, *met):
+        return {"success_criteria": [
+            criterion_verdict(i, m, "r") for i, m in enumerate(met, 1)]}
+
+    def score(self, trial=None, shared=True, job_id="job-1", plan=PLAN,
+              model_config="fake_config", **scenario_fields):
+        """Scores one trial. `trial` is None in a run with one trial.
+
+        `shared` is False for a trial in its own container, and for the only
+        trial of a scenario.
+        """
+        scenario = {"id": "s1", "conversation_plan": plan, **scenario_fields}
+        if trial is not None:
+            scenario.update(id=f"s1_trial_{trial}", prompt_id="s1",
+                            trial_index=trial)
+            if shared:
+                scenario["shared_sub_goals"] = True
+        scorer = GoalCompletionRate(
+            {"model_config": model_config}, global_models={})
+        return scorer.compare(
+            "", "", "", "", "", "", "", "",
+            {"conversation_history": "[]", "scenario": scenario,
+             "job_id": job_id},
+            "")
+
+    def test_all_trials_are_graded_on_the_same_sub_goals(self):
+        self.replies(self.sub_goals(), self.verdicts(True, True),
+                     self.verdicts(True, False))
+
+        first = self.score(trial=0)
+        second = self.score(trial=1)
+
+        self.assertEqual((100.0, 50.0), (first[0], second[0]))
+        list_prompt, grade_first, grade_second = self.prompts()
+        # The judge makes the list from the plan, with no conversation.
+        self.assertIn(PLAN, list_prompt)
+        self.assertNotIn("Conversation History", list_prompt)
+        for prompt in (grade_first, grade_second):
+            self.assertIn(
+                "1. The agent lists the instances.\n"
+                "2. The agent validates state.", prompt)
+        # The log has the same form as in a run with one trial.
+        self.assertTrue(second[1].startswith("1/2 sub-goals met."))
+        self.assertIn("[UNMET] The agent validates state. — r", second[1])
+
+    def test_both_prompts_have_the_same_rule_for_sub_goals(self):
+        self.assertIn("Do not merge two outcomes.", SUB_GOALS_RULE)
+        self.assertIn(SUB_GOALS_RULE, build_sub_goals_prompt(PLAN))
+        self.assertIn(
+            SUB_GOALS_RULE, build_goal_completion_prompt(PLAN, "[]", []))
+
+    def test_a_run_with_one_trial_has_one_judge_call(self):
+        self.replies({"sub_goals": [sub_goal("g", True, "r")]})
+
+        score, logs = self.score()
+
+        self.assertEqual(100.0, score)
+        self.assertTrue(logs.startswith("1/1 sub-goals met."))
+        self.assertIn("Conversation History", self.prompts()[0])
+        self.assertEqual(1, self.judge.generate.call_count)
+
+    def test_a_trial_that_shares_no_sub_goals_has_one_judge_call(self):
+        self.replies({"sub_goals": [sub_goal("g", True, "r")]})
+
+        score, _ = self.score(trial=0, shared=False)
+
+        self.assertEqual(100.0, score)
+        self.assertEqual(1, self.judge.generate.call_count)
+        self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS)
+
+    def test_a_plan_that_is_a_list_is_graded(self):
+        plan = ["Approve the plan.", "Verify the file."]
+        self.replies(self.sub_goals(), self.verdicts(True, True),
+                     self.verdicts(True, False))
+
+        scores = [self.score(trial=trial, plan=plan)[0] for trial in (0, 1)]
+
+        self.assertEqual([100.0, 50.0], scores)
+        self.assertEqual(3, self.judge.generate.call_count)
+
+    def test_success_criteria_are_used_as_they_are(self):
+        self.replies(self.verdicts(True))
+
+        score, logs = self.score(
+            trial=0, success_criteria=["The agent answers."])
+
+        self.assertEqual(100.0, score)
+        self.assertTrue(logs.startswith("1/1 success criteria met."))
+        self.assertEqual(1, self.judge.generate.call_count)
+        self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS)
+
+    def test_each_job_judge_and_plan_has_its_own_sub_goals(self):
+        self.replies(self.sub_goals(["a"]), self.verdicts(True),
+                     self.sub_goals(["b"]), self.verdicts(True),
+                     self.sub_goals(["c"]), self.verdicts(True),
+                     self.sub_goals(["d"]), self.verdicts(True))
+
+        self.score(trial=0)
+        self.score(trial=0, job_id="job-2")
+        self.score(trial=0, model_config="other_judge")
+        self.score(trial=0, plan="A different plan.")
+
+        self.assertEqual(
+            {("job-1", "fake_config", PLAN): ["a"],
+             ("job-2", "fake_config", PLAN): ["b"],
+             ("job-1", "other_judge", PLAN): ["c"],
+             ("job-1", "fake_config", "A different plan."): ["d"]},
+            goalcompletionrate._PLAN_SUB_GOALS)
+
+    def test_a_bad_list_of_sub_goals_raises_and_is_not_kept(self):
+        for reply, error in [
+            ("not json", "Invalid JSON in response"),
+            (json.dumps({"sub_goals": []}), "No sub-goals returned"),
+            (json.dumps({"sub_goals": [{"goal": " "}]}),
+             "No sub-goals returned"),
+        ]:
+            with self.subTest(reply=reply):
+                self.replies(reply)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.score(trial=0)
+                self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS)
+
+        # The next trial asks the judge for the list again.
+        self.replies(self.sub_goals(), self.verdicts(True, True))
+        self.assertEqual(100.0, self.score(trial=1)[0])
+
+    def test_a_missing_verdict_raises(self):
+        self.replies(self.sub_goals(), self.verdicts(True))
+
+        with self.assertRaisesRegex(
+                RuntimeError, r"No verdict for sub-goals \[2\]"):
+            self.score(trial=0)
+
+    def test_the_oldest_sub_goals_are_dropped_above_the_limit(self):
+        self.replies(self.sub_goals(["a"]), self.verdicts(True),
+                     self.sub_goals(["b"]), self.verdicts(True))
+
+        with patch.object(goalcompletionrate, "_MAX_PLAN_SUB_GOALS", 1):
+            self.score(trial=0, job_id="job-1")
+            self.score(trial=0, job_id="job-2")
+
+        self.assertEqual(
+            {("job-2", "fake_config", PLAN): ["b"]},
+            goalcompletionrate._PLAN_SUB_GOALS)
+
+
 class _FakeGeminiJudge:
     """A judge with the genai surface that JSON mode needs."""
 
@@ -497,6 +674,30 @@ class TestGoalCompletionJsonMode(unittest.TestCase):
         self.assertEqual(100.0, score)
         self.assertEqual(GOAL_COMPLETION_CRITERIA_SCHEMA,
                          judge.calls[0]["config"].response_schema)
+
+    def test_shared_sub_goals_use_their_schema_then_the_criteria_schema(self):
+        from scorers.prompt.goalcompletion import (
+            GOAL_COMPLETION_CRITERIA_SCHEMA, GOAL_COMPLETION_SUB_GOALS_SCHEMA)
+
+        goalcompletionrate._PLAN_SUB_GOALS.clear()
+        self.addCleanup(goalcompletionrate._PLAN_SUB_GOALS.clear)
+        verdict = {"success_criteria": [criterion_verdict(1, True)]}
+        judge = _FakeGeminiJudge("")
+        judge._call_generate_content = MagicMock(side_effect=[
+            SimpleNamespace(text=json.dumps(reply), candidates=[])
+            for reply in ({"sub_goals": [{"goal": "Lists them"}]},
+                          verdict, verdict)])
+
+        scores = [self.run_scorer(judge, shared_sub_goals=True)[0]
+                  for _ in range(2)]
+
+        self.assertEqual([100.0, 100.0], scores)
+        self.assertEqual(
+            [GOAL_COMPLETION_SUB_GOALS_SCHEMA,
+             GOAL_COMPLETION_CRITERIA_SCHEMA,
+             GOAL_COMPLETION_CRITERIA_SCHEMA],
+            [call.kwargs["config"].response_schema
+             for call in judge._call_generate_content.call_args_list])
 
     def test_judge_with_tools_uses_generate(self):
         judge = _FakeGeminiJudge(

@@ -159,7 +159,7 @@ The [viewer](/README.md#viewer) shows the pass stats for a run with `run_stats.c
 
 ### How to select `num_trials`
 
-A job with `num_trials: N` makes N times the agent calls, the simulated-user calls, and the judge calls of a job with one trial. It also takes N times as long, because the trials run one after another. Each trial uses real quota of the MCP servers and of the cloud resources. The default is `num_trials: 1`.
+A job with `num_trials: N` makes N times the agent calls, the simulated-user calls, and the judge calls of a job with one trial. It also takes N times as long, because the trials run one after another. `goal_completion` makes one more judge call for each scenario without `success_criteria` that runs in more than one trial, except in a containerized run. Each trial uses real quota of the MCP servers and of the cloud resources. The default is `num_trials: 1`.
 
 Use the lowest value that answers your question:
 

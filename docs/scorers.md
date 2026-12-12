@@ -137,6 +137,8 @@ All of these require a `model_config` pointing at the LLM that performs the eval
 
 With `num_trials` above 1, a trial passes if its `goal_completion` score is at or above `pass_threshold` (default 100). See [Stats across trials](/docs/agentic-evals.md#stats-across-trials).
 
+If a scenario without `success_criteria` runs in more than one trial, the judge makes the sub-goals from `conversation_plan` alone, one time, and grades each trial on the same sub-goals. A [containerized run](/docs/containerized_evals.md) is an exception: each trial runs in its own container, so the judge makes the sub-goals again in each trial. A run with one trial makes the sub-goals from the plan and the conversation, so its sub-goals can differ from those of a multi-trial run. To compare the scores of different runs, set `success_criteria`.
+
 ---
 
 ## Skills scorers
