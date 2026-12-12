@@ -78,8 +78,8 @@ Return exactly one entry per criterion.
 """
 
 # Makes the list of sub-goals from the plan alone, with no conversation. The
-# scorer uses it in a multi-trial run, so that each trial of a scenario has
-# the same list.
+# scorer uses it if one process runs all trials of a scenario, so that each
+# trial has the same list.
 GOAL_COMPLETION_SUB_GOALS_PROMPT = """\
 You are an expert evaluator. You prepare the list of outcomes that an AI agent must produce in a
 conversation. A later step judges the agent on this list.

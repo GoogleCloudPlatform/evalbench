@@ -13,6 +13,7 @@ import pytest
 from evaluator.agentevaluator import AgentEvaluator
 from evaluator.trialsnapshot import TrialSnapshot
 from generators.models.agent_cli import AgentCliGenerator
+from scorers import goalcompletionrate
 from work.agentscorework import AgentScoreWork
 
 
@@ -62,8 +63,10 @@ def test_trial_item_labels_scenarios(make_evaluator):
 
     scenarios = json.loads(trial_item.payload)["scenarios"]
     assert scenarios == [
-        {"id": "s1_trial_1", "prompt_id": "s1", "trial_index": 1},
-        {"id": "s2_trial_1", "prompt_id": "s2", "trial_index": 1},
+        {"id": "s1_trial_1", "prompt_id": "s1", "trial_index": 1,
+         "shared_sub_goals": True},
+        {"id": "s2_trial_1", "prompt_id": "s2", "trial_index": 1,
+         "shared_sub_goals": True},
     ]
     assert trial_item.agent_results == []
     assert _ids(item) == ["s1", "s2"]  # The source item is not changed.
@@ -189,6 +192,60 @@ def test_score_rows_get_trial_labels():
     assert scoring_results[1]["prompt_id"] == "s1"
     assert scoring_results[1]["trial_index"] == 1
     assert earlier_row == {"id": "other"}
+
+
+def _judge_prompts(evaluator, item, trials):
+    """Scores each trial of `item` with goal_completion and a mocked judge.
+
+    Returns the prompts that the judge got.
+    """
+    judge = MagicMock(spec=["generate"])
+    # One reply that is valid for each of the three judge prompts.
+    judge.generate.return_value = json.dumps({
+        "sub_goals": [{"goal": "g", "met": True, "reasoning": "r"}],
+        "success_criteria": [{"index": 1, "met": True, "reasoning": "r"}]})
+    with patch.dict(goalcompletionrate._PLAN_SUB_GOALS, clear=True), \
+            patch("scorers.goalcompletionrate.get_generator",
+                  return_value=judge):
+        for trial in range(trials):
+            trial_item = evaluator._trial_item(item, trial)
+            eval_set = json.loads(trial_item.payload)
+            for scenario in eval_set.get("scenarios", [eval_set]):
+                evaluator._finalize_scenario(
+                    scenario, subprocess.CompletedProcess([], 0, "", ""),
+                    [], [], [], trial_item, "job1", {})
+    return [call.args[0] for call in judge.generate.call_args_list]
+
+
+_GOAL_COMPLETION = {"goal_completion": {"model_config": "judge.yaml"}}
+
+
+def test_goal_completion_makes_the_sub_goals_one_time_for_all_trials(
+        make_evaluator):
+    item = _item({"scenarios": [
+        {"id": "s1", "starting_prompt": "p", "conversation_plan": "Plan A."},
+        {"id": "once", "starting_prompt": "p", "conversation_plan": "Plan B.",
+         "num_trials": 1}]})
+
+    prompts = _judge_prompts(
+        make_evaluator(num_trials=3, scorers=_GOAL_COMPLETION), item, trials=3)
+
+    # One call makes the sub-goals of s1, and one call grades each trial.
+    assert sum("Plan A." in prompt for prompt in prompts) == 4
+    # `once` has no second trial, so one call makes the sub-goals and grades.
+    assert sum("Plan B." in prompt for prompt in prompts) == 1
+
+
+def test_goal_completion_makes_one_judge_call_in_a_case_container(
+        make_evaluator):
+    """A case container runs one trial, with `num_trials: 1`."""
+    item = _item({"id": "s1_trial_1", "prompt_id": "s1", "trial_index": 1,
+                  "starting_prompt": "p", "conversation_plan": "Plan A."})
+
+    prompts = _judge_prompts(
+        make_evaluator(num_trials=1, scorers=_GOAL_COMPLETION), item, trials=1)
+
+    assert len(prompts) == 1
 
 
 def _run_and_record(evaluator, dataset):

@@ -649,6 +649,8 @@ class TestMultiTrial(_EvaluatorTestBase):
             self.assertNotIn("num_trials", spec.scenario)
             self.assertIn("prompt_id", spec.scenario)
             self.assertIn("trial_index", spec.scenario)
+            # Each case has its own process, so it cannot share sub-goals.
+            self.assertNotIn("shared_sub_goals", spec.scenario)
 
     def test_failed_trial_row_carries_prompt_id_and_trial_index(self):
         config = {**self.config, "num_trials": 2}

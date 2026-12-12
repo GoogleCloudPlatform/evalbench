@@ -278,6 +278,10 @@ class AgentEvaluator:
             scenario["prompt_id"] = scenario["id"]
             scenario["trial_index"] = trial_index
             scenario["id"] = f"{scenario['id']}_trial_{trial_index}"
+            if min(scenario_trials, self.num_trials) > 1:
+                # This process runs all trials of the scenario, so
+                # goal_completion can grade them on the same sub-goals.
+                scenario["shared_sub_goals"] = True
             trial_scenarios.append(scenario)
 
         if not trial_scenarios:
