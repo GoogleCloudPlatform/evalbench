@@ -1,11 +1,59 @@
 """Utility for dynamically loading custom classes via module paths."""
 
 import importlib
+import inspect
 import os
 import sys
 import threading
 
 _SYS_PATH_LOCK = threading.Lock()
+
+# Env var that lists permitted modules for restricted processes.
+PERMITTED_MODULES_SETTING = "EVALBENCH_CUSTOM_CLASS_MODULES"
+
+# True after restrict_custom_classes().
+_restricted = False
+
+
+class CustomClassNotPermittedError(PermissionError):
+    """Raised when a restricted process blocks a custom class."""
+
+
+def restrict_custom_classes() -> None:
+    """Limits load_custom_class to permitted modules for this process.
+
+    The eval server and case runner call this because their configs come
+    from a client.
+    """
+    global _restricted
+    _restricted = True
+
+
+def _check_permitted_module(class_path: str, mod_name: str) -> None:
+    """Raises PermissionError if a restricted process blocks mod_name.
+
+    Permitted modules come from EVALBENCH_CUSTOM_CLASS_MODULES
+    (comma-separated). Each entry also permits its submodules. Empty blocks
+    all custom classes.
+
+    load_custom_class calls this twice: once for the module in class_path,
+    and once for the module that defines the loaded class.
+    """
+    if not _restricted:
+        return
+    allowed = [
+        name.strip()
+        for name in os.environ.get(PERMITTED_MODULES_SETTING, "").split(",")
+        if name.strip()
+    ]
+    if any(mod_name == name or mod_name.startswith(name + ".")
+           for name in allowed):
+        return
+    raise CustomClassNotPermittedError(
+        f"This process does not load the custom class '{class_path}'. "
+        f"The {PERMITTED_MODULES_SETTING} variable sets the permitted modules "
+        "of the eval server and of a case container."
+    )
 
 
 def _import_with_cwd_fallback(mod_name: str):
@@ -43,6 +91,7 @@ def load_custom_class(class_path: str):
 
     Raises:
         ValueError: If class_path format is invalid.
+        PermissionError: If a restricted process does not permit the module.
         ImportError: If the module cannot be imported.
         AttributeError: If the class does not exist in the module.
 
@@ -60,6 +109,8 @@ def load_custom_class(class_path: str):
             " 'module.submodule.ClassName' or 'module:ClassName'."
         )
 
+    _check_permitted_module(class_path, mod_name)
+
     try:
         mod = _import_with_cwd_fallback(mod_name)
     except ImportError as e:
@@ -72,4 +123,14 @@ def load_custom_class(class_path: str):
             f"Module '{mod_name}' has no attribute or class '{cls_name}'."
         )
 
-    return getattr(mod, cls_name)
+    loaded = getattr(mod, cls_name)
+    # A restricted process loads only classes, not functions or modules, and
+    # only classes that a permitted module defines (not re-exports like
+    # "from subprocess import Popen").
+    if _restricted and not inspect.isclass(loaded):
+        raise CustomClassNotPermittedError(
+            f"This process loads only classes for '{class_path}', not "
+            f"{type(loaded).__name__}."
+        )
+    _check_permitted_module(class_path, getattr(loaded, "__module__", None) or "")
+    return loaded

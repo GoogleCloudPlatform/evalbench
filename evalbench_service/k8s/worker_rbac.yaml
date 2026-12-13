@@ -1,0 +1,53 @@
+# Minimal RBAC for dispatching containerized eval cases, plus the isolated
+# Kubernetes ServiceAccount that case pods run under.
+#
+# - `evalbench-case-dispatcher` (Role + RoleBinding) grants the eval server's
+#   service account (`evalbench-ksa`) only the namespace-scoped permissions
+#   used by `evalbench/container/k8s_backend.py`.
+# - `evalbench-case-ksa` is the ServiceAccount assigned to case pods
+#   (`DEFAULT_SERVICE_ACCOUNT` in `evalbench/container/config.py`). It has no
+#   Kubernetes RBAC bindings and does not mount an API token. Bind it to a
+#   dedicated, least-privilege GCP service account via Workload Identity (for
+#   example with `CASE_GSA=... evalbench_service/k8s/worker_pools.sh rbac`).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: evalbench-case-ksa
+  namespace: evalbench-namespace
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: evalbench-case-dispatcher
+  namespace: evalbench-namespace
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["create", "list", "delete"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create", "list", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: evalbench-case-dispatcher
+  namespace: evalbench-namespace
+subjects:
+- kind: ServiceAccount
+  name: evalbench-ksa
+  namespace: evalbench-namespace
+roleRef:
+  kind: Role
+  name: evalbench-case-dispatcher
+  apiGroup: rbac.authorization.k8s.io

@@ -16,6 +16,7 @@ import os
 import re
 import yaml
 
+from util.config import is_yaml_env_expansion_enabled
 from util.safepath import contained_path
 
 # Where the spec is mounted inside the case container.
@@ -74,6 +75,8 @@ class EvalCaseSpec:
     # Session-uploaded files the config or model YAMLs reference, shipped
     # alongside them. Container-relative filename -> content.
     resource_files: dict[str, str] = field(default_factory=dict)
+    # Whether the case container may expand !ENV tags in YAML configs.
+    allow_yaml_env: bool = True
 
     @classmethod
     def build(
@@ -146,6 +149,7 @@ class EvalCaseSpec:
             model_files=model_files,
             env_files=env_files,
             resource_files=shipper.files,
+            allow_yaml_env=is_yaml_env_expansion_enabled(),
         )
 
     def to_files(self) -> dict[str, str]:
@@ -163,6 +167,7 @@ class EvalCaseSpec:
                     "job_id": self.job_id,
                     "run_time": self.run_time_iso,
                     "env_files": sorted(self.env_files),
+                    "allow_yaml_env": self.allow_yaml_env,
                 },
                 indent=2,
             ),
@@ -230,6 +235,7 @@ class EvalCaseSpec:
             model_files=model_files,
             env_files=env_files,
             resource_files=resource_files,
+            allow_yaml_env=bool(meta.get("allow_yaml_env", True)),
         )
 
     def resolve_model_paths(self, case_dir: str) -> dict:
