@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import shutil
-import sys
 import threading
 import time
 from typing import Optional, Union, Dict, List
@@ -255,7 +254,7 @@ class CodexCliGenerator(AgentCliGenerator):
         write_owner_only_file(
             auth_path,
             json.dumps(payload),
-            base_dir=getattr(self, "fake_home", self.codex_config_dir),
+            base_dir=self.fake_home,
         )
 
     def _setup(self):

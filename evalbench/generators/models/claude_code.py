@@ -6,7 +6,6 @@ import os
 import json
 import logging
 import shlex
-import sys
 import re
 import shutil
 import threading
@@ -269,7 +268,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         write_owner_only_file(
             self.mcp_config_path,
             json.dumps(mcp_config, indent=2),
-            base_dir=getattr(self, "fake_home", self.claude_config_dir),
+            base_dir=self.fake_home,
         )
 
         logging.info(f"MCP server config written to {self.mcp_config_path}")
