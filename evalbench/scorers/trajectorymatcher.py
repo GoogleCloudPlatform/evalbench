@@ -94,11 +94,15 @@ class TrajectoryMatcher(comparator.Comparator):
         if generated_error:
             return 0.0, f"Generation error: {generated_error}"
 
-        expected = golden_execution_result or []
-        actual = generated_execution_result or []
+        expected = [] if golden_execution_result is None else golden_execution_result
+        actual = [] if generated_execution_result is None else generated_execution_result
 
         if not isinstance(expected, list) or not isinstance(actual, list):
             return 0.0, "Trajectory data must be lists."
+
+        if any(not isinstance(tool, str) or not tool.strip()
+               for tools in (expected, actual) for tool in tools):
+            return 0.0, "Trajectory tool names must be non-empty strings."
 
         filter_note = ""
         if self.filter_native_tools:
