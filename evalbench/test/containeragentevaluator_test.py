@@ -190,6 +190,17 @@ class TestGeneratorValidation(_EvaluatorTestBase):
                 {"model_config": path}, self.containerization, FakeBackend(
                     self.containerization))
 
+    def test_rejects_generator_class(self):
+        # get_generator uses `generator_class` and ignores `generator`.
+        path = os.path.join(self.tmp, "custom.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump({"generator": "claude_code",
+                            "generator_class": "subprocess:Popen"}, f)
+        with self.assertRaisesRegex(ValueError, "generator_class"):
+            ContainerAgentEvaluator(
+                {"model_config": path}, self.containerization, FakeBackend(
+                    self.containerization))
+
     def test_rejects_non_path_model_config(self):
         with self.assertRaisesRegex(ValueError, "model_config"):
             ContainerAgentEvaluator(
@@ -893,12 +904,12 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 )
                 # While all 6 RPCs are active and both cluster slots are
                 # saturated, only 2 tasks have entered the shared executor;
-                # measuring before releasing slots avoids ThreadPoolExecutor's
-                # brief handoff race between release_slot() and worker
-                # _idle_semaphore.release().
-                threads_while_saturated = len(
-                    _get_dispatch_executor()._threads
-                )
+                # measure before releasing the slots to avoid the worker
+                # handoff race. A worker can enter backend.wait before
+                # submit() registers it, so take the submit lock to count.
+                executor = _get_dispatch_executor()
+                with executor._shutdown_lock:
+                    threads_while_saturated = len(executor._threads)
             finally:
                 release_gate.set()
                 for t in threads:
@@ -1021,13 +1032,50 @@ class TestOrchestratorSelection(unittest.TestCase):
     def test_enabled_containerization_selects_the_container_evaluator(self):
         from evaluator.agentorchestrator import AgentOrchestrator
 
-        config = {"containerization": {
-            "enabled": True, "image": "i:t", "worker_pools": ["p"]}}
-        orchestrator = AgentOrchestrator(config, [], {})
-        with unittest.mock.patch(
-                "evaluator.containeragentevaluator.ContainerAgentEvaluator"
-        ) as container:
-            self.assertIs(orchestrator._get_evaluator(), container.return_value)
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_WORKER_POOLS": "pool-1,pool-2"}, clear=True
+        ):
+            for cfg_value in (True, {"enabled": True}):
+                with self.subTest(cfg_value=cfg_value):
+                    orchestrator = AgentOrchestrator(
+                        {"containerization": cfg_value}, [], {}
+                    )
+                    with unittest.mock.patch(
+                        "evaluator.containeragentevaluator.ContainerAgentEvaluator"
+                    ) as container:
+                        self.assertIs(
+                            orchestrator._get_evaluator(), container.return_value
+                        )
+
+    def test_kill_switch_falls_back_to_in_process_evaluator(self):
+        from evaluator import get_orchestrator
+        from evaluator.agentorchestrator import AgentOrchestrator
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"},
+            clear=True,
+        ):
+            for cfg_value in (True, {"enabled": True}):
+                with self.subTest(cfg_value=cfg_value):
+                    orchestrator = AgentOrchestrator(
+                        {"containerization": cfg_value}, [], {}
+                    )
+                    with unittest.mock.patch(
+                        "evaluator.agentorchestrator.AgentEvaluator"
+                    ) as in_process:
+                        self.assertIs(
+                            orchestrator._get_evaluator(),
+                            in_process.return_value,
+                        )
+
+            # Unsupported orchestrators still fail validation when disabled.
+            with self.assertRaisesRegex(ValueError, "oneshot"):
+                get_orchestrator(
+                    {"orchestrator": "oneshot", "containerization": True},
+                    [],
+                    {},
+                )
 
     def test_orchestrator_copies_version_incomplete_and_expected_trials(self):
         from evaluator.agentorchestrator import AgentOrchestrator
@@ -1056,14 +1104,16 @@ class TestOrchestratorSelection(unittest.TestCase):
     def test_non_agent_and_streaming_orchestrators_reject_containerization(self):
         from evaluator import get_orchestrator, get_streaming_orchestrator
 
-        cfg = {
-            "orchestrator": "oneshot",
-            "containerization": {"enabled": True, "worker_pools": ["p"]},
-        }
-        with self.assertRaisesRegex(ValueError, "oneshot"):
-            get_orchestrator(cfg, [], {})
-        with self.assertRaisesRegex(ValueError, "streaming"):
-            get_streaming_orchestrator(cfg, [], {})
+        for cfg_value in (True, {"enabled": True, "worker_pools": ["p"]}):
+            with self.subTest(cfg_value=cfg_value):
+                cfg = {
+                    "orchestrator": "oneshot",
+                    "containerization": cfg_value,
+                }
+                with self.assertRaisesRegex(ValueError, "oneshot"):
+                    get_orchestrator(cfg, [], {})
+                with self.assertRaisesRegex(ValueError, "streaming"):
+                    get_streaming_orchestrator(cfg, [], {})
 
 
 class TestEvalServiceWiring(unittest.TestCase):
@@ -1128,19 +1178,27 @@ class TestEvalServiceWiring(unittest.TestCase):
         return container_exec, inprocess_exec
 
     def test_routes_containerized_agent_rpc_to_container_executor(self):
-        cfg = {
-            "orchestrator": "agent",
-            "containerization": {"enabled": True, "worker_pools": ["p"]},
-        }
-        container_exec, inprocess_exec = self._run_eval_rpc(cfg)
-        self.assertGreaterEqual(container_exec.run.call_count, 1)
-        inprocess_exec.run.assert_not_called()
+        for cfg_value in (True, {"enabled": True}):
+            with self.subTest(cfg_value=cfg_value):
+                cfg = {"orchestrator": "agent", "containerization": cfg_value}
+                container_exec, inprocess_exec = self._run_eval_rpc(cfg)
+                self.assertGreaterEqual(container_exec.run.call_count, 1)
+                inprocess_exec.run.assert_not_called()
 
     def test_routes_in_process_rpc_to_default_executor(self):
         cfg = {"orchestrator": "agent"}
         container_exec, inprocess_exec = self._run_eval_rpc(cfg)
         self.assertGreaterEqual(inprocess_exec.run.call_count, 1)
         container_exec.run.assert_not_called()
+
+    def test_kill_switch_routes_containerized_rpc_to_default_executor(self):
+        with unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"}
+        ):
+            cfg = {"orchestrator": "agent", "containerization": True}
+            container_exec, inprocess_exec = self._run_eval_rpc(cfg)
+            self.assertGreaterEqual(inprocess_exec.run.call_count, 1)
+            container_exec.run.assert_not_called()
 
 
 def _now():

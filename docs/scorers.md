@@ -162,6 +162,8 @@ For evaluating agent skill packages rather than tool calls.
 | `model_config` | *required* | Path to the model config for the judging LLM. |
 | `skills_dir` | sandbox paths | Directory to resolve `<skill_name>/SKILL.md` from. Falls back to sandbox paths when unset. |
 
+For sandbox safety, `SKILL.md` must be a regular, single-link UTF-8 file (≤ 256 KiB) with no symlinks inside the skill root. If a harness symlinks local skills into `fake_home` (for example `gemini_cli` `action: link`), set `skills_dir` or copy/install the skill instead.
+
 ---
 
 ## Transform tooling scorers

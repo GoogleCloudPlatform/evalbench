@@ -1,3 +1,4 @@
+import io
 import os
 import tempfile
 import unittest
@@ -173,6 +174,100 @@ class TestGcsReporter(unittest.TestCase):
         names, _ = self._zip_names_and_data(fake_home)
 
         self.assertEqual(names, ["note.txt", "sub/kept.txt"])
+
+    @patch('reporting.gcs_artifact.storage.Client')
+    def test_zip_skips_hardlinks(self, mock_storage_client):
+        """A same-FS hardlink in the sandbox must not copy an external file."""
+        host_dir, fake_home = self._make_sandbox()
+        host_file = os.path.join(host_dir, "host_secret.txt")
+        with open(host_file, "w") as f:
+            f.write("HOST_SECRET")
+        hardlink = os.path.join(fake_home, "hardlinked.txt")
+        nested_hardlink = os.path.join(fake_home, "sub", "nested_hardlink.txt")
+        os.link(host_file, hardlink)
+        os.link(host_file, nested_hardlink)
+
+        self.assertTrue(GcsReporter._is_regular_file(os.path.join(fake_home, "note.txt")))
+        self.assertFalse(GcsReporter._is_regular_file(hardlink))
+        self.assertFalse(GcsReporter._is_regular_file(nested_hardlink))
+
+        with self.assertLogs(level="WARNING") as logs:
+            names, data = self._zip_names_and_data(fake_home)
+
+        self.assertEqual(names, ["note.txt", "sub/kept.txt"])
+        self.assertNotIn(b"HOST_SECRET", data)
+        self.assertIn("hardlinks", "\n".join(logs.output))
+
+    def test_zip_and_upload_dir_rejects_unsafe_blob_names(self):
+        _, fake_home = self._make_sandbox()
+        bucket = MagicMock()
+        bucket.name = "test-bucket"
+
+        for bad_blob in (
+            "",
+            None,
+            ".",
+            "..",
+            "/results/job-1/a.zip",
+            "results/job-1/a.zip/",
+            "results//job-1/a.zip",
+            "results/job-1/../../overwritten.zip",
+            "results/./a.zip",
+            "results\\..\\a.zip",
+            "results/job-1/a b.zip",
+            "results/job-1/a\x00.zip",
+        ):
+            self.assertIsNone(
+                zip_and_upload_dir(fake_home, bucket, bad_blob),
+                f"Expected unsafe blob_name {bad_blob!r} to be rejected",
+            )
+        bucket.blob.assert_not_called()
+
+    @patch('reporting.gcs_artifact.storage.Client')
+    def test_zip_and_upload_blocks_root_symlink_hardlink_and_eval_id_traversal(
+        self, mock_storage_client
+    ):
+        """Regression test for b/591502321."""
+        host_dir, fake_home = self._make_sandbox()
+        host_secrets = os.path.join(host_dir, "host_secrets")
+        os.makedirs(host_secrets)
+        secret_file = os.path.join(host_secrets, "adc_credentials.json")
+        with open(secret_file, "w") as f:
+            f.write("HOST_SECRET")
+
+        uploaded = {}
+
+        class _FakeBucket:
+            name = "test-bucket"
+
+            def blob(self, name):
+                class _Blob:
+                    def upload_from_filename(self, filename, **kwargs):
+                        with open(filename, "rb") as zf:
+                            uploaded[name] = zf.read()
+
+                return _Blob()
+
+        reporter = GcsReporter(self.reporting_config, self.job_id, self.run_time)
+        bucket = _FakeBucket()
+
+        symlink_home = os.path.join(host_dir, "symlink_home")
+        os.symlink(host_secrets, symlink_home)
+        self.assertIsNone(
+            reporter._zip_and_upload(symlink_home, "root_symlink", bucket)
+        )
+        self.assertEqual(uploaded, {})
+
+        os.link(secret_file, os.path.join(fake_home, "hardlinked.json"))
+        uri = reporter._zip_and_upload(fake_home, "../../overwritten", bucket)
+        self.assertEqual(uri, "gs://test-bucket/results/test-job-id/_overwritten.zip")
+        self.assertEqual(list(uploaded), ["results/test-job-id/_overwritten.zip"])
+        with zipfile.ZipFile(
+            io.BytesIO(uploaded["results/test-job-id/_overwritten.zip"])
+        ) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["note.txt", "sub/kept.txt"])
+            for name in zf.namelist():
+                self.assertNotIn(b"HOST_SECRET", zf.read(name))
 
     def test_artifact_blob_name_sanitizes_and_preserves_normal_ids(self):
         from container.backend import is_valid_gcs_uri

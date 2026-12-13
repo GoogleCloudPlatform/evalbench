@@ -103,3 +103,7 @@
 - name: database
   color: e4e669
   description: Database driver or connection pooling logic
+
+- name: gemini-review
+  color: 4285f4
+  description: Trigger an automated Gemini PR review using the evalbench-review skill
