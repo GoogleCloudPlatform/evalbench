@@ -86,18 +86,27 @@ class SkillsTrajectoryMatcher(comparator.Comparator):
         except (json.JSONDecodeError, TypeError):
             return 0.0, "Invalid or missing eval result context."
 
-        scenario = context.get("scenario", {})
-        expected = scenario.get("expected_skills", []) or []
-        actual = context.get("accumulated_skills", []) or []
+        if not isinstance(context, dict) or not isinstance(context.get("scenario", {}), dict):
+            return 0.0, "Invalid or missing eval result context."
+
+        expected = context.get("scenario", {}).get("expected_skills")
+        actual = context.get("accumulated_skills")
+        expected = [] if expected is None else expected
+        actual = [] if actual is None else actual
 
         if not isinstance(expected, list) or not isinstance(actual, list):
             return 0.0, "Skills data must be lists."
+        if any(not isinstance(skill, str) for skills in (expected, actual) for skill in skills):
+            return 0.0, "Skill names must be strings."
 
         if self.ignore_prefix:
             prefix = self.ignore_prefix
             actual = [
                 s[len(prefix):] if s.startswith(prefix) else s for s in actual
             ]
+
+        if any(not skill.strip() for skills in (expected, actual) for skill in skills):
+            return 0.0, "Skill names must be non-empty."
 
         if not expected and not actual:
             return 100.0, "Both expected and actual skill lists are empty."
