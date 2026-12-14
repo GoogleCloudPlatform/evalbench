@@ -32,30 +32,13 @@ class TestAgentEvaluatorEnvSetup(unittest.TestCase):
         # Clean up the temporary directory
         shutil.rmtree(self.test_dir)
 
-    @patch("evaluator.agentevaluator.get_generator")
-    def test_process_scenario_copies_env_files(self, mock_get_generator):
-        # 1. Setup mocks
+    def _process_scenario(self, env_files):
+        """Runs process_scenario with a mock agent CLI for the given env_files."""
         mock_generator = MagicMock(spec=AgentCliGenerator)
         mock_generator.model_api_error.return_value = None
         # Set fake_home on the generator to point to our temp fake_home
         mock_generator.fake_home = self.fake_home
         mock_generator.name = "mock_agent_cli"
-        mock_get_generator.return_value = mock_generator
-
-        # 2. Initialize AgentEvaluator
-        config = {
-            "model_config": "dummy_model_config.yaml",
-            "runners": {"agent_runners": 1}
-        }
-        evaluator = AgentEvaluator(config)
-
-        # 3. Define the scenario with env_files
-        scenario = {
-            "id": "test_scenario",
-            "starting_prompt": "run sleep.py",
-            "max_turns": 1,
-            "env_files": ["env/sleep.py"]
-        }
 
         # Mock the generator's generate/safe_generate to avoid actual CLI execution
         mock_result = MagicMock()
@@ -70,24 +53,63 @@ class TestAgentEvaluatorEnvSetup(unittest.TestCase):
         mock_generator.extract_tools.return_value = []
         mock_generator.extract_skills.return_value = []
 
+        config = {
+            "model_config": "dummy_model_config.yaml",
+            "runners": {"agent_runners": 1}
+        }
+        with patch(
+            "evaluator.agentevaluator.get_generator",
+            return_value=mock_generator,
+        ):
+            evaluator = AgentEvaluator(config)
+
         # Mock finalize_scenario to avoid scoring
         evaluator._finalize_scenario = MagicMock()
 
-        # 4. Run process_scenario
-        eval_result = MagicMock()
         evaluator.process_scenario(
-            scenario=scenario,
-            eval_result=eval_result,
+            scenario={
+                "id": "test_scenario",
+                "starting_prompt": "run sleep.py",
+                "max_turns": 1,
+                "env_files": env_files,
+            },
+            eval_result=MagicMock(),
             job_id="job1",
             metadata={}
         )
 
-        # 5. Verify the file was copied into the sandbox
+    def test_process_scenario_copies_env_files(self):
+        self._process_scenario(["env/sleep.py"])
+
         expected_copied_path = os.path.join(self.fake_home, "env/sleep.py")
         self.assertTrue(os.path.exists(expected_copied_path))
         with open(expected_copied_path, "r") as f:
             content = f.read()
         self.assertEqual(content, "print('mock sleep')")
+
+    def test_process_scenario_skips_env_files_outside_the_session(self):
+        outside = os.path.join(self.test_dir, "outside")
+        os.makedirs(outside)
+        host_file = os.path.join(outside, "host.txt")
+        with open(host_file, "w") as f:
+            f.write("HOST_FILE")
+
+        self._process_scenario(
+            ["../../outside/host.txt", host_file, "env/sleep.py"])
+
+        self.assertEqual(os.listdir(self.fake_home), ["env"])
+        self.assertEqual(os.listdir(outside), ["host.txt"])
+
+    def test_process_scenario_does_not_write_through_a_link_in_fake_home(self):
+        # The agent can write its home, so a link in it can point outside.
+        outside = os.path.join(self.test_dir, "outside")
+        os.makedirs(outside)
+        os.makedirs(self.fake_home)
+        os.symlink(outside, os.path.join(self.fake_home, "env"))
+
+        self._process_scenario(["env/sleep.py"])
+
+        self.assertEqual(os.listdir(outside), [])
 
 
 if __name__ == "__main__":

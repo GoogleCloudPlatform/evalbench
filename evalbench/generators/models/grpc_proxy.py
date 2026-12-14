@@ -14,14 +14,34 @@ import logging
 import traceback
 from generators.models.generator import QueryGenerator
 from evalproto import eval_request_pb2
+from util.context import rpc_id_var
 
 PROXY_QUEUES = {}
 
 
 class GrpcProxyModel(QueryGenerator):
-    def __init__(self, config):
+    def __init__(self, config, session_id=None):
         super().__init__(config)
         self.name = "grpc_proxy"
+        # Server code gives the session ID. A client can upload the model
+        # config, so a "session_id" key in the config has no effect.
+        self.session_id = session_id
+
+    def _session_queues(self):
+        """Returns the queues of the session that owns this request.
+
+        Concurrent sessions must not share queues. A model that has no
+        session ID uses the RPC ID of the caller. A caller that has no RPC
+        ID gets no session. There is no fallback to a different session:
+        that session can be the session of another client.
+        """
+        session_id = self.session_id or rpc_id_var.get(None)
+        queues = PROXY_QUEUES.get(session_id)
+        if queues is None:
+            raise RuntimeError(
+                f"The proxy session {session_id!r} is not active. The model "
+                "uses its session ID, or the RPC ID of the caller.")
+        return queues
 
     def generate_internal(self, prompt: str) -> str:
         # This method seems unused in the bidi flow, can be left as pass
@@ -39,9 +59,7 @@ class GrpcProxyModel(QueryGenerator):
             if not PROXY_QUEUES:
                 raise RuntimeError("PROXY_QUEUES is empty!")
 
-            # Assuming single session per proxy for now
-            session_id = list(PROXY_QUEUES.keys())[0]
-            in_queues_dict, out_queue = PROXY_QUEUES[session_id]
+            in_queues_dict, out_queue = self._session_queues()
 
             def get_val(obj, *keys, default=None):
                 for k in keys:

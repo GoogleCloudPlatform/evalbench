@@ -90,7 +90,14 @@ class EvalExecutor:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 
+# Containerized evaluations run their agents on worker pools, so their thread
+# here only builds case specs and waits on Jobs. Concurrency is bounded by the
+# worker pools' own slots, so this mainly caps concurrent RPCs; idle threads
+# are cheap, and the CI fan-out needs a few hundred.
+_DEFAULT_CONTAINER_EVAL_THREADS = 512
+
 _EVAL_EXECUTOR: Optional[EvalExecutor] = None
+_CONTAINER_EVAL_EXECUTOR: Optional[EvalExecutor] = None
 _EVAL_EXECUTOR_LOCK = threading.Lock()
 
 
@@ -104,3 +111,25 @@ def get_eval_executor() -> EvalExecutor:
             logging.info(
                 "Evaluation executor sized to %d concurrent evaluation(s)", size)
         return _EVAL_EXECUTOR
+
+
+def get_container_eval_executor() -> EvalExecutor:
+    """The pool for containerized evaluations (EVALBENCH_CONTAINER_EVAL_THREADS).
+
+    Separate from `get_eval_executor` so that raising one limit cannot
+    oversubscribe the other: in-process evaluations run agent CLIs on this
+    pod and must stay bounded by its CPU, while containerized ones are
+    nearly idle here.
+    """
+    global _CONTAINER_EVAL_EXECUTOR
+    with _EVAL_EXECUTOR_LOCK:
+        if _CONTAINER_EVAL_EXECUTOR is None:
+            size = size_from_env(
+                "EVALBENCH_CONTAINER_EVAL_THREADS",
+                _DEFAULT_CONTAINER_EVAL_THREADS)
+            _CONTAINER_EVAL_EXECUTOR = EvalExecutor(
+                "evalbench-container-eval", size)
+            logging.info(
+                "Containerized evaluation executor sized to %d concurrent "
+                "evaluation(s)", size)
+        return _CONTAINER_EVAL_EXECUTOR

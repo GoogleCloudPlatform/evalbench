@@ -3,17 +3,41 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
+import re
 import threading
 import time
 
 from container.config import ContainerizationConfig, WorkerPool
 from container.spec import EvalCaseSpec
 
+_GCS_URI_RE = re.compile(r"^gs://([A-Za-z0-9._-]+)/([^\s\x00-\x1f\x7f]+)$")
+
+
+def is_valid_gcs_uri(uri: Any) -> bool:
+    """Returns True if `uri` is a well-formed `gs://<bucket>/<object>` URI."""
+    if not isinstance(uri, str):
+        return False
+    match = _GCS_URI_RE.fullmatch(uri)
+    if not match:
+        return False
+    bucket, obj = match.groups()
+    if bucket in (".", ".."):
+        return False
+    return all(part and part not in (".", "..") for part in obj.split("/"))
+
+
 # The case runner brackets its JSON payload with these so the orchestrator can
 # recover the result from container logs regardless of what else the harness,
 # uv, or the agent printed.
 RESULT_BEGIN = "===EVALBENCH_CASE_RESULT_BEGIN==="
 RESULT_END = "===EVALBENCH_CASE_RESULT_END==="
+
+_RESULT_BEGIN_LINE_RE = re.compile(
+    rf"^{re.escape(RESULT_BEGIN)}\r?$", re.MULTILINE
+)
+_RESULT_END_LINE_RE = re.compile(
+    rf"^{re.escape(RESULT_END)}\r?$", re.MULTILINE
+)
 
 
 @dataclass
@@ -34,6 +58,16 @@ class CaseResult:
     # The agent CLI version the case ran, as resolved inside the container.
     agent_version: Optional[str] = None
     timed_out: bool = False
+    # Set when the harness or the cluster failed the case, so callers do not
+    # score it against the agent: "capacity" (no node could take the pod),
+    # "startup" (the container could not start), "timeout", "cancelled" or
+    # "infrastructure". None when the case itself reported the error.
+    failure_category: Optional[str] = None
+    # Where the case pod uploaded its sandbox home, when
+    # `reporting.gcs_artifacts` is configured. Populated from succeeded pods;
+    # failed Kubernetes Jobs ignore `RESULT_BEGIN` payloads, though the pod
+    # still uploads its sandbox archive to GCS on caught crashes for debugging.
+    artifact_uri: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -47,6 +81,7 @@ class CaseResult:
             scoring_results=payload.get("scoring_results") or [],
             error=payload.get("error"),
             agent_version=payload.get("agent_version"),
+            artifact_uri=payload.get("artifact_uri"),
         )
 
 
@@ -208,18 +243,61 @@ def extract_result_payload(logs: str) -> Optional[dict]:
     """
     import json
 
-    # The case runner escapes `=` inside the payload (see
-    # `case_runner._emit`), so a marker can only occur where the runner wrote
-    # one, never inside a prompt or agent output it echoes.
-    begin = logs.rfind(RESULT_BEGIN)
-    if begin == -1:
+    # The case runner writes each marker on its own line and escapes `=` inside
+    # the payload (see `case_runner._emit`), so line-anchored markers only match
+    # standalone delimiter lines, never text embedded inside another log line.
+    begin_matches = list(_RESULT_BEGIN_LINE_RE.finditer(logs))
+    if not begin_matches:
         return None
-    start = begin + len(RESULT_BEGIN)
-    end = logs.find(RESULT_END, start)
-    if end == -1:
+    last_begin = begin_matches[-1]
+    end_match = _RESULT_END_LINE_RE.search(logs, last_begin.end())
+    if end_match is None:
         return None
     try:
-        payload = json.loads(logs[start:end].strip())
+        payload = json.loads(logs[last_begin.end():end_match.start()].strip())
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def validate_result_payload(
+    payload: dict, expected_case_id: str
+) -> Optional[str]:
+    """Checks a parsed result payload's shape and case identity.
+
+    Returns an error description when the payload is malformed (e.g. an empty
+    ``{}`` or a payload belonging to another case), or None when valid.
+    """
+    if "agent_results" not in payload and "error" not in payload:
+        return "payload is missing both 'agent_results' and 'error'"
+    reported_case_id = payload.get("case_id")
+    if (
+        reported_case_id is not None
+        and str(reported_case_id) != str(expected_case_id)
+    ):
+        return (
+            f"payload case_id {reported_case_id!r} does not match expected "
+            f"{expected_case_id!r}"
+        )
+    for field_name in ("agent_results", "scoring_results"):
+        val = payload.get(field_name)
+        if val is not None and not isinstance(val, list):
+            return f"payload {field_name!r} must be a list, got {type(val).__name__}"
+    err = payload.get("error")
+    if err is not None and not isinstance(err, str):
+        return f"payload 'error' must be a string, got {type(err).__name__}"
+    artifact_uri = payload.get("artifact_uri")
+    if artifact_uri is not None and not is_valid_gcs_uri(artifact_uri):
+        return (
+            f"payload 'artifact_uri' must be a valid gs:// URI, "
+            f"got {artifact_uri!r}"
+        )
+    for row in payload.get("agent_results") or []:
+        if isinstance(row, dict) and row.get("artifact_uri") is not None:
+            row_uri = row["artifact_uri"]
+            if not is_valid_gcs_uri(row_uri):
+                return (
+                    f"payload row 'artifact_uri' must be a valid gs:// URI, "
+                    f"got {row_uri!r}"
+                )
+    return None

@@ -17,6 +17,7 @@ graph LR
         DBUTIL[databases/util.py]
         SCORE[scorers/<br/>dbtscorer.py]
         REPORT[reporting/<br/>gcs_artifact.py]
+        CONTAINER[container/<br/>k8s_backend.py]
         SESSION[util/session.py]
         EVALBENCH[evalbench.py<br/>util/sanitizer.py<br/>etc.]
     end
@@ -42,6 +43,7 @@ graph LR
         CSQL_PG["cloud-sql-python-connector<br/>[pg8000]"]
         CSQL_TDS["cloud-sql-python-connector<br/>[pytds]"]
         PGBQ[pandas-gbq]
+        GAUTH["google-auth &ge;2.55.2"]
     end
 
     subgraph SQL ["DB drivers / ORM"]
@@ -73,6 +75,7 @@ graph LR
     subgraph INFRA ["Infra / runtime"]
         GRPC[grpcio &ge;1.80]
         GRPCT[grpcio-tools]
+        K8S[kubernetes]
         JSCHEMA[jsonschema]
         RL[ratelimit]
         BACKOFF[backoff]
@@ -98,6 +101,7 @@ graph LR
 
     GEN_DEA --> A2A
     GEN_DEA --> GDA
+    GEN_DEA --> GAUTH
 
     DB --> SQLA
     DB --> SQLA_SP
@@ -111,6 +115,7 @@ graph LR
     DB --> CSQL_PG
     DB --> CSQL_TDS
     DB --> PGBQ
+    DB --> GAUTH
 
     DBUTIL --> SECRETS
     DBUTIL --> REDIS
@@ -120,6 +125,8 @@ graph LR
     SCORE --> DBT_PG
 
     REPORT --> STORAGE
+
+    CONTAINER --> K8S
 
     SESSION --> FIRESTORE
     SESSION --> STORAGE
@@ -153,14 +160,14 @@ graph LR
     classDef infra fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
     classDef dev fill:#f5f5f4,stroke:#78716c,color:#44403c
 
-    class GEN_SDK,GEN_AGENT,GEN_DEA,DB,DBUTIL,SCORE,REPORT,SESSION,EVALBENCH internal
+    class GEN_SDK,GEN_AGENT,GEN_DEA,DB,DBUTIL,SCORE,REPORT,CONTAINER,SESSION,EVALBENCH internal
     class GENAI,ANTHROPIC,A2A,ADK,GDA llm
-    class SPANNER,SQLA_SP,BIGTABLE,SECRETS,FIRESTORE,STORAGE,IAM,ALLOY,CSQL_PG,CSQL_TDS,PGBQ gcp
+    class SPANNER,SQLA_SP,BIGTABLE,SECRETS,FIRESTORE,STORAGE,IAM,ALLOY,CSQL_PG,CSQL_TDS,PGBQ,GAUTH gcp
     class SQLA,SQLA_TDS,PYMYSQL,PYMONGO,MONGOMOCK,REDIS sql
     class SQLGLOT,SQLPARSE parse
     class DBT_CORE,DBT_BQ,DBT_PG dbt
     class PANDAS,ARROW,PROTO data
-    class GRPC,GRPCT,JSCHEMA,RL,BACKOFF,AIOLOG,YAMLENV,ABSL,GITPY,RICH,TAB infra
+    class GRPC,GRPCT,K8S,JSCHEMA,RL,BACKOFF,AIOLOG,YAMLENV,ABSL,GITPY,RICH,TAB infra
     class PYCS,PYTEST dev
 ```
 

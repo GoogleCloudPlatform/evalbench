@@ -7,6 +7,7 @@ Reference documentation for [EvalBench](/README.md). Start with the [main README
 | Doc | Contents |
 |---|---|
 | [Agentic evaluations](/docs/agentic-evals.md) | Execution model, sandboxing, and tool paradigms. Start here. |
+| [Containerized eval cases](/docs/containerized_evals.md) | Run each Claude Code eval case in its own GKE Kubernetes Job on dedicated worker pools. |
 | [Gemini CLI](/docs/gemini_cli_agent_testing.md) | Setup and configuration for evaluating Gemini CLI. |
 | [Claude Code](/docs/claude_code_agent_testing.md) | Setup and configuration for evaluating Claude Code. |
 | [Codex CLI](/docs/codex_cli_agent_testing.md) | Setup and configuration for evaluating Codex CLI. |

@@ -19,6 +19,7 @@ from util.config import get_eval_case_timeout
 from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from evaluator.trialsnapshot import TrialSnapshot, check_resettable
+from util.safepath import contained_path
 from work.agentscorework import AgentScoreWork
 import json
 import subprocess
@@ -85,6 +86,10 @@ class AgentEvaluator:
             self.config.get("num_trials", 1), "the run config")
         # Set if the job stops before all trials ran.
         self.incomplete_reason: str | None = None
+        # The number of trials that each scenario id must run in. It is set
+        # for a job with more than one trial. The run stats use it to find
+        # the trials that did not run.
+        self.expected_trials: Dict[str, int] = {}
 
     def evaluate(
         self,
@@ -130,6 +135,7 @@ class AgentEvaluator:
             # after the first, so a trial does not see the files of an
             # earlier one.
             if self.num_trials > 1:
+                self.expected_trials = self._expected_trials(dataset)
                 snapshot = TrialSnapshot(
                     getattr(self.generator, "fake_home", None),
                     self._work_dirs_to_reset(dataset))
@@ -197,6 +203,16 @@ class AgentEvaluator:
                     work_dirs.append(work_dir)
         return work_dirs
 
+    def _expected_trials(self, dataset: List[Any]) -> Dict[str, int]:
+        """Returns the number of trials that each scenario id must run in."""
+        expected = {}
+        for item in dataset:
+            eval_set = json.loads(item.payload)
+            for scenario in eval_set.get("scenarios", [eval_set]):
+                expected[scenario["id"]] = min(
+                    self._scenario_num_trials(scenario), self.num_trials)
+        return expected
+
     def _scenario_num_trials(self, scenario: Dict[str, Any]) -> int:
         """Returns the scenario's own num_trials, or the run value if it has none."""
         return _check_num_trials(
@@ -262,6 +278,10 @@ class AgentEvaluator:
             scenario["prompt_id"] = scenario["id"]
             scenario["trial_index"] = trial_index
             scenario["id"] = f"{scenario['id']}_trial_{trial_index}"
+            if min(scenario_trials, self.num_trials) > 1:
+                # This process runs all trials of the scenario, so
+                # goal_completion can grade them on the same sub-goals.
+                scenario["shared_sub_goals"] = True
             trial_scenarios.append(scenario)
 
         if not trial_scenarios:
@@ -304,10 +324,18 @@ class AgentEvaluator:
         fake_home = getattr(self.generator, "fake_home", None)
         if fake_home:
             session_dir = os.path.dirname(fake_home)
+            env_dir = os.path.join(session_dir, "env_files")
             env_files = scenario.get("env_files", [])
             for env_file in env_files:
-                src_path = os.path.join(session_dir, "env_files", env_file)
-                dest_path = os.path.join(fake_home, env_file)
+                # The scenario comes from the dataset, so the name is untrusted.
+                try:
+                    src_path = contained_path(env_dir, env_file)
+                    dest_path = contained_path(fake_home, env_file)
+                except ValueError as e:
+                    logging.warning(
+                        "Skipped an env file of scenario %s: %s",
+                        scenario.get("id"), e)
+                    continue
                 if os.path.exists(src_path):
                     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                     shutil.copy2(src_path, dest_path)

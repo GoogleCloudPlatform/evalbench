@@ -16,6 +16,9 @@ import os
 import re
 import yaml
 
+from util.config import is_yaml_env_expansion_enabled
+from util.safepath import contained_path
+
 # Where the spec is mounted inside the case container.
 CASE_DIR = "/etc/evalbench-case"
 
@@ -46,6 +49,168 @@ MAX_SHIPPED_RESOURCE_BYTES = 256 * 1024
 # not exist in a fresh container.
 CONTAINER_WORK_DIR_ROOT = "/tmp/evalbench-work"
 
+# Scenario keys needed to execute a case inside its container. Everything else
+# (expected_trajectory, expected_skills, success_criteria, binary_rubric, or
+# any custom golden fields) stays on the eval server for server-side scoring
+# and is never mounted into `/etc/evalbench-case/scenario.json`.
+POD_SCENARIO_KEYS = frozenset({
+    "id",
+    "starting_prompt",
+    "max_turns",
+    "env",
+    "env_files",
+    "resolved_work_dir",
+    "eval_case_timeout",
+    "prompt_id",
+    "trial_index",
+})
+
+# Scorers that inspect the agent's local sandbox (`fake_home`) inside the case
+# container and read no scenario answer keys. All other scorers run on the eval
+# server against the trusted, unstripped scenario.
+_ALWAYS_POD_SCORER_TYPES = frozenset({
+    "dataform_compile",
+    "dataform_run",
+    "dbt_compile",
+    "dbt_run",
+})
+_SANDBOX_OPTIONAL_POD_SCORER_TYPE = "skills_best_practices"
+_POD_SCORER_TYPES = (
+    _ALWAYS_POD_SCORER_TYPES | {_SANDBOX_OPTIONAL_POD_SCORER_TYPE}
+)
+
+
+def _needs_conversation_plan(scenario: dict) -> bool:
+    """Returns True when a scenario can invoke SimulatedUser inside the pod."""
+    raw = scenario.get("max_turns", 1)
+    if isinstance(raw, bool):
+        return False
+    try:
+        return int(raw) > 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_scenario_for_pod(scenario: dict) -> dict:
+    """Returns only the execution fields a case container needs."""
+    allowed = set(POD_SCENARIO_KEYS)
+    if _needs_conversation_plan(scenario):
+        allowed.add("conversation_plan")
+    return {
+        key: copy.deepcopy(value)
+        for key, value in scenario.items()
+        if key in allowed
+    }
+
+
+# Built-in server-side scorers from `scorers.score.DEFAULT_SCORERS`. Matched
+# before named-scorer `type` / nested-dict inspection so a built-in server
+# scorer name is never misrouted into a case pod.
+_BUILTIN_SERVER_SCORER_TYPES = frozenset({
+    "exact_match",
+    "recall_match",
+    "set_match",
+    "llmrater",
+    "regexp_matcher",
+    "returned_sql",
+    "executable_sql",
+    "trajectory_matcher",
+    "skills_trajectory",
+    "goal_completion",
+    "behavioral_metrics",
+    "parameter_analysis",
+    "turn_count",
+    "agent_steps",
+    "end_to_end_latency",
+    "tool_call_latency",
+    "token_consumption",
+    "tokens_processed",
+    "effective_billed_tokens",
+    "binary_rubric_scorer",
+    "python_scorer",
+    "dataform_cloud_compile",
+    "dataform_cloud_run",
+    "dataset_quality",
+    "analytics_scorer",
+})
+
+
+def _pod_scorer_type_and_cfg(
+    scorer_name: str, scorer_config: Any
+) -> tuple[Optional[str], dict]:
+    """Returns `(scorer_type, inner_cfg)` if the scorer needs pod `fake_home`."""
+    cfg = scorer_config if isinstance(scorer_config, dict) else {}
+    if cfg.get("delegated", False):
+        return None, {}
+    if scorer_name in _POD_SCORER_TYPES:
+        return scorer_name, cfg
+    if scorer_name in _BUILTIN_SERVER_SCORER_TYPES:
+        return None, {}
+    # Mirror `scorers.score.get_scorer_instance`: only inspect nested dicts
+    # when `type` is falsy.
+    target_type = cfg.get("type")
+    if target_type:
+        if isinstance(target_type, str) and target_type in _POD_SCORER_TYPES:
+            return target_type, cfg
+        return None, {}
+    for pod_type in _POD_SCORER_TYPES:
+        nested = cfg.get(pod_type)
+        if isinstance(nested, dict):
+            return pod_type, nested
+    return None, {}
+
+
+def is_pod_local_scorer(scorer_name: str, scorer_config: Any) -> bool:
+    """Returns True when this scorer must run inside the case container."""
+    if scorer_config is not None and not isinstance(
+        scorer_config, (dict, bool)
+    ):
+        return False
+    scorer_type, inner_cfg = _pod_scorer_type_and_cfg(
+        scorer_name, scorer_config
+    )
+    if scorer_type is None:
+        return False
+    if scorer_type == _SANDBOX_OPTIONAL_POD_SCORER_TYPE:
+        # Explicit `skills_dir` does not touch `fake_home` and runs on server.
+        return not bool(inner_cfg.get("skills_dir"))
+    return True
+
+
+def partition_scorers(
+    scorers: Optional[dict],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Splits `config['scorers']` into `(pod_scorers, server_scorers)`."""
+    if not isinstance(scorers, dict):
+        return {}, {}
+    pod_scorers: dict[str, Any] = {}
+    server_scorers: dict[str, Any] = {}
+    for name, cfg in scorers.items():
+        if is_pod_local_scorer(name, cfg):
+            pod_scorers[name] = cfg
+        else:
+            server_scorers[name] = cfg
+    return pod_scorers, server_scorers
+
+
+def expected_pod_comparators(pod_scorers: Optional[dict]) -> frozenset[str]:
+    """Returns the exact `comparator` names allowed back from a case pod."""
+    if not isinstance(pod_scorers, dict):
+        return frozenset()
+    names: set[str] = set()
+    for scorer_name, cfg in pod_scorers.items():
+        if scorer_name in _POD_SCORER_TYPES:
+            names.add(scorer_name)
+        elif (
+            isinstance(cfg, dict)
+            and isinstance(cfg.get("scorer_name"), str)
+            and cfg["scorer_name"]
+        ):
+            names.add(cfg["scorer_name"])
+        else:
+            names.add(scorer_name)
+    return frozenset(names)
+
 
 def sanitize_case_id(case_id: str, max_len: int = 40) -> str:
     """Turns an arbitrary scenario id into a DNS-1123 safe name fragment."""
@@ -72,6 +237,8 @@ class EvalCaseSpec:
     # Session-uploaded files the config or model YAMLs reference, shipped
     # alongside them. Container-relative filename -> content.
     resource_files: dict[str, str] = field(default_factory=dict)
+    # Whether the case container may expand !ENV tags in YAML configs.
+    allow_yaml_env: bool = True
 
     @classmethod
     def build(
@@ -100,10 +267,19 @@ class EvalCaseSpec:
         # N ways and tear down state other in-flight cases still need.
         child_config.pop("set_up_script", None)
         child_config.pop("tear_down_script", None)
-        # One scenario per container: in-process fan-out is meaningless here
-        # and only competes for the container's CPU.
+        # One scenario per container: in-process fan-out and multi-trial loops
+        # happen in the dispatcher (one container per trial), never inside the
+        # pod where they would re-multiply trials or compete for CPU.
+        child_config.pop("num_trials", None)
         child_config["runners"] = {
             **(child_config.get("runners") or {}), "agent_runners": 1}
+
+        # Only sandbox-filesystem scorers (which need pod-local `fake_home` and
+        # read no answer keys) travel to the pod; all other scorers run on the
+        # eval server against the unstripped scenario. Always keep a dict
+        # because `scorers.score.compare` indexes `experiment_config["scorers"]`.
+        pod_scorers, _ = partition_scorers(child_config.get("scorers"))
+        child_config["scorers"] = pod_scorers
 
         model_files: dict[str, str] = {}
         _inline_model_configs(child_config, model_files)
@@ -127,7 +303,7 @@ class EvalCaseSpec:
                 f"image, or a git URL, instead -- or run this suite with "
                 f"`containerization.enabled: false`.")
 
-        child_scenario = copy.deepcopy(scenario)
+        child_scenario = _sanitize_scenario_for_pod(scenario)
         _rewrite_work_dir(child_scenario, case_id)
 
         env_files = _collect_env_files(child_scenario, session_dir)
@@ -141,6 +317,7 @@ class EvalCaseSpec:
             model_files=model_files,
             env_files=env_files,
             resource_files=shipper.files,
+            allow_yaml_env=is_yaml_env_expansion_enabled(),
         )
 
     def to_files(self) -> dict[str, str]:
@@ -158,6 +335,7 @@ class EvalCaseSpec:
                     "job_id": self.job_id,
                     "run_time": self.run_time_iso,
                     "env_files": sorted(self.env_files),
+                    "allow_yaml_env": self.allow_yaml_env,
                 },
                 indent=2,
             ),
@@ -225,6 +403,7 @@ class EvalCaseSpec:
             model_files=model_files,
             env_files=env_files,
             resource_files=resource_files,
+            allow_yaml_env=bool(meta.get("allow_yaml_env", True)),
         )
 
     def resolve_model_paths(self, case_dir: str) -> dict:
@@ -415,8 +594,16 @@ def _collect_env_files(scenario: dict, session_dir: Optional[str]) -> dict[str, 
         return {}
 
     collected: dict[str, str] = {}
+    env_dir = os.path.join(session_dir, "env_files")
     for name in declared:
-        src = os.path.join(session_dir, "env_files", name)
+        # The scenario comes from the dataset, so the name is untrusted.
+        try:
+            src = contained_path(env_dir, name)
+        except ValueError as e:
+            logging.warning(
+                "Skipped an env file of containerized case %s: %s",
+                scenario.get("id"), e)
+            continue
         if not os.path.isfile(src):
             logging.warning(
                 "Declared env file not found for containerized case %s: %s",

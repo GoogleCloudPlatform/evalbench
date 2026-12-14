@@ -10,6 +10,77 @@ from .tool_naming import canonical_tool_name
 import logging
 import os
 import shutil
+import stat
+import sys
+
+
+def write_owner_only_file(
+    path: str, content: str | bytes, base_dir: str
+) -> None:
+    """Writes a file with mode 0600 without following symlinks or hardlinks.
+
+    Walks each directory segment below ``base_dir`` with
+    ``O_DIRECTORY | O_NOFOLLOW``, opens the target with
+    ``O_NOFOLLOW | O_NONBLOCK``, rejects non-regular files and hardlinks
+    (``st_nlink > 1``), and calls ``fchmod(fd, 0o600)`` before truncating and
+    writing.
+    """
+    abs_base = os.path.abspath(base_dir)
+    abs_path = os.path.abspath(path)
+    if (
+        os.path.commonpath([abs_base, abs_path]) != abs_base
+        or abs_path == abs_base
+    ):
+        raise ValueError(
+            f"Path {path!r} escapes base directory {base_dir!r}"
+        )
+    rel_path = os.path.relpath(abs_path, abs_base)
+    parts = rel_path.split(os.sep)
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(
+            f"Path {path!r} is not a valid child of {base_dir!r}"
+        )
+
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        dir_flags |= os.O_CLOEXEC
+        file_flags |= os.O_CLOEXEC
+
+    dir_fd = os.open(abs_base, dir_flags)
+    try:
+        for segment in parts[:-1]:
+            try:
+                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(segment, 0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    # Another caller created the segment first. The open below
+                    # verifies it is a real directory without following links.
+                    pass
+                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+
+        fd = os.open(parts[-1], file_flags, 0o600, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing to write non-regular file: {abs_path}")
+            if st.st_nlink > 1:
+                raise OSError(f"Refusing to write hardlinked file: {abs_path}")
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, 0)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(data)
+        finally:
+            if fd != -1:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
 
 
 class AgentCliGenerator(QueryGenerator):
@@ -24,8 +95,22 @@ class AgentCliGenerator(QueryGenerator):
     CLI generator only needs to subclass this -- no evaluator changes.
     """
 
+    @staticmethod
+    def _is_shared_sandbox() -> bool:
+        """Returns True on the eval server, where the session sandboxes share
+        one volume."""
+        return (
+            bool(sys.argv)
+            and os.path.basename(sys.argv[0]) == "eval_server.py"
+        )
+
     def _setup_gcloud_credentials(self, env: dict, real_home: str, fake_home: str):
-        """Sets up gcloud credentials in the fake home directory."""
+        """Makes gcloud credentials available to the sandboxed CLI.
+
+        A local run copies the ADC file into the fake home and uses the real
+        gcloud config. A shared sandbox gets no credential file and its own
+        gcloud config directory.
+        """
         adc_path = env.get("GOOGLE_APPLICATION_CREDENTIALS")
         if not adc_path:
             adc_path = os.path.join(
@@ -37,8 +122,13 @@ class AgentCliGenerator(QueryGenerator):
             if os.path.exists(adc_path):
                 env["GOOGLE_APPLICATION_CREDENTIALS"] = adc_path
 
+        fake_gcloud_dir = os.path.join(fake_home, ".config", "gcloud")
+        if AgentCliGenerator._is_shared_sandbox():
+            if "CLOUDSDK_CONFIG" not in env:
+                env["CLOUDSDK_CONFIG"] = fake_gcloud_dir
+            return
+
         if adc_path and os.path.exists(adc_path):
-            fake_gcloud_dir = os.path.join(fake_home, ".config", "gcloud")
             os.makedirs(fake_gcloud_dir, exist_ok=True)
             fake_adc_path = os.path.join(
                 fake_gcloud_dir, "application_default_credentials.json"

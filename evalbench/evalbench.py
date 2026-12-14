@@ -7,12 +7,22 @@ import os
 import sys
 from absl import app
 from absl import flags
+from container.config import (
+    containerization_requested,
+    is_containerization_allowed,
+)
 from dataset.dataset import flatten_dataset, load_dataset_from_json, load_json
 from evaluator import get_orchestrator
 from reporting import get_reporters
 import reporting.analyzer as analyzer
 import reporting.report as report
-from util.config import config_to_df, load_yaml_config, with_agent_version
+import reporting.runstats as runstats
+from util.config import (
+    config_to_df,
+    load_yaml_config,
+    with_agent_version,
+    with_containerization_override,
+)
 from util.config import set_session_configs
 from util.flags import EXPERIMENT_CONFIG
 from util.scriptrunner import run_script
@@ -48,7 +58,8 @@ flags.declare_key_flag('experiment_config')
 
 
 def _store_reports(
-    reporters, config_df, results_df, scores_df, summary_scores_df
+    reporters, config_df, results_df, scores_df, summary_scores_df,
+    run_stats_df=None,
 ) -> list[str]:
     """Writes the reports with each reporter.
 
@@ -66,6 +77,8 @@ def _store_reports(
             reporter.store(results_df, report.STORETYPE.EVALS)
             reporter.store(scores_df, report.STORETYPE.SCORES)
             reporter.store(summary_scores_df, report.STORETYPE.SUMMARY)
+            if run_stats_df is not None:
+                reporter.store_run_stats(run_stats_df)
             reporter.print_dashboard_links()
         except Exception:
             logging.exception(f"{name} failed to store the reports.")
@@ -122,6 +135,8 @@ def eval(experiment_config: str):
         evaluator = get_orchestrator(
             config, db_configs, setup_config, report_progress=True
         )
+        if containerization_requested(config):
+            is_containerization_allowed()
 
         # Resolve session directory for local standalone logs
         reporting_config = config.get("reporting") or {}
@@ -156,7 +171,7 @@ def eval(experiment_config: str):
             config_df = config_to_df(
                 job_id,
                 run_time,
-                config,
+                with_containerization_override(config, evaluator),
                 with_agent_version(model_config, evaluator),
                 db_configs,
             )
@@ -174,6 +189,12 @@ def eval(experiment_config: str):
             scores_df, summary_scores_df = analyzer.analyze_result(
                 scores, config, num_prompts=num_prompts, num_trials=num_trials
             )
+            run_stats_df = runstats.compute_run_stats(
+                scores_df, config, job_id, run_time,
+                getattr(evaluator, "expected_trials", None))
+            if run_stats_df is not None:
+                summary_scores_df = runstats.add_suite_stats(
+                    summary_scores_df, scores_df, run_stats_df, config)
             summary_scores_df["job_id"] = job_id
             summary_scores_df["run_time"] = run_time
         else:
@@ -185,10 +206,12 @@ def eval(experiment_config: str):
             results_df = None
             scores_df = None
             summary_scores_df = None
+            run_stats_df = None
 
         # Store the reports in specified outputs
         failed_reporters = _store_reports(
-            reporters, config_df, results_df, scores_df, summary_scores_df)
+            reporters, config_df, results_df, scores_df, summary_scores_df,
+            run_stats_df)
 
         print(f"Finished Job ID {job_id}")
 

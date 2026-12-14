@@ -6,3 +6,7 @@ __pycache__
 results
 .jetskicli
 
+**/.env*
+# A template with no secret values.
+!**/.env.example
+dist

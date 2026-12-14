@@ -31,7 +31,6 @@ CREATE_USERS_QUERY = """
 CREATE USER IF NOT EXISTS "{DQL_USERNAME}"@"%" IDENTIFIED BY "{PASSWORD}";
 GRANT USAGE ON *.* TO "{DQL_USERNAME}"@"%";
 GRANT SELECT ON `{DATABASE}`.* TO "{DQL_USERNAME}"@"%";
-GRANT SELECT ON mysql.* TO "{DQL_USERNAME}"@"%";
 GRANT SHOW DATABASES ON *.* TO "{DQL_USERNAME}"@"%";
 GRANT SHOW VIEW ON *.* TO "{DQL_USERNAME}"@"%";
 CREATE USER IF NOT EXISTS "{DML_USERNAME}"@"%" IDENTIFIED BY "{PASSWORD}";
@@ -175,7 +174,7 @@ class MySQLDB(DB):
             return self._execute(query, eval_query, rollback)
         return with_cache_execute(
             query,
-            self.engine.url,
+            self._cache_scope(),
             self._execute,
             self.cache_client,
         )

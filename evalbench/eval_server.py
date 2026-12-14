@@ -49,7 +49,9 @@ from absl import app
 from absl import flags
 import grpc
 import util
+from util import bindhost
 from util import health
+from util.config import disable_yaml_env_expansion
 from eval_service import EvalServicer
 from eval_service import SessionManagerInterceptor
 from evalproto import eval_service_pb2_grpc
@@ -57,18 +59,25 @@ from evalproto import eval_service_pb2_grpc
 _LOCALHOST = flags.DEFINE_bool(
     "localhost",
     False,
-    "Whether to use localhost. ALTS is only available on GCP, so this is "
-    "useful for local testing.",
+    "Serve without ALTS on the loopback interface. ALTS is only available on "
+    "GCP, so this is useful for local testing. Set EVALBENCH_HOST to bind "
+    "another interface.",
 )
 
 CLOUD_RUN = os.getenv("CLOUD_RUN", False)
 PORT = os.getenv("PORT", 50051)
+# Each inbound message on any EvalService RPC may be up to 32 MiB
+# (gRPC default: 4 MiB) so EvalConfigRequest can bundle large resources.
+# The send limit stays at gRPC's default (unlimited); clients enforce
+# their own receive limit.
+_MAX_GRPC_RECEIVE_MESSAGE_BYTES = 32 * 1024 * 1024
 _cleanup_coroutines = []
 
 
 async def _serve():
     """Starts the server."""
     logging.info("Starting server")
+    disable_yaml_env_expansion()
 
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
@@ -78,12 +87,27 @@ async def _serve():
         SessionManagerInterceptor("SessionManagerInterceptor"),
     ]
 
-    server = grpc.aio.server(interceptors=interceptors)
+    server = grpc.aio.server(
+        interceptors=interceptors,
+        options=[
+            ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
+        ],
+    )
     servicer = EvalServicer()
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
-    host = os.getenv("EVALBENCH_HOST", "[::]")
+    host = bindhost.resolve_bind_host(
+        localhost=_LOCALHOST.value,
+        cloud_run=bool(CLOUD_RUN),
+        env_host=os.getenv("EVALBENCH_HOST"),
+    )
     if _LOCALHOST.value or CLOUD_RUN:
         logging.info("Using localhost server insecure credentials per flag")
+        # On Cloud Run, the platform controls access to the container.
+        if not CLOUD_RUN and not bindhost.is_loopback(host):
+            logging.warning(
+                "EVALBENCH_HOST=%s: the server accepts connections without "
+                "authentication from other machines.", host,
+            )
         bound_port = server.add_insecure_port(f"{host}:{PORT}")
     else:
         logging.info("Using ALTS server credentials")

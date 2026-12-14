@@ -17,22 +17,65 @@ import re
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([^}]+)\}")
 
+# A dataset from a client can read only the variables in this setting.
+SERVER_ENV_VARS_SETTING = "EVALBENCH_DATASET_ENV_VARS"
+_DEFAULT_SERVER_ENV_VARS = (
+    "EVAL_GCP_PROJECT_ID,EVAL_GCP_PROJECT_REGION,GOOGLE_CLOUD_PROJECT"
+)
 
-def _expand_env_placeholders(text: str, source_path: str) -> str:
+
+def server_env_names() -> set[str]:
+    """Returns the variables that a dataset from a client can read.
+
+    On the eval server the dataset comes from the client, and ListEvalInputs
+    sends the expanded dataset to the client. Thus the server expands only
+    the variables in EVALBENCH_DATASET_ENV_VARS (comma-separated).
+    """
+    names = os.environ.get(SERVER_ENV_VARS_SETTING, _DEFAULT_SERVER_ENV_VARS)
+    return {name.strip() for name in names.split(",") if name.strip()}
+
+
+def _expand_env_placeholders(
+    text: str, source_path: str, allowed_env_names: Optional[set[str]] = None
+) -> str:
     """Substitutes ``${VAR}`` placeholders in a raw dataset from the
     environment, so values like a GCP project are supplied at runtime instead
     of hard-coded. Fails fast on any unresolved placeholder rather than
     passing a literal ``${VAR}`` to the agent.
+
+    If ``allowed_env_names`` is not None, only these variables are expanded,
+    and the form without braces (``$VAR``) is not expanded. The eval server
+    uses this for a dataset from a client.
     """
-    expanded = os.path.expandvars(text)
+    if allowed_env_names is None:
+        expanded = os.path.expandvars(text)
+    else:
+        def replace(match: re.Match) -> str:
+            name = match.group(1)
+            if name in allowed_env_names and name in os.environ:
+                return os.environ[name]
+            return match.group(0)
+
+        expanded = _ENV_PLACEHOLDER_RE.sub(replace, text)
     unresolved = sorted(
         {m.group(1) for m in _ENV_PLACEHOLDER_RE.finditer(expanded)}
     )
     if unresolved:
+        if allowed_env_names is None:
+            hint = (
+                "Export the corresponding environment variable(s) "
+                f"before running (e.g. `export {unresolved[0]}=...`)."
+            )
+        else:
+            hint = (
+                "On the eval server, a dataset can read only these "
+                f"variables: {sorted(allowed_env_names)}. "
+                f"The {SERVER_ENV_VARS_SETTING} "
+                "variable of the server sets this list."
+            )
         raise ValueError(
             f"Unresolved ${{...}} placeholder(s) in dataset {source_path}: "
-            f"{unresolved}. Export the corresponding environment variable(s) "
-            f"before running (e.g. `export {unresolved[0]}=...`)."
+            f"{unresolved}. {hint}"
         )
     return expanded
 
@@ -196,13 +239,14 @@ def load_cortado_json(json_file_path, config):
     return all_items
 
 
-def load_gemini_cli_json(json_file_path, config):
+def load_gemini_cli_json(json_file_path, config, allowed_env_names=None):
     all_items: dict[str, list[EvalGeminiCliRequest]] = {
         "gemini-cli-format": [],
     }
     with open(json_file_path, "r") as json_file:
         json_item = json_file.read()
-        json_item = _expand_env_placeholders(json_item, json_file_path)
+        json_item = _expand_env_placeholders(
+            json_item, json_file_path, allowed_env_names)
         item = json.loads(json_item)
 
         # Filter scenarios
@@ -234,7 +278,7 @@ def load_gemini_cli_json(json_file_path, config):
     return all_items
 
 
-def load_dataset_quality_json(json_file_path, config):
+def load_dataset_quality_json(json_file_path, config, allowed_env_names=None):
     """Load a CUJ evalset as a single wrapper scenario for holistic grading.
 
     Dataset quality grades the whole dataset at once, but the agent pipeline scores
@@ -246,7 +290,8 @@ def load_dataset_quality_json(json_file_path, config):
         "dataset-quality-format": [],
     }
     with open(json_file_path, "r") as json_file:
-        json_item = _expand_env_placeholders(json_file.read(), json_file_path)
+        json_item = _expand_env_placeholders(
+            json_file.read(), json_file_path, allowed_env_names)
         item = json.loads(json_item)
 
     scenarios = _filter_scenarios(item.get("scenarios", []), config)
@@ -273,7 +318,12 @@ def load_json(json_file_path):
     return all_items
 
 
-def load_dataset_from_json(json_file_path, config):
+def load_dataset_from_json(json_file_path, config, allowed_env_names=None):
+    """Loads the dataset in the format of config["dataset_format"].
+
+    allowed_env_names: the variables that a ${VAR} placeholder can read. None
+    means all. The eval server gives server_env_names().
+    """
     # No dataset path (e.g. orchestrators driven by their run config rather than a
     # prompt dataset): nothing to load. flatten_dataset({}) yields []. Log it so
     # a run that *did* expect a dataset (missing/misconfigured dataset_config)
@@ -290,9 +340,11 @@ def load_dataset_from_json(json_file_path, config):
     if dataset_format == "bird-interact-format":
         all_items = load_bird_interact_dataset(json_file_path, config)
     elif dataset_format in ("gemini-cli-format", "agent-format"):
-        all_items = load_gemini_cli_json(json_file_path, config)
+        all_items = load_gemini_cli_json(
+            json_file_path, config, allowed_env_names)
     elif dataset_format == "dataset-quality-format":
-        all_items = load_dataset_quality_json(json_file_path, config)
+        all_items = load_dataset_quality_json(
+            json_file_path, config, allowed_env_names)
     elif dataset_format == "cortado-format":
         all_items = load_cortado_json(json_file_path, config)
     elif dataset_format == "dea-format":
