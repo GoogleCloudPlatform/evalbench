@@ -225,6 +225,7 @@ def test_download_and_zip_success(
     "projects/my-project/locations/us-central1/invalid/repo-id/workspaces/default",
     f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/evalbench-job-123/workspaces/..",
     f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/evalbench-job-123/workspaces/a/b",
+    f"{WORKSPACE_URI}\n",
 ])
 def test_download_and_zip_invalid_uri(
     mock_client: MagicMock, helper: DataformWorkspaceManager, workspace_uri
@@ -233,6 +234,34 @@ def test_download_and_zip_invalid_uri(
         helper.download_and_zip(workspace_uri, "job-123")
     mock_client.search_files.assert_not_called()
     mock_client.read_file.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_job_id", ["", "../other", "job-123\n"])
+def test_download_and_zip_invalid_job_id(
+    mock_client: MagicMock, helper: DataformWorkspaceManager, bad_job_id
+):
+    with pytest.raises(ValueError, match="Invalid job ID"):
+        helper.download_and_zip(WORKSPACE_URI, bad_job_id)
+    mock_client.search_files.assert_not_called()
+
+
+def test_download_and_zip_allows_trusted_static_repository(
+    mock_client: MagicMock, helper: DataformWorkspaceManager
+):
+    static_uri = (
+        f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/"
+        "team-static-repo/workspaces/dev"
+    )
+    mock_client.search_files.return_value = []
+
+    zip_bytes = helper.download_and_zip(
+        static_uri, "job-123", allowed_repository_id="team-static-repo"
+    )
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zip_file:
+        assert zip_file.namelist() == []
+    mock_client.search_files.assert_called_once_with(
+        request={"workspace": static_uri}
+    )
 
 
 @pytest.mark.parametrize("workspace_uri", [

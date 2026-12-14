@@ -5,7 +5,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scorers.dataformcloudscorer import DataformCloudCompileScorer
+from scorers.dataformcloudscorer import (
+    DataformCloudCompileScorer,
+    DataformCloudRunScorer,
+)
 
 
 @pytest.fixture(name="mock_dataform_client")
@@ -87,6 +90,8 @@ def test_compile_scorer_rejects_foreign_repository(mock_dataform_client):
         ("evalbench-job-42", "../prod"),
         ("evalbench-job-42/workspaces/other", "default"),
         ("evalbench-job-42", "ws/nested"),
+        ("evalbench-job-42\n", "default"),
+        ("evalbench-job-42", "default\n"),
     ],
 )
 def test_compile_scorer_rejects_invalid_identifiers(
@@ -155,3 +160,67 @@ def test_compile_scorer_allows_configured_static_repository(mock_dataform_client
 
     assert score == 100.0
     mock_dataform_client.create_compilation_result.assert_called_once()
+
+
+def test_run_scorer_compare_rejects_foreign_repository(mock_dataform_client):
+    scorer = DataformCloudRunScorer({
+        "gcp_project_id": "test-project",
+        "gcp_region": "us-central1",
+        "timeout_seconds": 60,
+        "job_id": "job-42",
+    })
+
+    with pytest.raises(ValueError, match="does not match allowed repository"):
+        scorer.compare(
+            nl_prompt="",
+            golden_query="",
+            query_type="",
+            golden_execution_result=[],
+            golden_eval_result="",
+            golden_error="",
+            generated_query="",
+            generated_execution_result=[],
+            generated_eval_result=json.dumps({
+                "dataform_repository": "finance-etl",
+                "dataform_workspace": "prod",
+            }),
+            generated_error="",
+        )
+
+    mock_dataform_client.create_compilation_result.assert_not_called()
+    mock_dataform_client.create_workflow_invocation.assert_not_called()
+
+
+def test_scorer_does_not_leak_state_across_calls(mock_dataform_client):
+    compilation_result = MagicMock()
+    compilation_result.compilation_errors = []
+    compilation_result.name = (
+        "projects/test-project/locations/us-central1/repositories/"
+        "evalbench-job-42/compilationResults/res-1"
+    )
+    mock_dataform_client.create_compilation_result.return_value = compilation_result
+
+    scorer = DataformCloudCompileScorer({
+        "gcp_project_id": "test-project",
+        "gcp_region": "us-central1",
+        "timeout_seconds": 60,
+        "job_id": "job-42",
+    })
+    score, _ = scorer.run_dataform_cloud_command(
+        ["dataform", "compile"],
+        json.dumps({
+            "dataform_repository": "evalbench-job-42",
+            "dataform_workspace": "default",
+        }),
+    )
+    assert score == 100.0
+
+    # Reusing the same scorer instance with N/A or empty payload must not
+    # fall back to the previous call's repository/workspace.
+    for payload in (
+        json.dumps({"dataform_repository": "N/A", "dataform_workspace": "default"}),
+        "",
+        None,
+    ):
+        with pytest.raises(ValueError, match="Dynamic repository and workspace"):
+            scorer.run_dataform_cloud_command(["dataform", "compile"], payload)

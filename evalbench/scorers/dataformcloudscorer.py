@@ -11,7 +11,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_RESOURCE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 
 class DataformCloudBaseScorer(comparator.Comparator):
@@ -52,12 +52,12 @@ class DataformCloudBaseScorer(comparator.Comparator):
         )
 
     def _run_workflow_invocation(
-        self, compilation_result_name: str
+        self, repo_name: str, compilation_result_name: str
     ) -> Tuple[Any, str, list[str]]:
         """Triggers a workflow invocation and polls for its completion."""
         invocation = self.client.create_workflow_invocation(
             request={
-                "parent": self.repo_name,
+                "parent": repo_name,
                 "workflow_invocation": {
                     "compilation_result": compilation_result_name
                 }
@@ -106,6 +106,9 @@ class DataformCloudBaseScorer(comparator.Comparator):
 
         Returns a score and analysis.
         """
+        repo_name: str | None = None
+        workspace_name: str | None = None
+
         if generated_eval_result:
             try:
                 import json
@@ -122,14 +125,14 @@ class DataformCloudBaseScorer(comparator.Comparator):
                 if repository_id and repository_id != "N/A":
                     if (
                         not isinstance(repository_id, str)
-                        or not _RESOURCE_ID_RE.match(repository_id)
+                        or not _RESOURCE_ID_RE.fullmatch(repository_id)
                     ):
                         raise ValueError(
                             f"Invalid Dataform repository ID: {repository_id!r}"
                         )
                     if (
                         not isinstance(workspace_id, str)
-                        or not _RESOURCE_ID_RE.match(workspace_id)
+                        or not _RESOURCE_ID_RE.fullmatch(workspace_id)
                     ):
                         raise ValueError(
                             f"Invalid Dataform workspace ID: {workspace_id!r}"
@@ -147,20 +150,19 @@ class DataformCloudBaseScorer(comparator.Comparator):
                         )
                     project = self.config.get("gcp_project_id")
                     location = self.config.get("gcp_region")
-                    self.repo_name = (
+                    repo_name = (
                         f"projects/{project}/locations/{location}/"
                         f"repositories/{repository_id}"
                     )
-                    self.workspace_name = (
-                        f"{self.repo_name}/workspaces/{workspace_id}"
+                    workspace_name = (
+                        f"{repo_name}/workspaces/{workspace_id}"
                     )
-            except (json.JSONDecodeError, TypeError, AttributeError) as e:
+            except (json.JSONDecodeError, TypeError, AttributeError):
                 logger.exception(
                     "Failed to parse workspace id from generated_eval_result"
                 )
-                pass
 
-        if not self.repo_name or not self.workspace_name:
+        if not repo_name or not workspace_name:
             raise ValueError(
                 "Dynamic repository and workspace details are required for "
                 "DataformCloudBaseScorer. Make sure they are passed in "
@@ -175,9 +177,9 @@ class DataformCloudBaseScorer(comparator.Comparator):
             # Trigger compilation in the cloud (always required for both compile and run)
             compilation_result = self.client.create_compilation_result(
                 request={
-                    "parent": self.repo_name,
+                    "parent": repo_name,
                     "compilation_result": {
-                        "workspace": self.workspace_name
+                        "workspace": workspace_name
                     }
                 }
             )
@@ -201,7 +203,9 @@ class DataformCloudBaseScorer(comparator.Comparator):
             # Execute the appropriate cloud action (trigger run or use compilation result)
             if "run" in command:
                 state, invocation_name, failed_actions = (
-                    self._run_workflow_invocation(compilation_result.name)
+                    self._run_workflow_invocation(
+                        repo_name, compilation_result.name
+                    )
                 )
             else:
                 state, invocation_name, failed_actions = (

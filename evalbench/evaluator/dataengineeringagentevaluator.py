@@ -77,6 +77,7 @@ class DataEngineeringAgentEvaluator:
         session_dir = self._get_session_dir(job_id)
         state_file = os.path.join(session_dir, "target_workspace.txt")
         workspace_uri = ""
+        static_repo_id: str | None = None
 
         repo_id = self.config.get("dataform_repository")
         ws_id = self.config.get("dataform_workspace")
@@ -102,6 +103,7 @@ class DataEngineeringAgentEvaluator:
                 for item in dataset:
                     item.gcp_resource_id = workspace_uri
         elif repo_id and ws_id and project_id and region:
+            static_repo_id = repo_id
             workspace_uri = f"projects/{project_id}/locations/{region}/repositories/{repo_id}/workspaces/{ws_id}"
             logger.info(
                 "Using configured static workspace: %s",
@@ -156,7 +158,12 @@ class DataEngineeringAgentEvaluator:
             # scenario already running is not interrupted, so the archive can
             # still catch one mid-write.
             self.agentrunner.shutdown()
-            self._archive_workspace_to_gcs(workspace_uri, job_id, dataset)
+            self._archive_workspace_to_gcs(
+                workspace_uri,
+                job_id,
+                dataset,
+                allowed_repository_id=static_repo_id,
+            )
 
         return eval_outputs, scoring_results
 
@@ -258,7 +265,11 @@ class DataEngineeringAgentEvaluator:
         return eval_result
 
     def _archive_workspace_to_gcs(
-        self, workspace_uri: str, job_id: str, dataset: list
+        self,
+        workspace_uri: str,
+        job_id: str,
+        dataset: list,
+        allowed_repository_id: str | None = None,
     ) -> None:
         """Archives the Dataform workspace to GCS if configured."""
         archive_config = self.config.get("dataform_workspace_gcs_archive")
@@ -281,7 +292,11 @@ class DataEngineeringAgentEvaluator:
                     "dataform_workspace_gcs_archive config."
                 )
             manager = DataformWorkspaceManager(project_id, location)
-            zip_bytes = manager.download_and_zip(workspace_uri, job_id)
+            zip_bytes = manager.download_and_zip(
+                workspace_uri,
+                job_id,
+                allowed_repository_id=allowed_repository_id,
+            )
             gcs_client = storage.Client(project=project_id)
 
             try:
