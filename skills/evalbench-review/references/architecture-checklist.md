@@ -133,11 +133,13 @@ internals; a work item that talks to reporting directly.
   - `AgentEvaluator` keys off `AgentCliGenerator` membership (`create_command`,
     `safe_generate`, `parse_response`, `extract_tools`, `extract_skills`,
     `version`, `model_api_error`).
-  - Use `_setup_gcloud_credentials` (or preserve its contract): in shared
-    sandboxes (`eval_server.py`), never copy host ADC credential files onto the
-    shared `/tmp_sessions` volume (#724), while still honoring explicit
-    `GOOGLE_APPLICATION_CREDENTIALS` and Workload Identity / metadata fallback
-    (#630, #703).
+  - Use `_setup_gcloud_credentials` and `write_owner_only_file`
+    (`generators/models/agent_cli.py`, #724, #779): in shared server sandboxes
+    (`_is_shared_sandbox()`), never copy host ADC or `~/.claude/.credentials.json`
+    files or bake static gcloud bearer tokens into `mcp_servers.json` on the
+    shared `/tmp_sessions` volume (rely on `headersHelper` per connection),
+    while still honoring explicit `GOOGLE_APPLICATION_CREDENTIALS` and Workload
+    Identity / metadata fallback (#630, #703).
   - For Google Managed MCP endpoints (`authProviderType: google_credentials`):
     preserve ADC-only bearer tokens (no OAuth DCR), per-connection/per-turn
     refresh (`headersHelper` in `claude_code.py`, `EVALBENCH_GCLOUD_MCP_TOKEN`
@@ -150,10 +152,12 @@ internals; a work item that talks to reporting directly.
     infra-error regexes specific to model API error formats (not tool errors,
     retry logs, `"limit of 500"`, or content-filter stops), and reset API error
     flags if a run recovers (`#702`).
-  - Handle CLI exit codes accurately (#577): non-zero exit codes do not always
-    mean timeout or failure (`agy_cli` can return valid output with a non-zero
-    exit), while Gemini timeout exit `124` must still preserve partial NDJSON
-    trajectories instead of losing them to `JSONDecodeError`.
+  - Handle CLI exit codes and headless requirements accurately (#577, #777):
+    non-zero exit codes do not always mean timeout or failure (`agy_cli` can
+    return valid output with a non-zero exit), Gemini timeout exit `124` must
+    still preserve partial NDJSON trajectories instead of losing them to
+    `JSONDecodeError`, and `@google/gemini-cli >= 0.39.1` requires
+    `GEMINI_CLI_TRUST_WORKSPACE=true` in headless mode or exits `55`.
   - Parse shared config blocks (`oauth.scopes`, `session_id` resume,
     `skills_dir`) with one shared helper across all four harnesses, including
     AGY's plugin skills path `.gemini/config/plugins/<plugin>/skills/`
@@ -192,15 +196,27 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
 - **Lazy `kubernetes` import.** `kubernetes>=36.0.3,<37` is imported lazily in
   `container/k8s_backend.py` so non-containerized runs never load it. Do not add
   a top-level `import kubernetes` in hot startup modules.
-- **Server-owned cluster settings & kill switch (#763, #771).** Remote run
-  configs may set only `containerization: true|false` (or `{enabled: ...}`);
-  `reject_server_owned_settings()` in `container/config.py` blocks client
-  overrides of worker pools, concurrency, resources, images, namespaces, or
-  service accounts. Cluster pools come from `EVALBENCH_WORKER_POOLS` and
-  `EVALBENCH_MAX_CONCURRENT_PER_POOL`. Respect the server kill switch
-  `EVALBENCH_CONTAINERIZATION_ENABLED`: falsy values fall back to in-process
-  `AgentEvaluator` on CPU-bounded `get_eval_executor()`, and unrecognized values
-  raise `ValueError`.
+- **Server-owned cluster settings, kill switch & slot-wait pushback (#763, #771, #781).**
+  Remote run configs may set only `containerization: true|false` (or
+  `{enabled: ...}`); `reject_server_owned_settings()` in `container/config.py`
+  blocks client overrides of worker pools, concurrency, `slot_wait_timeout`,
+  resources, images, namespaces, or service accounts. Cluster pools come from
+  `EVALBENCH_WORKER_POOLS` and `EVALBENCH_MAX_CONCURRENT_PER_POOL`. Respect the
+  server kill switch `EVALBENCH_CONTAINERIZATION_ENABLED`: falsy values fall
+  back to in-process `AgentEvaluator` on CPU-bounded `get_eval_executor()`, and
+  unrecognized values raise `ValueError`. When `EVALBENCH_MAX_SLOT_WAIT_SECONDS`
+  (or local `containerization.slot_wait_timeout`) is set, enforce it on initial
+  run admission in `ContainerAgentEvaluator` / `PoolRouter` so saturated RPCs
+  fail cleanly with `SlotWaitTimedOut` → `grpc.StatusCode.RESOURCE_EXHAUSTED`
+  and zero reported rows (running `tear_down_script` if `set_up_script` ran)
+  without self-starving admitted multi-case/multi-trial runs; invalid env
+  values log a startup `WARNING` and return `INTERNAL` before `set_up_script`.
+- **Server policy propagation into case pods (#734, #769).**
+  `ContainerAgentEvaluator` must reject `generator_class` when
+  `containerization: true` (#734), and `EvalCaseSpec` must propagate
+  `allow_yaml_env` in `meta.json` so `case_runner.py` calls
+  `disable_yaml_env_expansion()` for server-originated cases while preserving
+  `!ENV` for local CLI containerized runs (#769).
 - **Dedicated RBAC-free KSA & worker pool isolation (#761).** Case pods run
   untrusted agent output and must use `DEFAULT_SERVICE_ACCOUNT`
   (`evalbench-case-ksa`, `automountServiceAccountToken: false`, zero K8s RBAC in
@@ -245,9 +261,11 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
   in `run_stats.csv` with missing trials (`#709`, `#713`).
 - **Run stats reporting.** Multi-trial agent runs produce per-scenario stats in
   `run_stats.csv` (`CsvReporter`), suite stats in `summary.csv`, and BigQuery
-  run stats rows (`reporting/runstats.py`, `reporting/bqstore.py`). Changes to
-  `runstats.py` columns require checking CSV, BigQuery schema, and viewer
-  compatibility together.
+  run stats rows (`reporting/runstats.py`, `reporting/bqstore.py`).
+  `compute_run_stats` must still emit missing-scenario rows when `scores_df` is
+  empty if `expected_trials` is non-empty for an agent orchestrator (#775).
+  Changes to `runstats.py` columns require checking CSV, BigQuery schema, and
+  viewer compatibility together.
 
 ## Work items and concurrency
 
@@ -313,25 +331,47 @@ developer's machine clean and isolate concurrent server sessions:
   (`reporting/gcs_artifact.py`, `#764`), reject symlinks/FIFOs when reading
   `SKILL.md` (`scorers/skillsbestpractices.py`, `#762`), and unlink symlinked
   session entries instead of walking them.
-- **Explicit server-mode enforcement — never `sys.argv[0]` alone (#733, #734).**
+- **Explicit server-mode enforcement — never `sys.argv[0]` alone (#733, #734, #769).**
   Do not gate security checks on `sys.argv[0].endswith("eval_server.py")`: it
   fails on empty `sys.argv`, fails open under wrappers or
   `container/case_runner.py`, and over-matches `my_eval_server.py`. Pass
   explicit parameters, startup flags, or `ContextVar`s, enforce them in both
   `EvalServicer` and `case_runner.py` (and `ContainerAgentEvaluator`), and check
   `DEFAULT_INHERITED_ENV` when server env vars must reach case pods. On the eval
-  server, dataset `${VAR}` expansion stays restricted to
-  `EVALBENCH_DATASET_ENV_VARS`, while local CLI `${VAR}` / `!ENV` expansion
-  remains intact (`#733`).
-- **Custom class loading allowlists (`util/class_loader.py`, #734).** Any
-  dynamic class allowlist must fail closed by default (empty allowlist) and
-  check `inspect.isclass(loaded)` so permitted modules expose only classes, not
-  module-level functions. Do not swallow `PermissionError` in DB orchestrators.
-- **Credentials, file permissions, and secret redaction (#731, #735).** Write
-  credential files with `0o600` and `O_NOFOLLOW` where applicable. Prefer
-  Workload Identity over static service account keys, and never copy host ADC
-  files into shared `/tmp_sessions`. Check `util/config.py:redact_secrets` edge
-  cases: acronym camelCase (`DBPassword`, `JWTToken`, `SSHKey`), value suffixes
+  server:
+  - Dataset `${VAR}` expansion stays restricted to `EVALBENCH_DATASET_ENV_VARS`
+    (`#733`).
+  - YAML `!ENV` expansion is disabled via `disable_yaml_env_expansion()` at
+    `eval_server.py` startup, disabled under `SESSION_RESOURCES_PATH`
+    (`is_session_resource_path()`), and propagated to case pods via
+    `EvalCaseSpec.allow_yaml_env` (`#769`). `EvalConfig` must validate the run
+    config, `.yaml`/`.yml` uploads, and already-uploaded session resources
+    referenced by YAML config keys with `yaml.safe_load` before mutating session
+    state (returning `INVALID_ARGUMENT`). Local CLI `${VAR}` and `!ENV`
+    expansion remains intact via an isolated `yaml.SafeLoader` subclass
+    (`_make_env_safe_loader()`) so `pyaml_env` never mutates the global
+    `yaml.SafeLoader`.
+- **Custom class loading allowlists (`util/class_loader.py`, #734).**
+  `EvalServicer.__init__` and `container/case_runner.py:main` call
+  `restrict_custom_classes()`, limiting `load_custom_class()` to
+  `EVALBENCH_CUSTOM_CLASS_MODULES` (comma-separated, defaults to `""` in
+  `evalbench.yaml`, `evalbench-test.yaml`, and `DEFAULT_INHERITED_ENV`, failing
+  closed). Verify both the requested module path and `loaded.__module__` (to
+  block re-exports such as `from subprocess import Popen`) plus
+  `inspect.isclass(loaded)`, map `CustomClassNotPermittedError` to non-retriable
+  gRPC `PERMISSION_DENIED` in `eval_service.py`, reject `generator_class` in
+  `ContainerAgentEvaluator`, and never swallow `PermissionError` in DB
+  orchestrators.
+- **Credentials, file permissions, and secret redaction (#731, #735, #779).**
+  Write credential and sandbox auth/config files with
+  `write_owner_only_file(path, content, base_dir)` (`agent_cli.py`), which walks
+  directory segments with `O_DIRECTORY | O_NOFOLLOW`, opens with
+  `O_NOFOLLOW | O_NONBLOCK`, rejects non-regular files and hardlinks
+  (`st_nlink > 1`), and enforces `0o600`. Prefer Workload Identity over static
+  service account keys, and never copy host ADC/`~/.claude/.credentials.json` or
+  bake static gcloud bearer tokens into `mcp_servers.json` on shared
+  `/tmp_sessions`. Check `util/config.py:redact_secrets` edge cases: acronym
+  camelCase (`DBPassword`, `JWTToken`, `SSHKey`), value suffixes
   (`api_key_value`, `private_key_pem`), URL passwords containing `@`, and logged
   MCP server headers on warning or error paths.
 - **Network, SSRF, binding, and release attestations (#644, #722, #739, #740).**
@@ -373,8 +413,12 @@ developer's machine clean and isolate concurrent server sessions:
 - **Nothing environment-specific is hardcoded.** GCP projects, regions, model
   IDs, CLI versions, dataset paths, MCP URLs all come from the run config, the
   model config, or a scenario's `env` block.
-- Config is loaded with `util/config.load_yaml_config` (`pyaml_env`), which
-  expands `!ENV` references — don't add a bespoke YAML loader.
+- Config is loaded with `util/config.load_yaml_config` — do not add a bespoke
+  YAML loader or call `pyaml_env.parse_config` with the global `yaml.SafeLoader`.
+  `load_yaml_config` expands `!ENV` via an isolated `SafeLoader` subclass
+  (`_make_env_safe_loader()`) for local runs, and disables `!ENV` on
+  `eval_server.py`, under `SESSION_RESOURCES_PATH`, and in server-originated
+  case pods (`#769`).
 - New config keys need: a `.get()` default that keeps existing configs working,
   documentation in the matching `docs/configs/*.md`, and a note in the run
   config example if it's commonly used.
