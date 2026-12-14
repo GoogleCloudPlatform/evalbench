@@ -115,6 +115,7 @@ def _prepare_work_dir(
     paths strictly below that root to the generator's non-root account so a
     crafted spec cannot chown arbitrary container paths.
     """
+    work_dir = os.path.normpath(work_dir)
     os.makedirs(work_dir, exist_ok=True)
     account_fn = getattr(generator, "_non_root_account", None)
     account = account_fn() if callable(account_fn) else None

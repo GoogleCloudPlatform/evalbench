@@ -265,13 +265,22 @@ class TestPrepareWorkDir(unittest.TestCase):
         from container import case_runner
 
         outside = os.path.join(self.tmp, "outside")
-        os.makedirs(self.work_root, exist_ok=True)
+        inside_target = os.path.join(self.work_root, "real-target")
+        os.makedirs(inside_target, exist_ok=True)
         os.makedirs(outside, exist_ok=True)
         link_dir = os.path.join(self.work_root, "link-case")
         os.symlink(outside, link_dir)
+        inside_link = os.path.join(self.work_root, "inside-link")
+        os.symlink(inside_target, inside_link)
         generator = self._root_generator()
 
-        for path in (outside, self.work_root, link_dir):
+        for path in (
+            outside,
+            self.work_root,
+            link_dir,
+            link_dir + os.sep,
+            inside_link + os.sep,
+        ):
             with self.subTest(path=path):
                 with patch("generators.models.claude_code._chown_tree") as mock_chown:
                     case_runner._prepare_work_dir(

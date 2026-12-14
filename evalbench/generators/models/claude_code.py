@@ -5,7 +5,10 @@ import subprocess
 import os
 import json
 import logging
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import shlex
 import sys
 import re
@@ -33,6 +36,7 @@ def _chown_tree(root: str, uid: int, gid: int) -> None:
     to a file outside the tree. A file with more than one hard link can also
     be a file outside the tree, so it keeps its owner.
     """
+    root = os.path.normpath(root)
     for _, dirnames, filenames, dirfd in os.fwalk(root):
         os.chown(dirfd, uid, gid)
         for name in dirnames + filenames:
@@ -87,6 +91,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         os.makedirs(self.claude_config_dir, exist_ok=True)
 
         # Stop now if EvalBench is root and has no account for Claude Code.
+        self._warned_work_dirs: set[str] = set()
         non_root = self._non_root_account()
 
         self.env = querygenerator_config.get("env") or {}
@@ -681,7 +686,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             RuntimeError: If EvalBench is root and CLAUDE_USER is not a
                 non-root account on this machine.
         """
-        if os.geteuid() != 0:
+        if not hasattr(os, "geteuid") or os.geteuid() != 0 or pwd is None:
             return None
         try:
             account = pwd.getpwnam(CLAUDE_USER)
@@ -709,21 +714,24 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             return {}
         _chown_tree(self.fake_home, account.pw_uid, account.pw_gid)
         home = os.path.realpath(self.fake_home)
-        warned = self.__dict__.setdefault("_warned_work_dirs", set())
+        extra_groups = os.getgrouplist(account.pw_name, account.pw_gid)
+        user_groups = set(extra_groups) | {account.pw_gid}
         try:
             work_info = os.stat(work_dir)
-            work_dir_writable = (
-                work_info.st_uid == account.pw_uid
-                and bool(work_info.st_mode & stat.S_IWUSR)
-            )
+            if work_info.st_uid == account.pw_uid:
+                work_dir_writable = bool(work_info.st_mode & stat.S_IWUSR)
+            elif work_info.st_gid in user_groups:
+                work_dir_writable = bool(work_info.st_mode & stat.S_IWGRP)
+            else:
+                work_dir_writable = bool(work_info.st_mode & stat.S_IWOTH)
         except OSError:
             work_dir_writable = False
         if (
             os.path.commonpath([os.path.realpath(work_dir), home]) != home
             and not work_dir_writable
-            and work_dir not in warned
+            and work_dir not in self._warned_work_dirs
         ):
-            warned.add(work_dir)
+            self._warned_work_dirs.add(work_dir)
             logging.warning(
                 f"Claude Code runs as '{CLAUDE_USER}'. The work directory "
                 f"{work_dir} is outside the sandbox home, so it keeps its "
@@ -733,7 +741,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         return {
             "user": account.pw_uid,
             "group": account.pw_gid,
-            "extra_groups": os.getgrouplist(account.pw_name, account.pw_gid),
+            "extra_groups": extra_groups,
         }
 
     def generate_internal(self, cli_cmd, timeout_seconds=None):

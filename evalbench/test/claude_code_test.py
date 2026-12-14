@@ -185,6 +185,7 @@ def test_streaming_timeout_keeps_stderr_diagnostics():
     dropping it here loses the CLI's own reason for hanging."""
     generator = object.__new__(ClaudeCodeGenerator)
     generator.fake_home = os.getcwd()
+    generator._warned_work_dirs = set()
 
     result, _ = ClaudeCodeGenerator._execute_cli_streaming(
         generator,
@@ -366,24 +367,35 @@ def test_local_run_copies_gcloud_credentials_into_the_sandbox(
         fake_gcloud, "application_default_credentials.json")
 
 
+def _bare_generator(fake_home: str) -> ClaudeCodeGenerator:
+    generator = object.__new__(ClaudeCodeGenerator)
+    generator.fake_home = fake_home
+    generator._warned_work_dirs = set()
+    return generator
+
+
 def _account(uid=1001, gid=1001):
     return pwd.struct_passwd(
         ("claudeuser", "x", uid, gid, "", "/home/claudeuser", "/bin/bash"))
 
 
-def _as_root(account):
+def _as_root(account, extra_groups=None):
     """Makes the generator see a root EvalBench and the given passwd entry."""
     lookup = {"return_value": account} if account else {"side_effect": KeyError("claudeuser")}
+    groups = (
+        extra_groups
+        if extra_groups is not None
+        else ([account.pw_gid] if account else [1001])
+    )
     return (
         patch('generators.models.claude_code.os.geteuid', return_value=0),
         patch('generators.models.claude_code.pwd.getpwnam', **lookup),
-        patch('generators.models.claude_code.os.getgrouplist', return_value=[1001]),
+        patch('generators.models.claude_code.os.getgrouplist', return_value=groups),
     )
 
 
 def test_claude_code_keeps_the_account_when_evalbench_is_not_root():
-    generator = object.__new__(ClaudeCodeGenerator)
-    generator.fake_home = os.getcwd()
+    generator = _bare_generator(os.getcwd())
 
     with patch('generators.models.claude_code.os.geteuid', return_value=1000), \
             patch('generators.models.claude_code._chown_tree') as mock_chown, \
@@ -395,9 +407,17 @@ def test_claude_code_keeps_the_account_when_evalbench_is_not_root():
         assert name not in mock_run.call_args.kwargs
 
 
+def test_non_root_account_returns_none_on_non_posix_hosts(monkeypatch):
+    monkeypatch.setattr('generators.models.claude_code.pwd', None)
+    with patch('generators.models.claude_code.os.geteuid', return_value=0):
+        assert ClaudeCodeGenerator._non_root_account() is None
+
+    monkeypatch.delattr(os, "geteuid", raising=False)
+    assert ClaudeCodeGenerator._non_root_account() is None
+
+
 def test_claude_code_runs_as_the_non_root_account_when_evalbench_is_root(tmp_path):
-    generator = object.__new__(ClaudeCodeGenerator)
-    generator.fake_home = str(tmp_path)
+    generator = _bare_generator(str(tmp_path))
     proc = MagicMock(stdout=[], stderr=[], returncode=0)
 
     root, getpwnam, groups = _as_root(_account())
@@ -418,11 +438,11 @@ def test_claude_code_runs_as_the_non_root_account_when_evalbench_is_root(tmp_pat
 
 
 def test_work_dir_outside_the_sandbox_home_keeps_its_owner(tmp_path, caplog):
-    generator = object.__new__(ClaudeCodeGenerator)
-    generator.fake_home = str(tmp_path / "home")
+    generator = _bare_generator(str(tmp_path / "home"))
     work_dir = tmp_path / "dataset_work_dir"
     os.makedirs(generator.fake_home)
     work_dir.mkdir()
+    work_dir.chmod(0o755)
 
     root, getpwnam, groups = _as_root(
         _account(uid=os.getuid() + 1, gid=os.getgid() + 1))
@@ -436,8 +456,7 @@ def test_work_dir_outside_the_sandbox_home_keeps_its_owner(tmp_path, caplog):
 
 
 def test_work_dir_already_owned_by_claudeuser_does_not_warn(tmp_path, caplog):
-    generator = object.__new__(ClaudeCodeGenerator)
-    generator.fake_home = str(tmp_path / "home")
+    generator = _bare_generator(str(tmp_path / "home"))
     work_dir = tmp_path / "container_work_dir"
     os.makedirs(generator.fake_home)
     work_dir.mkdir()
@@ -450,6 +469,31 @@ def test_work_dir_already_owned_by_claudeuser_does_not_warn(tmp_path, caplog):
 
     mock_chown.assert_called_once_with(
         generator.fake_home, os.getuid(), os.getgid())
+    assert "keeps its owner" not in caplog.text
+
+
+def test_work_dir_writable_by_group_or_world_does_not_warn(tmp_path, caplog):
+    generator = _bare_generator(str(tmp_path / "home"))
+    os.makedirs(generator.fake_home)
+    group_dir = tmp_path / "group_shared"
+    world_dir = tmp_path / "world_shared"
+    group_dir.mkdir()
+    world_dir.mkdir()
+    group_dir.chmod(0o775)
+    world_dir.chmod(0o1777)
+
+    account = _account(uid=os.getuid() + 1, gid=os.getgid() + 1)
+    root, getpwnam, groups = _as_root(
+        account, extra_groups=[os.getgid() + 1, os.getgid()])
+    with root, getpwnam, groups, \
+            patch('generators.models.claude_code._chown_tree'):
+        generator._non_root_kwargs(str(group_dir))
+
+    root, getpwnam, groups = _as_root(account, extra_groups=[os.getgid() + 1])
+    with root, getpwnam, groups, \
+            patch('generators.models.claude_code._chown_tree'):
+        generator._non_root_kwargs(str(world_dir))
+
     assert "keeps its owner" not in caplog.text
 
 
@@ -538,7 +582,7 @@ def test_chown_tree_skips_a_link_at_the_root(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(target, target_is_directory=True)
 
-    with patch('generators.models.claude_code.os.chown') as mock_chown:
-        _chown_tree(str(link), os.getuid() + 1, os.getgid() + 1)
-
-    mock_chown.assert_not_called()
+    for root_path in (str(link), str(link) + os.sep):
+        with patch('generators.models.claude_code.os.chown') as mock_chown:
+            _chown_tree(root_path, os.getuid() + 1, os.getgid() + 1)
+        mock_chown.assert_not_called()
