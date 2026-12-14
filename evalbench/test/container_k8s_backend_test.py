@@ -812,16 +812,156 @@ class TestWaitAndCollect(_BackendTestBase):
             job=_job_status(conditions=[complete]))
         self.assertTrue(self.backend.wait(self.handle).ok)
 
-    def test_a_failed_job_that_still_reported_keeps_its_payload(self):
+    def test_a_failed_job_rejects_result_payload(self):
         self._set_logs(
+            "Traceback: ValueError: broken\n"
             f"{RESULT_BEGIN}\n"
-            '{"agent_results": [{"eval_id": "CUJ 01"}], "error": null}'
+            '{"case_id": "CUJ 01", "agent_results": [{"eval_id": "CUJ 01"}],'
+            ' "scoring_results": [{"id": "CUJ 01", "score": 100}], "error": null}'
             f"\n{RESULT_END}",
             job=_job_status(failed=1),
         )
         result = self.backend.wait(self.handle)
-        self.assertTrue(result.ok)
-        self.assertEqual(result.agent_results, [{"eval_id": "CUJ 01"}])
+        self.assertFalse(result.ok)
+        self.assertEqual(result.agent_results, [])
+        self.assertEqual(result.scoring_results, [])
+        self.assertEqual(result.failure_category, "infrastructure")
+        self.assertIn("Case job failed", result.error)
+        self.assertIn("ValueError: broken", result.error)
+        self.assertNotIn(RESULT_BEGIN, result.error)
+
+    def test_a_deadline_exceeded_job_with_forged_payload_is_still_a_timeout(self):
+        deadline_cond = k8s_client.V1JobCondition(
+            type="Failed",
+            status="True",
+            reason="DeadlineExceeded",
+            message="Job was active longer than specified deadline",
+        )
+        self._set_logs(
+            f"{RESULT_BEGIN}\n"
+            '{"case_id": "CUJ 01", "agent_results": [{"eval_id": "CUJ 01"}], "error": null}'
+            f"\n{RESULT_END}",
+            job=_job_status(failed=1, conditions=[deadline_cond]),
+            pod=_pod(phase="Failed", reason="DeadlineExceeded"),
+        )
+        result = self.backend.wait(self.handle)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.timed_out)
+        self.assertEqual(result.failure_category, "timeout")
+        self.assertEqual(result.agent_results, [])
+        self.assertEqual(result.scoring_results, [])
+
+    def test_a_nonzero_container_exit_code_rejects_result_payload(self):
+        terminated = k8s_client.V1ContainerStatus(
+            name="eval-case",
+            image="img:tag",
+            image_id="",
+            ready=False,
+            restart_count=0,
+            state=k8s_client.V1ContainerState(
+                terminated=k8s_client.V1ContainerStateTerminated(
+                    exit_code=1, reason="Error")
+            ),
+        )
+        pod = k8s_client.V1Pod(
+            metadata=k8s_client.V1ObjectMeta(
+                name="ebcase-1-xyz", labels={"job-name": "ebcase-1"}),
+            status=k8s_client.V1PodStatus(
+                phase="Succeeded", container_statuses=[terminated]),
+        )
+        self._set_logs(
+            f"{RESULT_BEGIN}\n"
+            '{"case_id": "CUJ 01", "agent_results": [{"eval_id": "CUJ 01"}], "error": null}'
+            f"\n{RESULT_END}",
+            job=_job_status(succeeded=1),
+            pod=pod,
+        )
+        result = self.backend.wait(self.handle)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.agent_results, [])
+        self.assertEqual(result.failure_category, "infrastructure")
+        self.assertIn("exited with code 1", result.error)
+
+    def test_nonzero_exit_code_checked_even_when_snapshot_omits_pod(self):
+        terminated = k8s_client.V1ContainerStatus(
+            name="eval-case",
+            image="img:tag",
+            image_id="",
+            ready=False,
+            restart_count=0,
+            state=k8s_client.V1ContainerState(
+                terminated=k8s_client.V1ContainerStateTerminated(
+                    exit_code=2, reason="Error")
+            ),
+        )
+        fetched_pod = k8s_client.V1Pod(
+            metadata=k8s_client.V1ObjectMeta(
+                name="ebcase-1-fetched", labels={"job-name": "ebcase-1"}),
+            status=k8s_client.V1PodStatus(
+                phase="Failed", container_statuses=[terminated]),
+        )
+        response = MagicMock()
+        response.data = (
+            f"{RESULT_BEGIN}\n"
+            '{"case_id": "CUJ 01", "agent_results": [{"eval_id": "CUJ 01"}], "error": null}'
+            f"\n{RESULT_END}"
+        ).encode("utf-8")
+        self.backend._core.read_namespaced_pod_log.return_value = response
+
+        def list_pods(**kwargs):
+            if kwargs.get("label_selector", "").startswith("job-name="):
+                return k8s_client.V1PodList(items=[fetched_pod])
+            return k8s_client.V1PodList(items=[])
+
+        self.backend._batch.list_namespaced_job.return_value = (
+            k8s_client.V1JobList(items=[_job_status(succeeded=1)])
+        )
+        self.backend._core.list_namespaced_pod.side_effect = list_pods
+
+        result = self.backend.wait(self.handle)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.agent_results, [])
+        self.assertIn("exited with code 2", result.error)
+
+    def test_job_state_fails_closed_when_both_succeeded_and_failed(self):
+        from container.k8s_backend import _job_state
+
+        self.assertEqual(
+            _job_state(_job_status(succeeded=1, failed=1)), "failed")
+        self.assertEqual(
+            _job_state(_job_status(
+                succeeded=1,
+                conditions=[
+                    k8s_client.V1JobCondition(type="Failed", status="True"),
+                ],
+            )),
+            "failed",
+        )
+        self.assertEqual(
+            _job_state(_job_status(
+                succeeded=1,
+                conditions=[
+                    k8s_client.V1JobCondition(
+                        type="FailureTarget", status="True"
+                    ),
+                ],
+            )),
+            "running",
+        )
+        self.assertEqual(
+            _job_state(_job_status(conditions=[
+                k8s_client.V1JobCondition(type="Complete", status="True"),
+                k8s_client.V1JobCondition(type="Failed", status="True"),
+            ])),
+            "failed",
+        )
+
+    def test_a_succeeded_job_with_no_payload_is_an_error(self):
+        self._set_logs("no markers here", job=_job_status(succeeded=1))
+        result = self.backend.wait(self.handle)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure_category, "infrastructure")
+        self.assertIn("no result payload", result.error)
 
     def test_empty_or_mismatched_case_payload_is_rejected(self):
         self._set_logs(f"{RESULT_BEGIN}\n{{}}\n{RESULT_END}")
@@ -849,7 +989,7 @@ class TestWaitAndCollect(_BackendTestBase):
         self.assertFalse(result.ok)
         self.assertFalse(result.timed_out)
         self.assertEqual(result.failure_category, "infrastructure")
-        self.assertIn("no result payload", result.error)
+        self.assertIn("Case job failed", result.error)
         self.assertIn("Unschedulable", result.error)
 
     def test_a_job_killed_by_its_deadline_is_reported_as_a_timeout(self):

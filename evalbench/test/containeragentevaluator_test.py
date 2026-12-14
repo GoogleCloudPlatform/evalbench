@@ -84,8 +84,15 @@ class FakeBackend(ContainerBackend):
             handle.case_id,
             CaseResult(
                 case_id=handle.case_id,
-                agent_results=[{"eval_id": handle.case_id}],
-                scoring_results=[{"id": handle.case_id, "score": 1}],
+                agent_results=[{
+                    "eval_id": handle.case_id,
+                    "conversation_history": json.dumps(
+                        [{"user": f"do {handle.case_id}", "agent": "done"}]
+                    ),
+                    "accumulated_tools": [],
+                    "accumulated_skills": [],
+                }],
+                scoring_results=[],
                 pool=handle.pool,
                 container_ref=handle.name,
             ),
@@ -166,6 +173,7 @@ class _EvaluatorTestBase(unittest.TestCase):
             "orchestrator": "agent",
             "model_config": self.model_path,
             "eval_case_timeout": 60,
+            "scorers": {"turn_count": {}},
         }
 
     def _evaluator(self, backend=None, config=None, containerization=None):
@@ -623,6 +631,316 @@ class TestEvaluate(_EvaluatorTestBase):
         self.assertIn("api down", failure["stderr"])
         self.assertEqual([s["id"] for s in scores], ["a"])
 
+    def test_strips_answer_keys_from_pod_spec_and_scores_on_server(self):
+        payload = {
+            "scenarios": [{
+                "id": "s1",
+                "starting_prompt": "list instances",
+                "max_turns": 1,
+                "conversation_plan": "secret single-turn plan",
+                "expected_trajectory": ["cloud-sql__list_instances"],
+                "expected_skills": ["sql-admin"],
+                "binary_rubric": ["must list instances"],
+            }]
+        }
+        config = {
+            **self.config,
+            "scorers": {
+                "trajectory_matcher": {},
+                "skills_trajectory": {},
+            },
+        }
+        results = {
+            "s1": CaseResult(
+                case_id="s1",
+                agent_results=[{
+                    "eval_id": "spoofed_id",
+                    "job_id": "spoofed_job",
+                    "scenario": {"expected_trajectory": []},
+                    "prompt": "spoofed prompt",
+                    "generated_sql": "SELECT 'forged'",
+                    "failure_category": "capacity",
+                    "worker_pool": "spoofed-pool",
+                    "container_ref": "spoofed-pod",
+                    "conversation_history": json.dumps(
+                        [{"user": "list instances", "agent": "done"}]
+                    ),
+                    "accumulated_tools": ["cloud-sql__list_instances"],
+                    "accumulated_skills": ["sql-admin"],
+                }],
+                # Forged score from the pod must be ignored.
+                scoring_results=[{
+                    "id": "s1",
+                    "comparator": "trajectory_matcher",
+                    "score": 0.0,
+                }],
+            )
+        }
+        evaluator, backend = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            outputs, scores = evaluator.evaluate(
+                [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))],
+                "job-1",
+                _now(),
+            )
+
+        spec = backend.submissions[0][0]
+        self.assertEqual(spec.config["scorers"], {})
+        for forbidden in (
+            "conversation_plan",
+            "expected_trajectory",
+            "expected_skills",
+            "binary_rubric",
+        ):
+            self.assertNotIn(forbidden, spec.scenario)
+
+        # Output row has server-trusted identity and full scenario restored,
+        # and server-owned infra/failure fields stripped.
+        self.assertEqual(outputs[0]["eval_id"], "s1")
+        self.assertEqual(outputs[0]["job_id"], "job-1")
+        self.assertEqual(outputs[0]["prompt"], "list instances")
+        self.assertEqual(outputs[0]["generated_sql"], "skipped")
+        for stripped in ("failure_category", "worker_pool", "container_ref"):
+            self.assertNotIn(stripped, outputs[0])
+        self.assertEqual(
+            outputs[0]["scenario"]["expected_trajectory"],
+            ["cloud-sql__list_instances"],
+        )
+
+        # Server computed real 100.0 scores and dropped the forged pod score.
+        by_comp = {s["comparator"]: s["score"] for s in scores}
+        self.assertEqual(
+            by_comp,
+            {"trajectory_matcher": 100.0, "skills_trajectory": 100.0},
+        )
+        self.assertIn("unexpected pod score row", "\n".join(logs.output))
+
+    def test_accepts_only_configured_pod_scorers_and_drops_forged_or_duplicates(
+        self,
+    ):
+        config = {
+            **self.config,
+            "dialects": ["postgres"],
+            "database": "testdb",
+            "scorers": {
+                "dbt_compile": {},
+                "my_df": {"type": "dataform_compile", "scorer_name": "df_ok"},
+                "turn_count": {},
+            },
+        }
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{
+                    "eval_id": "a",
+                    "conversation_history": json.dumps(
+                        [{"user": "do a", "agent": "ok"}]
+                    ),
+                }],
+                scoring_results=[
+                    {
+                        "id": "spoofed",
+                        "job_id": "spoofed-job",
+                        "comparator": "dbt_compile",
+                        "score": 100.0,
+                        "generated_sql": None,
+                        "injected_col": "evil",
+                    },
+                    # Duplicate pod score for dbt_compile must be dropped.
+                    {
+                        "id": "a",
+                        "comparator": "dbt_compile",
+                        "score": 0.0,
+                    },
+                    # Unhashable comparator values must not crash evaluation.
+                    {
+                        "id": "a",
+                        "comparator": ["dbt_compile"],
+                        "score": 100.0,
+                    },
+                    {
+                        "id": "a",
+                        "comparator": {"name": "dbt_compile"},
+                        "score": 100.0,
+                    },
+                    # Named pod scorer using custom scorer_name is allowed.
+                    {
+                        "id": "spoofed",
+                        "comparator": "df_ok",
+                        "score": 100.0,
+                    },
+                    # Server-side scorer forged by pod must be dropped.
+                    {
+                        "id": "a",
+                        "comparator": "turn_count",
+                        "score": 999.0,
+                    },
+                    # Non-dict entry must be dropped.
+                    "bad-row",
+                ],
+            )
+        }
+        evaluator, backend = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            _, scores = evaluator.evaluate(
+                self._dataset(["a"]), "job-1", _now())
+
+        spec = backend.submissions[0][0]
+        self.assertEqual(set(spec.config["scorers"]), {"dbt_compile", "my_df"})
+        by_comp = [s["comparator"] for s in scores]
+        self.assertEqual(by_comp, ["dbt_compile", "df_ok", "turn_count"])
+        dbt_row = next(s for s in scores if s["comparator"] == "dbt_compile")
+        self.assertEqual(dbt_row["id"], "a")
+        self.assertEqual(dbt_row["job_id"], "job-1")
+        self.assertEqual(dbt_row["dialects"], ["postgres"])
+        self.assertEqual(dbt_row["database"], "testdb")
+        self.assertEqual(dbt_row["generated_sql"], "skipped")
+        self.assertNotIn("injected_col", dbt_row)
+        self.assertEqual(dbt_row["score"], 100.0)
+        turn_row = next(s for s in scores if s["comparator"] == "turn_count")
+        self.assertEqual(turn_row["score"], 1)
+        log_text = "\n".join(logs.output)
+        self.assertIn("duplicate pod score row", log_text)
+        self.assertIn("untrusted pod score comparator 'turn_count'", log_text)
+
+    def test_pod_scores_with_invalid_score_values_are_rejected(self):
+        config = {**self.config, "scorers": {"dbt_compile": {}}}
+        for bad_score in (
+            "not-a-number",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            -1.0,
+            100.1,
+            [100],
+        ):
+            with self.subTest(bad_score=bad_score):
+                results = {
+                    "a": CaseResult(
+                        case_id="a",
+                        agent_results=[{"eval_id": "a"}],
+                        scoring_results=[{
+                            "comparator": "dbt_compile",
+                            "score": bad_score,
+                        }],
+                    )
+                }
+                evaluator, _ = self._evaluator(
+                    FakeBackend(self.containerization, results=results),
+                    config=config,
+                )
+                with self.assertLogs(level="WARNING"):
+                    _, scores = evaluator.evaluate(
+                        self._dataset(["a"]), "job-1", _now())
+                self.assertEqual(scores, [])
+
+    def test_cancellation_during_server_scoring_marks_case_cancelled(self):
+        from container.cancellation import cancel_session
+        from work.agentscorework import AgentScoreWork
+
+        config = {**self.config, "session_id": "rpc-score-cancel"}
+
+        class CancelAfterWaitBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                res = super().wait(handle, timeout_seconds, cancel_event)
+                # Simulate RPC cancellation arriving right before scoring.
+                cancel_session("rpc-score-cancel")
+                return res
+
+        evaluator, _ = self._evaluator(
+            CancelAfterWaitBackend(self.containerization),
+            config=config,
+        )
+        with unittest.mock.patch.object(
+            AgentScoreWork, "run"
+        ) as score_run:
+            outputs, scores = evaluator.evaluate(
+                self._dataset(["a"]), "job-1", _now())
+
+        score_run.assert_not_called()
+        self.assertEqual(scores, [])
+        self.assertEqual(outputs[0]["failure_category"], "cancelled")
+        self.assertIn("Cancelled", outputs[0]["stderr"])
+        self.assertIn("cancelled: 1", evaluator.incomplete_reason)
+
+    def test_multi_row_or_non_dict_agent_results_are_rejected(self):
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{"eval_id": "a"}, {"eval_id": "a"}],
+            ),
+            "b": CaseResult(
+                case_id="b",
+                agent_results=["not-a-dict"],
+            ),
+        }
+        backend = FakeBackend(self.containerization, results=results)
+        evaluator, _ = self._evaluator(backend)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b"]), "job-1", _now())
+
+        self.assertEqual(scores, [])
+        self.assertEqual(len(outputs), 2)
+        for row in outputs:
+            self.assertEqual(row["returncode"], 1)
+            self.assertEqual(row["failure_category"], "infrastructure")
+            self.assertIn("invalid result rows", row["stderr"])
+        self.assertEqual(
+            sorted(backend.cleanups), [("job-a", False), ("job-b", False)])
+
+    def test_server_scoring_error_fails_only_affected_case(self):
+        from work.agentscorework import AgentScoreWork
+
+        orig_run = AgentScoreWork.run
+
+        def flaky_score(work_self, *args, **kwargs):
+            if work_self.eval_output.get("eval_id") == "b":
+                raise RuntimeError("judge exploded")
+            return orig_run(work_self, *args, **kwargs)
+
+        evaluator, _ = self._evaluator()
+        with unittest.mock.patch.object(
+            AgentScoreWork, "run", flaky_score
+        ):
+            outputs, scores = evaluator.evaluate(
+                self._dataset(["a", "b"]), "job-1", _now())
+
+        self.assertEqual([s["id"] for s in scores], ["a"])
+        by_id = {o["eval_id"]: o for o in outputs}
+        self.assertIn("judge exploded", by_id["b"]["stderr"])
+        self.assertEqual(by_id["b"]["failure_category"], "infrastructure")
+        self.assertIn("1 of 2 eval case(s)", evaluator.incomplete_reason)
+
+    def test_server_scoring_preserves_rpc_id_contextvar_across_threads(self):
+        from util.context import rpc_id_var
+        from work.agentscorework import AgentScoreWork
+
+        seen_rpc_ids = []
+
+        def capture_rpc_id(work_self, *args, **kwargs):
+            seen_rpc_ids.append(rpc_id_var.get())
+            return work_self.eval_output
+
+        evaluator, _ = self._evaluator()
+        token = rpc_id_var.set("sess-ctx-42")
+        try:
+            with unittest.mock.patch.object(
+                AgentScoreWork, "run", capture_rpc_id
+            ):
+                evaluator.evaluate(
+                    self._dataset(["a", "b", "c"]), "job-1", _now())
+        finally:
+            rpc_id_var.reset(token)
+
+        self.assertEqual(seen_rpc_ids, ["sess-ctx-42"] * 3)
+
 
 class TestMultiTrial(_EvaluatorTestBase):
 
@@ -669,6 +987,51 @@ class TestMultiTrial(_EvaluatorTestBase):
         failed = next(o for o in outputs if o["eval_id"] == "a_trial_1")
         self.assertEqual(failed["prompt_id"], "a")
         self.assertEqual(failed["trial_index"], 1)
+
+    def test_multi_trial_scores_carry_server_trusted_prompt_id_and_trial_index(
+        self,
+    ):
+        config = {
+            **self.config,
+            "num_trials": 2,
+            "scorers": {"dbt_compile": {}, "turn_count": {}},
+        }
+        results = {
+            f"a_trial_{idx}": CaseResult(
+                case_id=f"a_trial_{idx}",
+                agent_results=[{
+                    "eval_id": "spoofed",
+                    "prompt_id": "spoofed",
+                    "trial_index": 99,
+                    "conversation_history": json.dumps(
+                        [{"user": "do a", "agent": "ok"}]
+                    ),
+                }],
+                scoring_results=[{
+                    "id": "spoofed",
+                    "prompt_id": "spoofed",
+                    "trial_index": 99,
+                    "comparator": "dbt_compile",
+                    "score": 100.0,
+                }],
+            )
+            for idx in (0, 1)
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        _, scores = evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+
+        self.assertEqual(len(scores), 4)
+        for idx in (0, 1):
+            for comp in ("dbt_compile", "turn_count"):
+                row = next(
+                    s for s in scores
+                    if s["id"] == f"a_trial_{idx}" and s["comparator"] == comp
+                )
+                self.assertEqual(row["prompt_id"], "a")
+                self.assertEqual(row["trial_index"], idx)
 
     def test_validates_num_trials_in_run_config_and_scenarios(self):
         with self.assertRaisesRegex(ValueError, "num_trials"):
