@@ -8,6 +8,7 @@ from typing import AsyncGenerator
 
 from absl import logging
 from typing import Awaitable, Callable, Optional
+import contextlib
 import contextvars
 import yaml
 import grpc
@@ -30,6 +31,7 @@ from util.config import (
     redact_secrets,
 )
 from util.config import with_agent_version, with_containerization_override
+from util import callerauth
 from util import class_loader
 from util import get_SessionManager
 from util.scriptrunner import run_script
@@ -81,21 +83,37 @@ class EmptyEvalResultError(Exception):
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
 
 
-def _abort_handler(
+def _guarded_handler(
     handler: Optional[grpc.RpcMethodHandler],
-    code: grpc.StatusCode,
-    details: str,
+    guard: Callable[[grpc.aio.ServicerContext], Awaitable[None]],
 ) -> Optional[grpc.RpcMethodHandler]:
-    """Returns a handler of the same RPC kind as `handler` that aborts."""
+    """Returns a handler of the same RPC kind as `handler` that awaits
+    `guard(context)` before the RPC method.
+
+    To reject the RPC, `guard` aborts it. Then the RPC method does not run.
+
+    An RPC method that streams its response must be an async generator, as
+    each such method of EvalServicer is.
+    """
     if handler is None:
         return None
 
-    async def _abort_unary_response(request_or_iterator, context):
-        await context.abort(code, details)
+    def unary_response(method):
+        async def guarded(request_or_iterator, context):
+            await guard(context)
+            return await method(request_or_iterator, context)
+        return guarded
 
-    async def _abort_stream_response(request_or_iterator, context):
-        await context.abort(code, details)
-        yield  # Unreachable. Makes this function an async generator.
+    def stream_response(method):
+        async def guarded(request_or_iterator, context):
+            await guard(context)
+            # When gRPC closes this generator, aclosing() closes the RPC
+            # method too, so that its `finally` blocks run immediately.
+            async with contextlib.aclosing(
+                    method(request_or_iterator, context)) as responses:
+                async for response in responses:
+                    yield response
+        return guarded
 
     kwargs = dict(
         request_deserializer=handler.request_deserializer,
@@ -103,20 +121,29 @@ def _abort_handler(
     )
     if handler.request_streaming and handler.response_streaming:
         return grpc.stream_stream_rpc_method_handler(
-            _abort_stream_response, **kwargs)
+            stream_response(handler.stream_stream), **kwargs)
     if handler.request_streaming:
         return grpc.stream_unary_rpc_method_handler(
-            _abort_unary_response, **kwargs)
+            unary_response(handler.stream_unary), **kwargs)
     if handler.response_streaming:
         return grpc.unary_stream_rpc_method_handler(
-            _abort_stream_response, **kwargs)
-    return grpc.unary_unary_rpc_method_handler(_abort_unary_response, **kwargs)
+            stream_response(handler.unary_stream), **kwargs)
+    return grpc.unary_unary_rpc_method_handler(
+        unary_response(handler.unary_unary), **kwargs)
 
 
 class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
-    def __init__(self, tag: str, rpc_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        tag: str,
+        rpc_id: Optional[str] = None,
+        caller_policy: Optional[callerauth.CallerPolicy] = None,
+    ) -> None:
         self.tag = tag
         self.rpc_id = rpc_id
+        # None if the server does not use ALTS (--localhost). Callers then
+        # have no identity, and the server checks no caller.
+        self.caller_policy = caller_policy
 
     async def intercept_service(
         self,
@@ -125,26 +152,112 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         ],
         handler_call_details: grpc.HandlerCallDetails,
     ) -> grpc.RpcMethodHandler:
+        method = handler_call_details.method
         # Validate on every RPC. Do not depend on the inherited rpc_id_var.
         _metadata = dict(handler_call_details.invocation_metadata)
         client_rpc_id = _metadata.get("client-rpc-id")
         try:
             validate_session_id(client_rpc_id)
+            valid_rpc_id = True
         except ValueError:
+            valid_rpc_id = False
+        if valid_rpc_id:
+            rpc_id_var.set(client_rpc_id)
+            allow_yaml_env_var.set(False)
+
+        # gRPC gives the identity of the caller to the handler only, not to
+        # this interceptor. Thus the checks run in the handler, before the
+        # RPC method.
+        async def guard(context: grpc.aio.ServicerContext) -> None:
+            # The caller check is first. A caller that is not permitted gets
+            # no session and no other answer.
+            caller = await self._check_caller(method, context)
+            if not valid_rpc_id:
+                logging.warning(
+                    "Rejecting RPC %s: invalid client-rpc-id metadata %r",
+                    method,
+                    client_rpc_id,
+                )
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "Missing or invalid client-rpc-id metadata",
+                )
+            await self._open_session(method, client_rpc_id, caller, context)
+
+        return _guarded_handler(
+            await continuation(handler_call_details), guard)
+
+    async def _check_caller(
+        self, method: str, context: grpc.aio.ServicerContext
+    ) -> Optional[str]:
+        """Returns the ALTS identity of the caller.
+
+        Aborts the RPC if the policy rejects the caller. Returns None if the
+        server has no policy, or if the caller has no ALTS identity.
+        """
+        policy = self.caller_policy
+        if policy is None:
+            return None
+        caller = callerauth.alts_identity(context.auth_context())
+        # The rejections are warnings, not errors: the release gate fails on
+        # an ERROR line, and a rejected caller is not a fault of the server.
+        if policy.permits(caller):
+            logging.info("RPC %s: caller %s is permitted.", method, caller)
+        elif policy.enforce:
             logging.warning(
-                "Rejecting RPC %s: invalid client-rpc-id metadata %r",
-                handler_call_details.method,
-                client_rpc_id,
-            )
-            return _abort_handler(
-                await continuation(handler_call_details),
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "Missing or invalid client-rpc-id metadata",
-            )
-        rpc_id_var.set(client_rpc_id)
-        allow_yaml_env_var.set(False)
-        SESSIONMANAGER.create_session(client_rpc_id)
-        return await continuation(handler_call_details)
+                "Rejecting RPC %s: caller %r is not in %s.",
+                method, caller, callerauth.ALLOWED_CALLERS_SETTING)
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "The caller is not permitted to use this server.")
+        elif policy.allowed_callers:
+            logging.warning(
+                "RPC %s: caller %r is not in %s. %s=%s rejects this caller.",
+                method, caller, callerauth.ALLOWED_CALLERS_SETTING,
+                callerauth.CALLER_CHECK_SETTING, callerauth.ENFORCE)
+        else:
+            logging.info("RPC %s: caller %r.", method, caller)
+        return caller
+
+    async def _open_session(
+        self,
+        method: str,
+        session_id: str,
+        caller: Optional[str],
+        context: grpc.aio.ServicerContext,
+    ) -> None:
+        """Creates the session for the caller, or checks that the caller owns it.
+
+        Aborts the RPC if the policy rejects a caller that is not the owner.
+        """
+        session = SESSIONMANAGER.create_session(session_id, owner=caller)
+        policy = self.caller_policy
+        owner = session.get("owner")
+        if policy is None or owner == caller:
+            return
+        if not policy.enforce:
+            logging.warning(
+                "RPC %s: caller %r uses session %s of owner %r. %s=%s "
+                "rejects this RPC.",
+                method, caller, session_id, owner,
+                callerauth.CALLER_CHECK_SETTING, callerauth.ENFORCE)
+            return
+        logging.warning(
+            "Rejecting RPC %s: caller %r uses session %s of owner %r.",
+            method, caller, session_id, owner)
+        if owner is None:
+            # The server restarted, and restored this session from disk
+            # without its config and its owner. This is the status of an RPC
+            # on a session without a config, so that a client recovers in the
+            # same way: it starts a new session.
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Session not configured. The server restarted and does not "
+                "know the owner of this session. Start a new session.")
+        else:
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "The session belongs to a different caller.")
 
 
 _YAML_CONFIG_KEYS = frozenset({
