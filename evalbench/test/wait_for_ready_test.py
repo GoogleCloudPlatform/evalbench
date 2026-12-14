@@ -41,21 +41,27 @@ def _serve_raw(test, answers):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
-    test.addCleanup(listener.close)
+    # accept() must return at intervals, so the thread can stop.
+    listener.settimeout(0.1)
+    stop = threading.Event()
     answers = list(answers)
 
     def loop():
-        while True:
+        while not stop.is_set():
             try:
                 connection, _ = listener.accept()
-            except OSError:
-                return
+            except TimeoutError:
+                continue
             with connection:
                 connection.recv(4096)
                 answer = answers.pop(0) if len(answers) > 1 else answers[0]
                 connection.sendall(answer)
 
-    threading.Thread(target=loop, daemon=True).start()
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    test.addCleanup(listener.close)
+    test.addCleanup(thread.join)
+    test.addCleanup(stop.set)
     port = str(listener.getsockname()[1])
     patcher = patch.dict(os.environ, {"EVALBENCH_HEALTH_PORT": port})
     patcher.start()
