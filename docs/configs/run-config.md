@@ -122,7 +122,7 @@ setup_directory/
 | ------- | ------------ | --------------- |
 | `set_up_script` | Optional | Path to a bash script that runs before the evaluation. |
 | `tear_down_script` | Optional | Path to a bash script that runs after the evaluation. |
-| `script_timeout` | Optional | Time limit for each script (e.g. `'300s'`, `'30m'`). At the limit, EvalBench stops the script and its child processes (on Windows, only the script). Defaults to no limit for a local run and to `1h` in gRPC service mode. |
+| `script_timeout` | Optional | Time limit for each script (e.g. `'300s'`, `'30m'`). At the limit, EvalBench stops the script and its child processes (on Windows, only the script). Defaults to no limit for a local run. In gRPC service mode, `EVALBENCH_SCRIPT_TIMEOUT_SECONDS` (default `1800`, i.e. `30m`) sets both the default and the maximum cap. |
 
 EvalBench runs each script as `bash <script> <directory>`. It writes the script output to `setup_execution.log` or `teardown_execution.log` in that directory. The directory and the result of a failure depend on the mode:
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 from collections.abc import AsyncIterator
 from typing import AsyncGenerator
@@ -73,9 +74,30 @@ from util import get_SessionManager
 
 SESSIONMANAGER = get_SessionManager()
 
-# The time limit of a set-up or tear-down script if the run config has no
-# `script_timeout`.
-DEFAULT_SCRIPT_TIMEOUT_SECONDS = 3600.0
+# Server default and maximum time limit (in seconds) for set_up_script and
+# tear_down_script. Set EVALBENCH_SCRIPT_TIMEOUT_SECONDS to override.
+SCRIPT_TIMEOUT_ENV = "EVALBENCH_SCRIPT_TIMEOUT_SECONDS"
+DEFAULT_SCRIPT_TIMEOUT_SECONDS = 1800.0
+
+
+def server_script_timeout_seconds() -> float:
+    """Returns the server default and cap for script timeouts in seconds."""
+    raw = os.environ.get(SCRIPT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_SCRIPT_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as e:
+        raise ValueError(
+            f"{SCRIPT_TIMEOUT_ENV} must be a positive number of seconds, "
+            f"got {raw!r}."
+        ) from e
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(
+            f"{SCRIPT_TIMEOUT_ENV} must be a finite number greater than 0, "
+            f"got {raw!r}."
+        )
+    return val
 
 
 class EmptyEvalResultError(Exception):
@@ -228,6 +250,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     def __init__(self) -> None:
         super().__init__()
         logging.info("EvalBench v1.0.0")
+        # Validate server script timeout setting at startup so bad values fail fast.
+        server_script_timeout_seconds()
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
 
@@ -364,8 +388,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             config["session_id"] = session_id
             session_dir = os.path.join(SESSION_RESOURCES_PATH, session_id)
+            server_limit = server_script_timeout_seconds()
             script_timeout = get_script_timeout(
-                config, DEFAULT_SCRIPT_TIMEOUT_SECONDS)
+                config, default=server_limit, max_seconds=server_limit)
 
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False

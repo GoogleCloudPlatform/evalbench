@@ -108,6 +108,37 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
         response = await self._eval()
         self._assert_eval_did_not_run(response, "timed out after 1s")
 
+    async def test_server_env_caps_client_script_timeout(self):
+        self.config["script_timeout"] = "2h"
+        self.config["set_up_script"] = self._script("setup.sh", "sleep 300\n")
+        with patch.dict(
+            os.environ, {eval_service.SCRIPT_TIMEOUT_ENV: "1"}, clear=False
+        ):
+            response = await self._eval()
+        self._assert_eval_did_not_run(response, "timed out after 1s")
+
+    async def test_server_env_sets_default_when_config_omits_timeout(self):
+        self.config["set_up_script"] = self._script("setup.sh", "sleep 300\n")
+        with patch.dict(
+            os.environ, {eval_service.SCRIPT_TIMEOUT_ENV: "1"}, clear=False
+        ):
+            response = await self._eval()
+        self._assert_eval_did_not_run(response, "timed out after 1s")
+
+    def test_server_script_timeout_env_default_and_validation(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(eval_service.SCRIPT_TIMEOUT_ENV, None)
+            self.assertEqual(
+                eval_service.server_script_timeout_seconds(), 1800.0)
+        for bad in ("0", "-5", "abc", "inf", "nan"):
+            with patch.dict(
+                os.environ, {eval_service.SCRIPT_TIMEOUT_ENV: bad}, clear=False
+            ):
+                with self.assertRaises(ValueError, msg=bad):
+                    eval_service.server_script_timeout_seconds()
+                with self.assertRaises(ValueError, msg=bad):
+                    eval_service.EvalServicer()
+
     async def test_failed_tear_down_script_does_not_fail_the_eval(self):
         self.config["tear_down_script"] = self._script(
             "teardown.sh", "exit 3\n")

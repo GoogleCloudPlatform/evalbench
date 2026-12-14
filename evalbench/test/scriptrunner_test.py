@@ -15,15 +15,25 @@ class TestScriptTimeoutConfig(unittest.TestCase):
 
     def test_unset_uses_the_default(self):
         self.assertIsNone(get_script_timeout({}))
-        self.assertEqual(get_script_timeout({}, 3600.0), 3600.0)
+        self.assertEqual(get_script_timeout({}, 1800.0), 1800.0)
 
     def test_reads_the_same_formats_as_eval_case_timeout(self):
         self.assertEqual(get_script_timeout({"script_timeout": 90}), 90.0)
         self.assertEqual(
             get_script_timeout({"script_timeout": "30m"}, 3600.0), 1800.0)
 
-    def test_rejects_zero_and_text_that_is_not_a_duration(self):
-        for bad in (0, "0s", "soon"):
+    def test_clamps_to_max_seconds(self):
+        self.assertEqual(
+            get_script_timeout(
+                {"script_timeout": "2h"}, default=1800.0, max_seconds=1800.0),
+            1800.0)
+        self.assertEqual(
+            get_script_timeout(
+                {"script_timeout": "5m"}, default=1800.0, max_seconds=1800.0),
+            300.0)
+
+    def test_rejects_zero_non_finite_and_invalid_duration(self):
+        for bad in (0, "0s", "soon", "inf", "nan", float("inf"), float("nan")):
             with self.assertRaises(ValueError, msg=bad):
                 get_script_timeout({"script_timeout": bad})
 
