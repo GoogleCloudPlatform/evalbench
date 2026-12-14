@@ -1,4 +1,3 @@
-
 from .db import DB
 from .postgres import PGDB
 import sqlalchemy
@@ -7,6 +6,7 @@ from google.cloud.alloydb.connector import Connector as AlloyDBConnector
 from google.cloud.alloydb.connector import IPTypes as AlloyDBIPTypes
 
 _CONNECTOR = None
+_SUPPORTED_IP_TYPES = ", ".join(t.name for t in AlloyDBIPTypes)
 
 
 def get_connector():
@@ -18,17 +18,38 @@ def get_connector():
     return _CONNECTOR
 
 
+def _resolve_ip_type(raw_ip_type) -> AlloyDBIPTypes:
+    """Resolve an AlloyDB ip_type config value to an AlloyDBIPTypes enum."""
+    if raw_ip_type is None:
+        return AlloyDBIPTypes.PUBLIC
+    if isinstance(raw_ip_type, AlloyDBIPTypes):
+        return raw_ip_type
+    if isinstance(raw_ip_type, str):
+        key = raw_ip_type.strip().upper()
+        if not key:
+            return AlloyDBIPTypes.PUBLIC
+        try:
+            return AlloyDBIPTypes[key]
+        except KeyError:
+            pass
+    raise ValueError(
+        f"Unsupported AlloyDB ip_type {raw_ip_type!r}. "
+        f"Expected one of: {_SUPPORTED_IP_TYPES}."
+    )
+
+
 class AlloyDB(PGDB):
     def __init__(self, db_config):
         """
         Initializes the AlloyDB connection, overriding the PGDB's
         default Google Cloud SQL connection mechanism.
         """
+        self.ip_type = _resolve_ip_type(db_config.get("ip_type"))
+        self.nl_config = db_config.get("nl_config") or ""
         super().__init__(db_config)
-        self.nl_config = db_config['nl_config']
 
-        if 'api_endpoint' in db_config:
-            get_connector()._alloydb_api_endpoint = db_config['api_endpoint']
+        if "api_endpoint" in db_config:
+            get_connector()._alloydb_api_endpoint = db_config["api_endpoint"]
 
         def get_conn_alloydb():
             return get_connector().connect(
@@ -38,7 +59,7 @@ class AlloyDB(PGDB):
                 password=self.password,
                 db=self.db_name,
                 enable_iam_auth=self.use_adc,  # handled in PGDB
-                ip_type=AlloyDBIPTypes.PUBLIC,
+                ip_type=self.ip_type,
             )
 
         def get_engine_args_alloydb():
