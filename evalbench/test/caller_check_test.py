@@ -8,7 +8,6 @@ from unittest.mock import patch
 import grpc
 
 import eval_service
-from eval_service import EvalServicer, SessionManagerInterceptor
 from evalproto import eval_request_pb2, eval_service_pb2_grpc
 from util import callerauth, get_SessionManager
 from util.callerauth import CallerPolicy
@@ -129,10 +128,10 @@ class _ServerTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.server = grpc.aio.server(interceptors=[
-            SessionManagerInterceptor(
+            eval_service.SessionManagerInterceptor(
                 "SessionManagerInterceptor", caller_policy=self.policy)])
         eval_service_pb2_grpc.add_EvalServiceServicer_to_server(
-            EvalServicer(), self.server)
+            eval_service.EvalServicer(), self.server)
         port = self.server.add_insecure_port("127.0.0.1:0")
         await self.server.start()
         self.channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
@@ -237,7 +236,8 @@ class TestEnforce(_ServerTestCase):
         call = await self._ping()
         self.assertEqual(
             await call.code(), grpc.StatusCode.FAILED_PRECONDITION)
-        self.assertIn("Session not configured", await call.details())
+        # The same details as an RPC on a session without a config.
+        self.assertEqual(await call.details(), "Session not configured")
         self.assertNotIn("owner", self._session())
         call = await self._ping(session_id=self._new_session_id())
         self.assertEqual(await call.code(), grpc.StatusCode.OK)

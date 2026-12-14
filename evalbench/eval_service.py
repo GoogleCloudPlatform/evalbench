@@ -248,12 +248,10 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         if owner is None:
             # The server restarted, and restored this session from disk
             # without its config and its owner. This is the status of an RPC
-            # on a session without a config, so that a client recovers in the
-            # same way: it starts a new session.
+            # on a session without a config, with the same details, so that
+            # a client recovers in the same way: it starts a new session.
             await context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                "Session not configured. The server restarted and does not "
-                "know the owner of this session. Start a new session.")
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured")
         else:
             await context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
