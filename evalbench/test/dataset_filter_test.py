@@ -52,6 +52,37 @@ class TestDatasetFilter(unittest.TestCase):
         with open(self.dea_path, "w") as f:
             json.dump(self.dea_data, f)
 
+        # 4. Create a dummy evalbench-standard-format dataset
+        self.standard_data = [
+            {
+                "id": "eval_001",
+                "nl_prompt": "Count users",
+                "query_type": "DQL",
+                "database": "test_db",
+                "dialects": ["postgres"],
+                "golden_sql": {"postgres": ["SELECT COUNT(*) FROM users"]},
+            },
+            {
+                "id": "eval_002",
+                "nl_prompt": "Count orders",
+                "query_type": "DQL",
+                "database": "test_db",
+                "dialects": ["postgres"],
+                "golden_sql": {"postgres": ["SELECT COUNT(*) FROM orders"]},
+            },
+            {
+                "id": "holdout_001",
+                "nl_prompt": "Count products",
+                "query_type": "DQL",
+                "database": "test_db",
+                "dialects": ["postgres"],
+                "golden_sql": {"postgres": ["SELECT COUNT(*) FROM products"]},
+            },
+        ]
+        self.standard_path = os.path.join(self.test_dir, "standard_dataset.json")
+        with open(self.standard_path, "w") as f:
+            json.dump(self.standard_data, f)
+
     def tearDown(self):
         shutil.rmtree(self.test_dir)
 
@@ -191,6 +222,84 @@ class TestDatasetFilter(unittest.TestCase):
         result = load_dataset_from_json(self.dea_path, config)
         self.assertIn("dea-format", result)
         self.assertEqual(len(result["dea-format"]), 0)
+
+    def test_standard_format_no_filter(self):
+        config = {"dataset_format": "evalbench-standard-format", "dialects": ["postgres"]}
+        result = load_dataset_from_json(self.standard_path, config)
+        self.assertEqual([item.id for item in result["dql"]], ["eval_001", "eval_002", "holdout_001"])
+
+    def test_standard_format_filter_by_id_list(self):
+        config = {
+            "dataset_format": "evalbench-standard-format",
+            "dialects": ["postgres"],
+            "scenarios": ["eval_001", "holdout_001"],
+        }
+        result = load_dataset_from_json(self.standard_path, config)
+        self.assertEqual([item.id for item in result["dql"]], ["eval_001", "holdout_001"])
+
+    def test_standard_format_filter_by_comma_string(self):
+        config = {
+            "dataset_format": "evalbench-standard-format",
+            "dialects": ["postgres"],
+            "scenarios": "eval_002, holdout_001",
+        }
+        result = load_dataset_from_json(self.standard_path, config)
+        self.assertEqual([item.id for item in result["dql"]], ["eval_002", "holdout_001"])
+
+    def test_standard_format_filter_by_pattern(self):
+        config = {
+            "dataset_format": "evalbench-standard-format",
+            "dialects": ["postgres"],
+            "scenario_pattern": "eval_*",
+        }
+        result = load_dataset_from_json(self.standard_path, config)
+        self.assertEqual([item.id for item in result["dql"]], ["eval_001", "eval_002"])
+
+    def test_standard_format_filter_combined_and_no_match(self):
+        config = {
+            "dataset_format": "evalbench-standard-format",
+            "dialects": ["postgres"],
+            "scenarios": ["eval_001", "holdout_001"],
+            "scenario_pattern": "holdout_*",
+        }
+        result = load_dataset_from_json(self.standard_path, config)
+        self.assertEqual([item.id for item in result["dql"]], ["holdout_001"])
+
+        config_none = {
+            "dataset_format": "evalbench-standard-format",
+            "dialects": ["postgres"],
+            "scenarios": ["does_not_exist"],
+        }
+        result_none = load_dataset_from_json(self.standard_path, config_none)
+        self.assertEqual(result_none["dql"], [])
+
+    def test_none_id_and_int_id_edge_cases(self):
+        from dataset.dataset import _item_meets_config_filters
+
+        item_none = {
+            "id": None,
+            "database": "db1",
+            "query_type": "dql",
+            "dialects": ["spanner"],
+        }
+        self.assertFalse(
+            _item_meets_config_filters(item_none, {"scenario_pattern": "*"})
+        )
+
+        item_int = {
+            "id": 7,
+            "database": "db1",
+            "query_type": "dql",
+            "dialects": ["spanner"],
+        }
+        self.assertTrue(_item_meets_config_filters(item_int, {"scenarios": [7]}))
+        self.assertTrue(_item_meets_config_filters(item_int, {"scenarios": 7}))
+        self.assertTrue(_item_meets_config_filters(item_int, {"scenarios": []}))
+        self.assertTrue(
+            _item_meets_config_filters(
+                item_int, {"scenario_pattern": ["no_*", "7"]}
+            )
+        )
 
 
 if __name__ == "__main__":

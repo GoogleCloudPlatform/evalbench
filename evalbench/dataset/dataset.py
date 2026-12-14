@@ -465,6 +465,42 @@ def _union_dialects(item_dialects: list[str], config_dialects: list[str]):
 
 
 def _item_meets_config_filters(item: dict, config: dict):
+    scenarios = config.get("scenarios")
+    scenario_pattern = config.get("scenario_pattern")
+    if scenarios or scenario_pattern:
+        raw_id = item.get("id")
+        item_id = "" if raw_id is None else str(raw_id).strip()
+        if not item_id:
+            return False
+        if scenarios:
+            if isinstance(scenarios, str):
+                allowed = {s.strip() for s in scenarios.split(",") if s.strip()}
+            elif isinstance(scenarios, (list, tuple, set)):
+                allowed = {
+                    str(s).strip()
+                    for s in scenarios
+                    if s is not None and str(s).strip()
+                }
+            else:
+                allowed = {str(scenarios).strip()}
+            if allowed and item_id not in allowed:
+                return False
+        if scenario_pattern:
+            if isinstance(scenario_pattern, str):
+                patterns = [scenario_pattern]
+            elif isinstance(scenario_pattern, (list, tuple, set)):
+                patterns = [
+                    str(p)
+                    for p in scenario_pattern
+                    if p is not None and str(p)
+                ]
+            else:
+                patterns = [str(scenario_pattern)]
+            if patterns and not any(
+                fnmatch.fnmatchcase(item_id, pat) for pat in patterns
+            ):
+                return False
+
     if item["query_type"].lower() not in config.get(
         "query_types", ["dql", "dml", "ddl"]
     ):
