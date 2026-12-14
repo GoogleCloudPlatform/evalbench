@@ -4,7 +4,10 @@ import datetime
 import logging
 import tempfile
 import json
-from container.config import load_containerization_config
+from container.config import (
+    containerization_requested,
+    load_containerization_config,
+)
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import AgentEvaluator
 from reporting.runstats import check_pass_thresholds
@@ -31,6 +34,9 @@ class AgentOrchestrator(Orchestrator):
         self.report_progress = report_progress
         # Reporting writes this to configs.csv.
         self.agent_version = None
+        # True when the server kill switch forced a containerized run config
+        # to execute in-process, so reporting reflects the effective mode.
+        self.containerization_disabled_by_env = False
         # Set if the job is incomplete: it stopped before all trials ran, or
         # a containerized case produced no result. The results that exist
         # are still reported.
@@ -60,7 +66,11 @@ class AgentOrchestrator(Orchestrator):
         this pod. Both evaluators return the same
         `(eval_outputs, scoring_results)` pair, so nothing downstream changes.
         """
+        requested = containerization_requested(self.config)
         containerization = load_containerization_config(self.config)
+        self.containerization_disabled_by_env = (
+            requested and not containerization.enabled
+        )
         if not containerization.enabled:
             logging.info("Starting agent CLI evaluation")
             return AgentEvaluator(self.config)

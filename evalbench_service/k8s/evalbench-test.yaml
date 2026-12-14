@@ -45,6 +45,10 @@ spec:
               fieldPath: metadata.namespace
         # Dedicated GKE worker pools managed by the eval server for
         # containerized eval cases (`containerization: true` in run configs).
+        # For emergency rollback to in-process execution, set
+        # `EVALBENCH_CONTAINERIZATION_ENABLED=false` via `kubectl set env`
+        # (left unset here so redeploys do not overwrite an active rollback;
+        # changing env restarts the server pod).
         - name: EVALBENCH_WORKER_POOLS
           value: evalbench-worker-pool-1,evalbench-worker-pool-2
         # Identifies this container for self-image digest pinning if sidecars
