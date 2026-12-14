@@ -38,10 +38,13 @@ from util.sessionmgr import SESSION_RESOURCES_PATH
 from util.eval_executor import get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
+    MAX_SLOT_WAIT_ENV,
     containerization_requested,
     is_containerization_allowed,
+    max_slot_wait_from_env,
     reject_server_owned_settings,
 )
+from container.pool_router import SlotWaitTimedOut
 from util.sessionmgr import validate_session_id
 from dataset.dataset import load_dataset_from_json, server_env_names
 
@@ -184,6 +187,23 @@ def _load_client_dataset(dataset_config_json, config) -> dict:
     )
 
 
+def _run_tear_down_script(
+    config: Optional[dict], session_dir: Optional[str]
+) -> None:
+    if not config or not session_dir:
+        return
+    tear_down_script = config.get("tear_down_script")
+    if not tear_down_script:
+        return
+    if os.path.exists(tear_down_script):
+        logging.info(
+            f"Eval: Executing tear_down_script '{tear_down_script}'")
+        run_script(tear_down_script, session_dir, "teardown")
+    else:
+        logging.error(
+            f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
+
+
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     """A gRPC servicer that handles EvalService requests."""
 
@@ -192,6 +212,31 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         logging.info("EvalBench v1.0.0")
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
+        try:
+            containerization_allowed = is_containerization_allowed()
+        except ValueError:
+            containerization_allowed = True
+        if containerization_allowed:
+            try:
+                slot_wait = max_slot_wait_from_env()
+            except ValueError as e:
+                # Log at WARNING so weekly image-only rollouts do not roll back
+                # over a Deployment env var typo; containerized Eval RPCs still
+                # fail loudly with INTERNAL until fixed.
+                logging.warning(
+                    "Invalid %s configuration: %s. Containerized runs will "
+                    "fail until fixed. In-process runs are unaffected.",
+                    MAX_SLOT_WAIT_ENV,
+                    e,
+                )
+            else:
+                if slot_wait is not None:
+                    logging.info(
+                        "Containerized eval slot wait timeout configured: "
+                        "%s=%gs",
+                        MAX_SLOT_WAIT_ENV,
+                        slot_wait,
+                    )
 
     async def Ping(
         self,
@@ -314,8 +359,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # Set when the caller goes away. The evaluation started below inherits
         # it through its context, and a containerized run stops its cases.
         rpc_cancelled = new_rpc_token()
+        session_id = rpc_id_var.get()
+        config = None
+        session_dir = None
+        set_up_ran = False
         try:
-            session_id = rpc_id_var.get()
             session = SESSIONMANAGER.get_session(session_id)
             config, db_configs, model_config, setup_config = load_session_configs(
                 session)
@@ -335,6 +383,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 and containerization_requested(config)
                 and is_containerization_allowed()
             )
+            if containerized:
+                try:
+                    max_slot_wait_from_env()
+                except ValueError as e:
+                    logging.error(
+                        "Invalid %s configuration: %s",
+                        MAX_SLOT_WAIT_ENV,
+                        e,
+                    )
+                    context.set_code(grpc.StatusCode.INTERNAL)
+                    context.set_details(str(e))
+                    return eval_response_pb2.EvalResponse(
+                        session_id=session_id
+                    )
             executor = (
                 get_container_eval_executor()
                 if containerized
@@ -346,6 +408,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 if os.path.exists(set_up_script):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
+                    set_up_ran = True
                     run_script(set_up_script, session_dir, "setup")
                 else:
                     logging.error(
@@ -413,15 +476,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             else:
                 response = f"{job_id}"
 
-            tear_down_script = config.get("tear_down_script")
-            if tear_down_script:
-                if os.path.exists(tear_down_script):
-                    logging.info(
-                        f"Eval: Executing tear_down_script '{tear_down_script}'")
-                    run_script(tear_down_script, session_dir, "teardown")
-                else:
-                    logging.error(
-                        f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
+            _run_tear_down_script(config, session_dir)
 
             # A containerized case that produced no result has a row in the
             # results but no scores, so the summary does not show it. The
@@ -458,6 +513,21 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             logging.warning(f"Eval rejected a custom class: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except SlotWaitTimedOut as e:
+            if set_up_ran:
+                await asyncio.to_thread(
+                    _run_tear_down_script, config, session_dir
+                )
+            details = str(e) or "Timed out waiting for a worker-pool slot."
+            logging.warning(
+                "Eval RPC for session %s timed out waiting for capacity: %s",
+                session_id,
+                details,
+            )
+            context.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)
+            context.set_details(details)
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except EmptyEvalResultError as e:
