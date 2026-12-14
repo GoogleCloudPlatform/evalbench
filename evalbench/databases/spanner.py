@@ -2,6 +2,8 @@ import logging
 import os
 import json
 import contextlib
+import random
+import re
 import time
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
@@ -143,36 +145,121 @@ class SpannerDB(DB):
 
         return self._execute(query, eval_query, rollback)
 
+    @staticmethod
+    def _strip_leading_comments_and_hints(query: str) -> str:
+        stripped = (query or "").lstrip("\ufeff").lstrip()
+        while True:
+            if stripped.startswith(";"):
+                stripped = stripped[1:].lstrip()
+            elif stripped.startswith("--") or stripped.startswith("#"):
+                nl = stripped.find("\n")
+                stripped = "" if nl == -1 else stripped[nl + 1:].lstrip()
+            elif stripped.startswith("/*"):
+                depth = 1
+                pos = 2
+                n = len(stripped)
+                while pos < n and depth > 0:
+                    if stripped[pos:pos + 2] == "/*":
+                        depth += 1
+                        pos += 2
+                    elif stripped[pos:pos + 2] == "*/":
+                        depth -= 1
+                        pos += 2
+                    else:
+                        pos += 1
+                stripped = "" if depth > 0 else stripped[pos:].lstrip()
+            elif stripped.startswith("@{"):
+                end = stripped.find("}")
+                if end == -1:
+                    break
+                stripped = stripped[end + 1:].lstrip()
+            else:
+                break
+        return stripped
+
+    @classmethod
+    def _is_dml_query(cls, query: str) -> bool:
+        upper = cls._strip_leading_comments_and_hints(query).upper()
+        if re.match(r"^(INSERT|UPDATE|DELETE)\b", upper):
+            return True
+        # PostgreSQL writable CTE: WITH ... INSERT/UPDATE/DELETE
+        if re.match(r"^WITH\b", upper) and re.search(
+            r"\)\s*(INSERT|UPDATE|DELETE)\b", upper
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_transient_abort(err: Any, *, allow_unavailable: bool = True) -> bool:
+        if isinstance(err, exceptions.Aborted):
+            return True
+        if allow_unavailable and isinstance(err, exceptions.ServiceUnavailable):
+            return True
+        # Do not misclassify typed non-transient API errors (e.g. InvalidArgument).
+        if isinstance(err, exceptions.GoogleAPICallError):
+            return False
+        msg = str(err).lower()
+        if (
+            "409 transaction was aborted" in msg
+            or "transaction was aborted" in msg
+            or "aborted due to memory pressure" in msg
+        ):
+            return True
+        if allow_unavailable and "503 service unavailable" in msg:
+            return True
+        return False
+
+    @staticmethod
+    def _extract_retry_delay_s(err: Any) -> Optional[float]:
+        msg = str(err)
+        lines = msg.splitlines()
+        for idx, line in enumerate(lines):
+            if "retry_delay" in line:
+                window = "\n".join(lines[idx:idx + 4])
+                s_match = re.search(r"seconds:\s*(\d+)", window)
+                n_match = re.search(r"nanos:\s*(\d+)", window)
+                if s_match or n_match:
+                    secs = int(s_match.group(1)) if s_match else 0
+                    nanos = int(n_match.group(1)) if n_match else 0
+                    return min(30.0, secs + nanos / 1e9)
+        return None
+
+    @classmethod
+    def _compute_backoff_s(cls, err: Any, attempt: int) -> float:
+        server_delay = cls._extract_retry_delay_s(err)
+        base = min(8.0, 0.25 * (2 ** attempt))
+        delay = max(server_delay, base) if server_delay is not None else base
+        return delay + random.uniform(0.0, min(0.25, delay * 0.25))
+
     def _execute(self, query, eval_query=None, rollback=False):
 
         # Detect INFORMATION_SCHEMA queries which cannot be run in RW transactions
         if "information_schema" in query.lower():
             rollback = False
 
-        is_dml = any(query.strip().upper().startswith(prefix)
-                     for prefix in ["INSERT", "UPDATE", "DELETE"])
+        is_dml = self._is_dml_query(query)
+        use_rw_tx = is_dml
+        cfg = getattr(self, "config", None)
+        raw_retries = (
+            cfg.get("spanner_aborted_max_retries", 2)
+            if isinstance(cfg, dict)
+            else 2
+        )
+        max_aborted_retries = max(0, int(raw_retries))
 
-        def _run_execute(query, eval_query=None, rollback=False):
+        def _run_once(query, eval_query=None, rollback=False):
             result, eval_result, error = [], [], None
 
-            if is_dml or rollback:
+            if use_rw_tx:
                 class RollbackException(Exception):
                     pass
 
                 def _tx_logic(transaction):
                     nonlocal result, eval_result, error
                     try:
-                        if is_dml:
-                            rows_affected = transaction.execute_update(
-                                query, timeout=self.query_timeout)
-                            result = [{"rows_affected": rows_affected}]
-                        else:
-                            res = transaction.execute_sql(
-                                query, timeout=self.query_timeout)
-                            rows = list(res)
-                            fields = [
-                                f.name for f in res.fields] if res.fields else []
-                            result = rows_to_dicts(fields, rows)
+                        rows_affected = transaction.execute_update(
+                            query, timeout=self.query_timeout)
+                        result = [{"rows_affected": rows_affected}]
 
                         if eval_query:
                             res_eval = transaction.execute_sql(
@@ -182,7 +269,11 @@ class SpannerDB(DB):
                                 f.name for f in res_eval.fields] if res_eval.fields else []
                             eval_result = rows_to_dicts(fields_eval, rows_eval)
                     except Exception as e:
+                        if self._is_transient_abort(e, allow_unavailable=rollback):
+                            raise
                         error = str(e)
+                    # Preserve existing EvalBench Spanner semantics: RW DML
+                    # transactions always roll back after evaluation.
                     raise RollbackException()
 
                 try:
@@ -190,28 +281,71 @@ class SpannerDB(DB):
                 except RollbackException:
                     pass
                 except Exception as e:
+                    if self._is_transient_abort(e, allow_unavailable=rollback):
+                        raise
                     if not error:
                         error = str(e)
             else:
-                try:
-                    with self.database.snapshot() as snapshot:
-                        res = snapshot.execute_sql(
-                            query, timeout=self.query_timeout)
-                        rows = list(res)
-                        fields = [
-                            f.name for f in res.fields] if res.fields else []
-                        result = rows_to_dicts(fields, rows)
+                snap_kwargs = {"multi_use": True} if eval_query else {}
+                with self.database.snapshot(**snap_kwargs) as snapshot:
+                    res = snapshot.execute_sql(
+                        query, timeout=self.query_timeout)
+                    rows = list(res)
+                    fields = [
+                        f.name for f in res.fields] if res.fields else []
+                    result = rows_to_dicts(fields, rows)
 
-                        if eval_query:
+                    if eval_query:
+                        try:
                             res_eval = snapshot.execute_sql(
                                 eval_query, timeout=self.query_timeout)
                             rows_eval = list(res_eval)
                             fields_eval = [
                                 f.name for f in res_eval.fields] if res_eval.fields else []
                             eval_result = rows_to_dicts(fields_eval, rows_eval)
-                except Exception as e:
-                    error = str(e)
+                        except Exception as e:
+                            if self._is_transient_abort(e):
+                                raise
+                            error = str(e)
             return result, eval_result, error
+
+        def _run_execute(query, eval_query=None, rollback=False):
+            last_error = None
+            allow_unavail = (not use_rw_tx) or bool(rollback)
+            for attempt in range(max_aborted_retries + 1):
+                try:
+                    result, eval_result, error = _run_once(query, eval_query, rollback)
+                    if (
+                        error
+                        and self._is_transient_abort(error, allow_unavailable=allow_unavail)
+                        and attempt < max_aborted_retries
+                    ):
+                        last_error = error
+                        backoff = self._compute_backoff_s(error, attempt)
+                        snippet = error.replace("\n", " ")[:160]
+                        logging.warning(
+                            "Spanner transient error (attempt %d/%d); retrying in %.2fs: %s",
+                            attempt + 1, max_aborted_retries + 1, backoff, snippet,
+                        )
+                        time.sleep(backoff)
+                        continue
+                    return result, eval_result, error
+                except Exception as e:
+                    if (
+                        self._is_transient_abort(e, allow_unavailable=allow_unavail)
+                        and attempt < max_aborted_retries
+                    ):
+                        last_error = str(e)
+                        backoff = self._compute_backoff_s(e, attempt)
+                        snippet = last_error.replace("\n", " ")[:160]
+                        logging.warning(
+                            "Spanner 409/503 abort (attempt %d/%d); retrying in %.2fs: %s",
+                            attempt + 1, max_aborted_retries + 1, backoff, snippet,
+                        )
+                        time.sleep(backoff)
+                        continue
+                    return [], [], str(e)
+            return [], [], last_error
 
         try:
             return rate_limit(
@@ -318,22 +452,6 @@ class SpannerDB(DB):
         except Exception as e:
             raise RuntimeError(
                 f"Failed to create Spanner DB {database_name}: {e}") from e
-
-    def ensure_database_exists(self, database_name: str) -> None:
-        from google.cloud import spanner
-        from google.api_core import exceptions
-        with spanner.Client() as spanner_client:
-            instance_id = self.db_path.split("/")[-1]
-            instance = spanner_client.instance(instance_id)
-            database = instance.database(database_name)
-            try:
-                op = database.create()
-                op.result()  # Wait for completion
-            except exceptions.AlreadyExists:
-                pass
-            except Exception as e:
-                raise RuntimeError(
-                    f"Failed to create Spanner DB {database_name}: {e}") from e
 
     def _get_quote_char(self):
         return '"' if self.expected_dialect_str == "POSTGRESQL" else '`'
