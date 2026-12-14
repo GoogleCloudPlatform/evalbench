@@ -500,21 +500,29 @@ class TestGoalCompletionTrials(unittest.TestCase):
         self.assertTrue(second[1].startswith("1/2 sub-goals met."))
         self.assertIn("[UNMET] The agent validates state. — r", second[1])
 
-    def test_concurrent_calls_for_the_same_plan_share_the_first_list(self):
-        barrier = threading.Barrier(2, timeout=5)
+    def test_concurrent_calls_for_the_same_plan_share_one_list_call(self):
+        in_judge = threading.Event()
+        second_waiting = threading.Event()
+        release_judge = threading.Event()
         lock = threading.Lock()
+        list_calls = 0
         grade_prompts = []
 
         def fake_generate(prompt):
+            nonlocal list_calls
             if "Conversation History" not in prompt:
-                # Hold both threads so both miss the cache and call the judge.
-                idx = barrier.wait()
-                return json.dumps(self.sub_goals([f"goal-{idx}"]))
+                with lock:
+                    list_calls += 1
+                    call_num = list_calls
+                in_judge.set()
+                self.assertTrue(release_judge.wait(timeout=5))
+                return json.dumps(self.sub_goals([f"goal-{call_num}"]))
             with lock:
                 grade_prompts.append(prompt)
             return json.dumps(self.verdicts(True))
 
         self.judge.generate.side_effect = fake_generate
+        key = ("job-1", "fake_config", PLAN)
         errors = []
 
         def run():
@@ -524,26 +532,100 @@ class TestGoalCompletionTrials(unittest.TestCase):
                 with lock:
                     errors.append(exc)
 
-        threads = [threading.Thread(target=run) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
+        t1 = threading.Thread(target=run)
+        t2 = threading.Thread(target=run)
+        t1.start()
+        try:
+            self.assertTrue(in_judge.wait(timeout=5))
+            with goalcompletionrate._PLAN_SUB_GOALS_LOCK:
+                in_flight = goalcompletionrate._PLAN_SUB_GOALS_IN_FLIGHT[key]
+            real_wait = in_flight.wait
+
+            def tracked_wait(*args, **kwargs):
+                second_waiting.set()
+                return real_wait(*args, **kwargs)
+
+            in_flight.wait = tracked_wait
+            t2.start()
+            self.assertTrue(second_waiting.wait(timeout=5))
+        finally:
+            release_judge.set()
+        for thread in (t1, t2):
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
         self.assertEqual([], errors)
 
-        # Trial 1 must also grade against the same winning list.
+        # Trial 1 also reuses the single stored list.
         self.score(trial=1)
 
-        stored = goalcompletionrate._PLAN_SUB_GOALS[
-            ("job-1", "fake_config", PLAN)]
-        self.assertIn(stored, [["goal-0"], ["goal-1"]])
-        winner = stored[0]
-        loser = "goal-1" if winner == "goal-0" else "goal-0"
+        self.assertEqual(1, list_calls)
+        self.assertEqual(["goal-1"], goalcompletionrate._PLAN_SUB_GOALS[key])
+        self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS_IN_FLIGHT)
         self.assertEqual(3, len(grade_prompts))
         for prompt in grade_prompts:
-            self.assertIn(f"1. {winner}", prompt)
-            self.assertNotIn(f"1. {loser}", prompt)
+            self.assertIn("1. goal-1", prompt)
+
+    def test_failed_in_flight_call_unblocks_waiter_to_retry(self):
+        in_judge = threading.Event()
+        second_waiting = threading.Event()
+        release_judge = threading.Event()
+        lock = threading.Lock()
+        list_calls = 0
+
+        def fake_generate(prompt):
+            nonlocal list_calls
+            if "Conversation History" not in prompt:
+                with lock:
+                    list_calls += 1
+                    call_num = list_calls
+                if call_num == 1:
+                    in_judge.set()
+                    self.assertTrue(release_judge.wait(timeout=5))
+                    return "not json"
+                return json.dumps(self.sub_goals(["recovered-goal"]))
+            return json.dumps(self.verdicts(True))
+
+        self.judge.generate.side_effect = fake_generate
+        key = ("job-1", "fake_config", PLAN)
+        results = []
+        errors = []
+
+        def run():
+            try:
+                results.append(self.score(trial=0)[0])
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+
+        t1 = threading.Thread(target=run)
+        t2 = threading.Thread(target=run)
+        t1.start()
+        try:
+            self.assertTrue(in_judge.wait(timeout=5))
+            with goalcompletionrate._PLAN_SUB_GOALS_LOCK:
+                in_flight = goalcompletionrate._PLAN_SUB_GOALS_IN_FLIGHT[key]
+            real_wait = in_flight.wait
+
+            def tracked_wait(*args, **kwargs):
+                second_waiting.set()
+                return real_wait(*args, **kwargs)
+
+            in_flight.wait = tracked_wait
+            t2.start()
+            self.assertTrue(second_waiting.wait(timeout=5))
+        finally:
+            release_judge.set()
+        for thread in (t1, t2):
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+        self.assertEqual(2, list_calls)
+        self.assertEqual(1, len(errors))
+        self.assertIsInstance(errors[0], RuntimeError)
+        self.assertEqual([100.0], results)
+        self.assertEqual(
+            ["recovered-goal"], goalcompletionrate._PLAN_SUB_GOALS[key])
+        self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS_IN_FLIGHT)
 
     def test_both_prompts_have_the_same_rule_for_sub_goals(self):
         self.assertIn("Do not merge two outcomes.", SUB_GOALS_RULE)

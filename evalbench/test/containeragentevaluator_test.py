@@ -1093,8 +1093,10 @@ class TestMultiTrial(_EvaluatorTestBase):
         for spec, _, _ in backend.submissions:
             self.assertNotIn("shared_sub_goals", spec.scenario)
 
-        # `s1` shares one stored sub-goal list across all 3 trials on server.
+        # `s1` makes one list call and shares it across all 3 server trials.
         key = ("job-1", "judge.yaml", "Plan A.")
+        self.assertEqual(sub_goal_counter[0], 1)
+        self.assertEqual(len(prompts_by_plan["Plan A."]), 4)
         self.assertEqual(list(stored.keys()), [key])
         winning_goal = stored[key][0]
         s1_rows = [

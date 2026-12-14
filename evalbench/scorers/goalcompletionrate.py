@@ -25,6 +25,7 @@ import threading
 # eval server, does not keep all. The lock is for threads that run at the same
 # time.
 _PLAN_SUB_GOALS: dict[tuple, list[str]] = {}
+_PLAN_SUB_GOALS_IN_FLIGHT: dict[tuple, threading.Event] = {}
 _PLAN_SUB_GOALS_LOCK = threading.Lock()
 _MAX_PLAN_SUB_GOALS = 10000
 
@@ -171,34 +172,46 @@ class GoalCompletionRate(comparator.Comparator):
     def _plan_sub_goals(self, job_id: Any, conversation_plan: Any) -> list[str]:
         """Returns the sub-goals that the judge makes from the plan alone.
 
-        The judge makes the list one time for a plan in a job. Later calls
-        return the same list.
+        The judge makes the list one time for a plan in a job. Concurrent
+        calls for the same key wait for the in-flight call to finish.
         """
         # The plan can be a list, and a key must be hashable.
         key = (job_id, self.model_config, str(conversation_plan))
-        with _PLAN_SUB_GOALS_LOCK:
-            sub_goals = _PLAN_SUB_GOALS.get(key)
-        if sub_goals:
-            return sub_goals
+        while True:
+            with _PLAN_SUB_GOALS_LOCK:
+                sub_goals = _PLAN_SUB_GOALS.get(key)
+                if sub_goals:
+                    return sub_goals
+                in_flight = _PLAN_SUB_GOALS_IN_FLIGHT.get(key)
+                if in_flight is None:
+                    in_flight = threading.Event()
+                    _PLAN_SUB_GOALS_IN_FLIGHT[key] = in_flight
+                    break
+            in_flight.wait()
 
-        data, response_text = self._judge_json(
-            build_sub_goals_prompt(conversation_plan),
-            GOAL_COMPLETION_SUB_GOALS_SCHEMA)
-        sub_goals = _criteria_list([
-            sg.get("goal") for sg in (data.get("sub_goals") or [])
-            if isinstance(sg, dict)])
-        if not sub_goals:
-            raise RuntimeError(
-                f"No sub-goals returned: {response_text[:200]}")
-        with _PLAN_SUB_GOALS_LOCK:
-            # If another thread stored a list first, use that list.
-            sub_goals = _PLAN_SUB_GOALS.setdefault(key, sub_goals)
-            if len(_PLAN_SUB_GOALS) > _MAX_PLAN_SUB_GOALS:
-                del _PLAN_SUB_GOALS[next(iter(_PLAN_SUB_GOALS))]
-        logging.info(
-            "goal_completion sub-goals for all trials of the plan %r: %s",
-            conversation_plan, sub_goals)
-        return sub_goals
+        try:
+            data, response_text = self._judge_json(
+                build_sub_goals_prompt(conversation_plan),
+                GOAL_COMPLETION_SUB_GOALS_SCHEMA)
+            sub_goals = _criteria_list([
+                sg.get("goal") for sg in (data.get("sub_goals") or [])
+                if isinstance(sg, dict)])
+            if not sub_goals:
+                raise RuntimeError(
+                    f"No sub-goals returned: {response_text[:200]}")
+            with _PLAN_SUB_GOALS_LOCK:
+                sub_goals = _PLAN_SUB_GOALS.setdefault(key, sub_goals)
+                if len(_PLAN_SUB_GOALS) > _MAX_PLAN_SUB_GOALS:
+                    del _PLAN_SUB_GOALS[next(iter(_PLAN_SUB_GOALS))]
+            logging.info(
+                "goal_completion sub-goals for all trials of the plan %r: %s",
+                conversation_plan, sub_goals)
+            return sub_goals
+        finally:
+            with _PLAN_SUB_GOALS_LOCK:
+                if _PLAN_SUB_GOALS_IN_FLIGHT.get(key) is in_flight:
+                    del _PLAN_SUB_GOALS_IN_FLIGHT[key]
+                in_flight.set()
 
     def compare(
         self,
