@@ -111,6 +111,20 @@ def _build_instances(
     if scorer_cls == DatasetQualityScorer and not config.get("product_name"):
         config["product_name"] = experiment_config.get("product_name")
 
+    if issubclass(scorer_cls, dataformcloudscorer.DataformCloudBaseScorer):
+        if not config.get("job_id") and eval_output_item:
+            job_id = eval_output_item.get("job_id")
+            if job_id:
+                config["job_id"] = job_id
+        if (
+            not config.get("repository_id")
+            and not config.get("dataform_repository")
+            and experiment_config.get("dataform_repository")
+        ):
+            config["dataform_repository"] = experiment_config[
+                "dataform_repository"
+            ]
+
     if scorer_cls == binaryrubricscorer.BinaryRubricScorer:
         import json
         context_str = (
