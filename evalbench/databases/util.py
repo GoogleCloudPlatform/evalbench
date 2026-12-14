@@ -142,6 +142,7 @@ def rows_to_dicts(columns, rows) -> list[dict]:
 CACHE_KEY_PREFIX = "rows-v2:"
 
 _ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
+    "ABORT",
     "COMMIT",
     "END",
     "ROLLBACK",
@@ -151,12 +152,16 @@ _ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
     "RELEASE",
     "PREPARE",
     "DEALLOCATE",
+    "EXEC",
     "EXECUTE",
     "DO",
     "CALL",
+    "IF",
+    "WHILE",
     "XA",
     "LOCK",
     "UNLOCK",
+    "USE",
     "CREATE",
     "ALTER",
     "DROP",
@@ -191,8 +196,15 @@ def validate_rollback_query(query: Optional[str]) -> Optional[str]:
     if not query or not query.strip():
         return None
     for statement in sqlparse.parse(query):
+        all_tokens = list(statement.flatten())
+        for tok in all_tokens:
+            if (
+                tok.ttype in sqlparse_tokens.Comment
+                and tok.value.lstrip().startswith("/*!")
+            ):
+                return "Executable comments ('/*!') are not allowed when rollback=True."
         tokens = [
-            tok for tok in statement.flatten()
+            tok for tok in all_tokens
             if not tok.is_whitespace and tok.ttype not in sqlparse_tokens.Comment
         ]
         idx = 0

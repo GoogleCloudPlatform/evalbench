@@ -12,6 +12,7 @@ from databases.alloydb_omni import AlloyDBOmni
 from databases.bigquery import BQDB
 from databases.mysql import MySQLDB
 from databases.postgres import PGDB
+from databases.spanner import SpannerDB
 from databases.sqlite import SQLiteDB
 from databases.sqlserver import SQLServerDB
 from databases.util import validate_rollback_query, with_cache_execute
@@ -71,6 +72,7 @@ class RollbackIsolationTest(unittest.TestCase):
         allowed = [
             "SELECT id, commit_id, end_time FROM orders;",
             "SELECT CASE WHEN status = 'ok' THEN 1 ELSE 0 END FROM orders;",
+            "SELECT IF(id > 0, 1, 0), abort_flag, use_count, exec_id FROM orders;",
             "WITH cte AS (SELECT id FROM orders) SELECT * FROM cte;",
             "DELETE FROM customers WHERE id = 1;",
             "UPDATE customers SET name = 'bob' WHERE id = 1;",
@@ -84,7 +86,11 @@ class RollbackIsolationTest(unittest.TestCase):
     def test_validate_rollback_query_rejects_escapes_and_ddl(self):
         disallowed = [
             "DELETE FROM customers WHERE id = 1; COMMIT; BEGIN;",
+            "DELETE FROM customers WHERE id = 1; ABORT; INSERT INTO customers VALUES (2, 'x');",
             "/* comment */ COMMIT;",
+            "/*! COMMIT */;",
+            "/*!50000 DROP TABLE customers */;",
+            "SELECT 1 /*! COMMIT */;",
             "-- comment\nDROP TABLE customers;",
             "END;",
             "ROLLBACK;",
@@ -103,7 +109,11 @@ class RollbackIsolationTest(unittest.TestCase):
             "VACUUM;",
             "DO $$ BEGIN DELETE FROM customers; COMMIT; END $$;",
             "CALL BQ.ABORT_SESSION();",
+            "EXEC('DROP TABLE customers');",
             "EXECUTE IMMEDIATE 'DROP TABLE customers';",
+            "IF 1=1 DROP TABLE customers;",
+            "WHILE 1=1 BEGIN DELETE FROM customers; END;",
+            "USE other_db;",
         ]
         for sql in disallowed:
             with self.subTest(sql=sql):
@@ -165,6 +175,24 @@ class RollbackIsolationTest(unittest.TestCase):
                     rows, [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
                 )
                 self.assertEqual(len(db.cache_client.store), 1)
+
+                orig_execute = db._execute
+                db._execute = MagicMock(
+                    side_effect=AssertionError("expected Redis cache hit")
+                )
+                try:
+                    cached_rows, _, cached_err = db.execute(
+                        "SELECT id, name FROM customers ORDER BY id",
+                        use_cache=True,
+                        rollback=True,
+                    )
+                    self.assertIsNone(cached_err)
+                    self.assertEqual(
+                        cached_rows,
+                        [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}],
+                    )
+                finally:
+                    db._execute = orig_execute
 
                 # DML passed through use_cache=True, rollback=True must roll back.
                 _, _, err = db.execute(
@@ -270,6 +298,71 @@ class RollbackIsolationTest(unittest.TestCase):
         self.assertIsNone(cached_err)
         self.assertEqual(cached_rows, [{"id": 42}])
         self.assertEqual(len(executed_sql), 5)
+
+    def test_sql_connectors_internal_execute_rejects_disallowed_queries(self):
+        connectors = [
+            (MySQLDB, "mysql"),
+            (PGDB, "postgres"),
+            (AlloyDB, "postgres"),
+            (AlloyDBOmni, "postgres"),
+            (SQLServerDB, "sqlserver"),
+        ]
+        for db_class, db_type in connectors:
+            with self.subTest(db_class=db_class.__name__):
+                db = db_class.__new__(db_class)
+                db.db_type = db_type
+                db.db_path = "project:region:instance"
+                db.db_name = "eval_db"
+                db.username = "eval_user"
+                db.project_id = "demo-proj"
+                db.cache_client = _FakeCache()
+                db.execs_per_minute = 1000
+                db.max_attempts = 1
+                db.semaphore = MagicMock()
+                db.engine = MagicMock()
+                db.pool = MagicMock()
+
+                _, _, err = db._execute("/*! COMMIT */;", rollback=True)
+                self.assertIsNotNone(err)
+                _, _, err_exec = db._execute("EXEC('DROP TABLE t');", rollback=True)
+                self.assertIsNotNone(err_exec)
+                _, _, err_eval = db._execute(
+                    "SELECT 1;", eval_query="ABORT;", rollback=True
+                )
+                self.assertIsNotNone(err_eval)
+                db.semaphore.__enter__.assert_not_called()
+
+    def test_spannerdb_blocks_ddl_and_escapes_when_rollback_true(self):
+        db = SpannerDB.__new__(SpannerDB)
+        db.db_type = "spanner"
+        db.db_path = "projects/p/instances/i/databases/d"
+        db.db_name = "d"
+        db.username = ""
+        db.project_id = "p"
+        db.execs_per_minute = 1000
+        db.max_attempts = 1
+        db.semaphore = MagicMock()
+        db.database = MagicMock()
+
+        blocked = [
+            "CREATE TABLE evil (id INT64)",
+            "DROP TABLE customers; DELETE FROM customers WHERE id = 1;",
+            "/* sneaky */ ALTER TABLE customers ADD COLUMN x INT64;",
+            "DELETE FROM customers WHERE id = 1; COMMIT;",
+        ]
+        for query in blocked:
+            with self.subTest(query=query):
+                _, _, err = db.execute(query, use_cache=True, rollback=True)
+                self.assertIsNotNone(err)
+                _, _, err_direct = db._execute(query, rollback=True)
+                self.assertIsNotNone(err_direct)
+
+        _, _, err_eval = db.execute(
+            "SELECT 1", eval_query="DROP TABLE customers;", rollback=True
+        )
+        self.assertIsNotNone(err_eval)
+        db.database.update_ddl.assert_not_called()
+        db.database.run_in_transaction.assert_not_called()
 
 
 if __name__ == "__main__":
