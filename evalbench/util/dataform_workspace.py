@@ -12,9 +12,9 @@ from google.cloud import dataform_v1beta1
 
 logger = logging.getLogger(__name__)
 
-_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_RESOURCE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _WORKSPACE_RE = re.compile(
-    r"^projects/[^/]+/locations/[^/]+/repositories/([^/]+)/workspaces/[A-Za-z0-9_-]+$"
+    r"\Aprojects/[^/\n]+/locations/[^/\n]+/repositories/([^/\n]+)/workspaces/[A-Za-z0-9_-]+\Z"
 )
 
 
@@ -207,29 +207,49 @@ class DataformWorkspaceManager:
         return workspace_path
 
     def _validate_eval_workspace(
-        self, workspace_uri: str, job_id: str
+        self,
+        workspace_uri: str,
+        job_id: str,
+        allowed_repository_id: str | None = None,
     ) -> str:
-        """Validates that workspace_uri belongs to job_id's eval repository.
+        """Validates that workspace_uri belongs to the allowed repository.
 
         Args:
             workspace_uri: Full Dataform workspace resource URI.
             job_id: Evaluation job ID owning the sandbox repository.
+            allowed_repository_id: Optional trusted repository ID override
+                (e.g. from static run config). Defaults to `evalbench-{job_id}`.
 
         Returns:
-            The validated repository ID (`evalbench-{job_id}`).
+            The validated repository ID.
 
         Raises:
-            ValueError: If job_id is invalid, workspace_uri is malformed, or
-                workspace_uri does not belong to this project, location, and
-                job repository.
+            ValueError: If job_id/allowed_repository_id is invalid,
+                workspace_uri is malformed, or workspace_uri does not belong to
+                this project, location, and allowed repository.
         """
-        if not job_id or not _RESOURCE_ID_RE.match(job_id):
-            raise ValueError(f"Invalid job ID: {job_id!r}")
-        workspace_uri_match = _WORKSPACE_RE.match(workspace_uri)
+        if not isinstance(workspace_uri, str):
+            raise ValueError(f"Invalid workspace URI: {workspace_uri!r}")
+        if allowed_repository_id is not None:
+            if (
+                not isinstance(allowed_repository_id, str)
+                or not _RESOURCE_ID_RE.fullmatch(allowed_repository_id)
+            ):
+                raise ValueError(
+                    f"Invalid repository ID: {allowed_repository_id!r}"
+                )
+            expected_repo_id = allowed_repository_id
+        else:
+            if not isinstance(job_id, str) or not _RESOURCE_ID_RE.fullmatch(
+                job_id
+            ):
+                raise ValueError(f"Invalid job ID: {job_id!r}")
+            expected_repo_id = self._repository_id(job_id)
+
+        workspace_uri_match = _WORKSPACE_RE.fullmatch(workspace_uri)
         if not workspace_uri_match:
             raise ValueError(f"Invalid workspace URI: {workspace_uri!r}")
         repository_id = workspace_uri_match.group(1)
-        expected_repo_id = self._repository_id(job_id)
         expected_prefix = (
             f"{self.parent}/repositories/{expected_repo_id}/workspaces/"
         )
@@ -243,13 +263,22 @@ class DataformWorkspaceManager:
             )
         return repository_id
 
-    def download_and_zip(self, workspace_uri: str, job_id: str) -> bytes:
+    def download_and_zip(
+        self,
+        workspace_uri: str,
+        job_id: str,
+        allowed_repository_id: str | None = None,
+    ) -> bytes:
         """Downloads all workspace files and compresses them into ZIP bytes.
 
         Raises ValueError unless workspace_uri belongs to job_id's evaluation
-        repository in this project and location.
+        repository (or trusted allowed_repository_id) in this project/location.
         """
-        self._validate_eval_workspace(workspace_uri, job_id)
+        self._validate_eval_workspace(
+            workspace_uri,
+            job_id,
+            allowed_repository_id=allowed_repository_id,
+        )
         logger.info("Downloading and zipping workspace: %s...", workspace_uri)
         try:
             page_result = self.client.search_files(
