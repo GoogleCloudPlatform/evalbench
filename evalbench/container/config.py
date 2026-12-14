@@ -87,6 +87,7 @@ DEFAULT_INHERITED_ENV = (
     "EVAL_GCP_PROJECT_REGION",
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_LOCATION",
+    "EVALBENCH_CUSTOM_CLASS_MODULES",
 )
 
 # Default per-pool concurrency when neither the deployment env var

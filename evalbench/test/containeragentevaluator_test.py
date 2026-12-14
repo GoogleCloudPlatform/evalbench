@@ -190,6 +190,17 @@ class TestGeneratorValidation(_EvaluatorTestBase):
                 {"model_config": path}, self.containerization, FakeBackend(
                     self.containerization))
 
+    def test_rejects_generator_class(self):
+        # get_generator uses `generator_class` and ignores `generator`.
+        path = os.path.join(self.tmp, "custom.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump({"generator": "claude_code",
+                            "generator_class": "subprocess:Popen"}, f)
+        with self.assertRaisesRegex(ValueError, "generator_class"):
+            ContainerAgentEvaluator(
+                {"model_config": path}, self.containerization, FakeBackend(
+                    self.containerization))
+
     def test_rejects_non_path_model_config(self):
         with self.assertRaisesRegex(ValueError, "model_config"):
             ContainerAgentEvaluator(
@@ -893,12 +904,12 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 )
                 # While all 6 RPCs are active and both cluster slots are
                 # saturated, only 2 tasks have entered the shared executor;
-                # measuring before releasing slots avoids ThreadPoolExecutor's
-                # brief handoff race between release_slot() and worker
-                # _idle_semaphore.release().
-                threads_while_saturated = len(
-                    _get_dispatch_executor()._threads
-                )
+                # measure before releasing the slots to avoid the worker
+                # handoff race. A worker can enter backend.wait before
+                # submit() registers it, so take the submit lock to count.
+                executor = _get_dispatch_executor()
+                with executor._shutdown_lock:
+                    threads_while_saturated = len(executor._threads)
             finally:
                 release_gate.set()
                 for t in threads:

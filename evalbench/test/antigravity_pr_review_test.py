@@ -688,3 +688,16 @@ def test_is_restricted_filesystem_tool_args_blocks_wif_creds_and_escapes(tmp_pat
         repo_root=repo_root,
         credential_paths=cred_paths,
     )
+
+
+def test_system_instructions_and_skill_list_all_review_references():
+    refs_dir = _REPO_ROOT / "skills" / "evalbench-review" / "references"
+    ref_files = sorted(p.name for p in refs_dir.glob("*.md"))
+    assert ref_files, "Expected at least one reference checklist in skills/evalbench-review/references/"
+
+    skill_text = (_REPO_ROOT / "skills" / "evalbench-review" / "SKILL.md").read_text(encoding="utf-8")
+    instructions = review_mod.build_system_instructions()
+
+    for name in ref_files:
+        assert f"references/{name}" in skill_text, f"{name} missing from SKILL.md"
+        assert name in instructions, f"{name} missing from build_system_instructions()"
