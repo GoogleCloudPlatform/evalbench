@@ -175,7 +175,7 @@ Jobs (`evalbench/container/`).
     (admission pushback returning `RESOURCE_EXHAUSTED` on saturation without
     self-starving admitted runs; invalid values log startup `WARNING` and return
     `INTERNAL` before `set_up_script`, `#781`), `EVALBENCH_CUSTOM_CLASS_MODULES`
-    (default `""`, in `DEFAULT_INHERITED_ENV`, `#734`),
+    (default `""`, forwarded to case pods via `DEFAULT_INHERITED_ENV`, `#734`),
     `EVALBENCH_SERVER_CONTAINER`, `EVALBENCH_CASE_IMAGE`,
     `EVALBENCH_CONTAINERIZATION_ENABLED` (kill switch: falsy values fall back to
     in-process `AgentEvaluator` on `get_eval_executor()`, unrecognized values

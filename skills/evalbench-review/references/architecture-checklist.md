@@ -228,7 +228,7 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
   back to in-process `AgentEvaluator` on CPU-bounded `get_eval_executor()`, and
   unrecognized values raise `ValueError`. When `EVALBENCH_MAX_SLOT_WAIT_SECONDS`
   (or local `containerization.slot_wait_timeout`) is set, enforce it on initial
-  run admission in `ContainerAgentEvaluator` / `PoolRouter` so saturated RPCs
+  run admission in `ContainerAgentEvaluator` / `WorkerPoolRouter` so saturated RPCs
   fail cleanly with `SlotWaitTimedOut` → `grpc.StatusCode.RESOURCE_EXHAUSTED`
   and zero reported rows (running `tear_down_script` if `set_up_script` ran)
   without self-starving admitted multi-case/multi-trial runs; invalid env
@@ -377,8 +377,8 @@ developer's machine clean and isolate concurrent server sessions:
   `EvalServicer.__init__` and `container/case_runner.py:main` call
   `restrict_custom_classes()`, limiting `load_custom_class()` to
   `EVALBENCH_CUSTOM_CLASS_MODULES` (comma-separated, defaults to `""` in
-  `evalbench.yaml`, `evalbench-test.yaml`, and `DEFAULT_INHERITED_ENV`, failing
-  closed). Verify both the requested module path and `loaded.__module__` (to
+  `evalbench.yaml`, `evalbench-test.yaml`, and `util/class_loader.py`, failing
+  closed, and forwarded to case pods via `DEFAULT_INHERITED_ENV`). Verify both the requested module path and `loaded.__module__` (to
   block re-exports such as `from subprocess import Popen`) plus
   `inspect.isclass(loaded)`, map `CustomClassNotPermittedError` to non-retriable
   gRPC `PERMISSION_DENIED` in `eval_service.py`, reject `generator_class` in
