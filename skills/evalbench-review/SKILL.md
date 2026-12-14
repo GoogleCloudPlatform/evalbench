@@ -247,7 +247,7 @@ Then, if the diff touches anything in the table below:
 | A new absolute path | Created in the Dockerfile, mounted in `k8s/evalbench.yaml`, *and* in the Cloud Run `--add-volume-mount` flags? |
 | A new env var | Added to `k8s/evalbench.yaml`, its `-test` twin, and the Cloud Run `--set-env-vars`? Does it have a safe default? |
 | Startup, ports, processes, health probes | Traced through all three `entrypoint.sh` branches, the matching `supervisord_*.conf`, and `/healthz` / `/readyz`? |
-| Concurrency, memory, caching | Fits 20 CPU / 80Gi on GKE *and* 4 CPU / 8Gi on Cloud Run? |
+| Concurrency, memory, caching | Fits 30 CPU / 112Gi on GKE *and* 4 CPU / 8Gi on Cloud Run? |
 | `k8s/*.yaml` | Was the parallel `*-test.yaml` updated too (preserving non-root + `readOnlyRootFilesystem: true` + `EVALBENCH_SERVER_CONTAINER`)? Does `worker_rbac.yaml` keep `evalbench-case-ksa` RBAC-free? `kubectl apply --dry-run=client` clean? |
 | `eval_server.py` / `eval_client.py` / `supervisord_*.conf` | Checked ALTS vs. `--localhost` (`127.0.0.1` vs. `EVALBENCH_HOST=0.0.0.0`) + `EVALBENCH_INSECURE=true`, and HTTP `:8000` health probes? |
 | A new GCP API call | Needs an IAM grant on `evalbench@cloud-db-nl2sql.iam.gserviceaccount.com` — not inferable from the diff, so say it. |
