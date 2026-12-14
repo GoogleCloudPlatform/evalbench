@@ -15,10 +15,12 @@ colliding) benefits most from real per-case isolation.
 from typing import Any, Optional
 import collections
 import concurrent.futures
+import contextvars
 import copy
 import datetime
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -43,15 +45,28 @@ from container.pool_router import (
     WorkerPoolRouter,
     shared_slots,
 )
-from container.spec import EvalCaseSpec
+from container.spec import (
+    EvalCaseSpec,
+    expected_pod_comparators,
+    partition_scorers,
+)
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
 from util.config import get_eval_case_timeout, load_yaml_config
 from util.context import rpc_id_var
 from util.eval_executor import size_from_env
 from util.sessionmgr import SESSION_RESOURCES_PATH, validate_session_id
+from work.agentscorework import AgentScoreWork
 
 SUPPORTED_GENERATORS = frozenset({"claude_code"})
+
+# Max concurrent threads for server-side scoring of completed case rows.
+_SERVER_SCORING_MAX_WORKERS = 10
+
+
+class _ScoringCancelled(Exception):
+    """Raised internally when the RPC is cancelled before a case is scored."""
+
 
 # Process-wide pool for running cases once they hold a worker-pool slot.
 # Because a case only enters this pool after acquiring a slot, no worker
@@ -196,44 +211,302 @@ class ContainerAgentEvaluator:
 
         eval_outputs: list[Any] = []
         scoring_results: list[Any] = []
+        pod_scorers, server_scorers = partition_scorers(
+            self.config.get("scorers"))
+        allowed_pod_comparators = expected_pod_comparators(pod_scorers)
+        trusted_metadata = {
+            "dialects": list(self.config.get("dialects", [])),
+            "database": self.config.get("database", "unknown"),
+            "scorers": copy.deepcopy(self.config.get("scorers", {})),
+        }
+
         with cancellation_scope(self.config.get("session_id")) as cancelled:
             results = self._run_all(specs, cancelled)
 
-        for spec, result in zip(specs, results):
-            if result.agent_version and not self.agent_version:
-                self.agent_version = result.agent_version
-            if result.ok:
+            rows_by_case: list[Optional[dict]] = [None] * len(specs)
+            pod_scores_by_case: list[list[dict]] = [[] for _ in specs]
+            for i, (full_scenario, spec, result) in enumerate(
+                zip(scenarios, specs, results)
+            ):
+                if result.agent_version and not self.agent_version:
+                    self.agent_version = result.agent_version
+                if not result.ok:
+                    continue
                 artifact_uri = self._trusted_artifact_uri(spec, result)
-                for row in result.agent_results:
-                    # The sandbox path is inside the (now deleted) case pod.
-                    # Left in place, the GCS artifact reporter would zip
-                    # whatever sits at that path on *this* host instead.
-                    if isinstance(row, dict):
-                        row["fake_home"] = None
-                        if artifact_uri:
-                            row["artifact_uri"] = artifact_uri
-                        else:
-                            row.pop("artifact_uri", None)
-                eval_outputs.extend(result.agent_results)
-                scoring_results.extend(result.scoring_results)
+                rows_by_case[i] = self._sanitize_agent_row(
+                    result.agent_results[0],
+                    full_scenario=full_scenario,
+                    job_id=job_id,
+                    trusted_metadata=trusted_metadata,
+                    artifact_uri=artifact_uri,
+                )
+                pod_scores_by_case[i] = self._trusted_pod_scores(
+                    result.scoring_results,
+                    full_scenario=full_scenario,
+                    job_id=job_id,
+                    trusted_metadata=trusted_metadata,
+                    allowed_comparators=allowed_pod_comparators,
+                    case_id=spec.case_id,
+                )
+
+            server_scores_by_case, scoring_errors = (
+                self._score_cases_on_server(
+                    rows_by_case, specs, server_scorers, cancelled
+                )
+            )
+
+        final_results = list(results)
+        for i, (full_scenario, spec, result) in enumerate(
+            zip(scenarios, specs, results)
+        ):
+            if i in scoring_errors:
+                err_msg, err_category = scoring_errors[i]
+                final_results[i] = CaseResult(
+                    case_id=spec.case_id,
+                    error=err_msg,
+                    pool=result.pool,
+                    container_ref=result.container_ref,
+                    logs=result.logs,
+                    agent_version=result.agent_version,
+                    failure_category=err_category,
+                    artifact_uri=result.artifact_uri,
+                )
+            final_result = final_results[i]
+            if final_result.ok:
+                eval_outputs.append(rows_by_case[i])
+                scoring_results.extend(pod_scores_by_case[i])
+                scoring_results.extend(server_scores_by_case[i])
             else:
                 # A cancelled case is not a fault: its caller went away.
                 log = (
                     logging.warning
-                    if result.failure_category == "cancelled"
+                    if final_result.failure_category == "cancelled"
                     else logging.error
                 )
                 log("Eval case %s failed on worker pool %s: %s",
-                    spec.case_id, result.pool, result.error)
+                    spec.case_id, final_result.pool, final_result.error)
                 eval_outputs.append(
-                    self._failure_row(spec, result, job_id))
+                    self._failure_row(full_scenario, spec, final_result, job_id)
+                )
 
-        succeeded = sum(1 for r in results if r.ok)
+        succeeded = sum(1 for r in final_results if r.ok)
         logging.info(
             "Containerized evaluation finished: %d/%d cases produced results",
-            succeeded, len(results))
-        self.incomplete_reason = self._incomplete_reason(specs, results)
+            succeeded, len(final_results))
+        self.incomplete_reason = self._incomplete_reason(specs, final_results)
         return eval_outputs, scoring_results
+
+    @staticmethod
+    def _sanitize_agent_row(
+        row: dict,
+        *,
+        full_scenario: dict,
+        job_id: str,
+        trusted_metadata: dict,
+        artifact_uri: Optional[str],
+    ) -> dict:
+        """Restores server-owned identity, metadata, and scenario fields."""
+        clean = dict(row)
+        # The sandbox path is inside the (now deleted) case pod. Left in place,
+        # the GCS artifact reporter would zip whatever sits at that path on
+        # *this* host instead.
+        clean["fake_home"] = None
+        if artifact_uri:
+            clean["artifact_uri"] = artifact_uri
+        else:
+            clean.pop("artifact_uri", None)
+        # Strip server-owned failure/infra fields so a passing pod cannot
+        # inject misleading metadata into eval_outputs.
+        for key in ("failure_category", "worker_pool", "container_ref"):
+            clean.pop(key, None)
+        clean["eval_id"] = full_scenario.get("id")
+        clean["job_id"] = job_id
+        clean["generated_sql"] = "skipped"
+        clean["scenario"] = copy.deepcopy(full_scenario)
+        clean["metadata"] = copy.deepcopy(trusted_metadata)
+        clean["prompt"] = full_scenario.get("starting_prompt", "")
+        if "trial_index" in full_scenario:
+            clean["prompt_id"] = full_scenario["prompt_id"]
+            clean["trial_index"] = full_scenario["trial_index"]
+        else:
+            clean.pop("prompt_id", None)
+            clean.pop("trial_index", None)
+        return clean
+
+    @staticmethod
+    def _is_valid_pod_score(value: Any) -> bool:
+        """Returns True for finite numeric scores in [0.0, 100.0] (or None)."""
+        if value is None:
+            return True
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        return math.isfinite(value) and 0.0 <= float(value) <= 100.0
+
+    @classmethod
+    def _trusted_pod_scores(
+        cls,
+        raw_scores: list,
+        *,
+        full_scenario: dict,
+        job_id: str,
+        trusted_metadata: dict,
+        allowed_comparators: frozenset[str],
+        case_id: str,
+    ) -> list[dict]:
+        """Accepts at most one validated score row per pod-local comparator."""
+        if not raw_scores:
+            return []
+        if not allowed_comparators:
+            logging.warning(
+                "Ignoring %d unexpected pod score row(s) for case %s: "
+                "no pod-local scorers are configured",
+                len(raw_scores), case_id)
+            return []
+        accepted: list[dict] = []
+        seen: set[str] = set()
+        for score_row in raw_scores:
+            if not isinstance(score_row, dict):
+                logging.warning(
+                    "Ignoring non-dict pod score row for case %s", case_id)
+                continue
+            comp = score_row.get("comparator")
+            if not isinstance(comp, str) or comp not in allowed_comparators:
+                logging.warning(
+                    "Ignoring untrusted pod score comparator %r for case %s "
+                    "(allowed: %s)",
+                    comp, case_id, sorted(allowed_comparators))
+                continue
+            if comp in seen:
+                logging.warning(
+                    "Ignoring duplicate pod score row for comparator %r on "
+                    "case %s", comp, case_id)
+                continue
+            score_val = score_row.get("score")
+            if not cls._is_valid_pod_score(score_val):
+                logging.warning(
+                    "Ignoring pod score row with invalid score %r for "
+                    "comparator %r on case %s",
+                    score_val, comp, case_id)
+                continue
+            seen.add(comp)
+            # Allowlist only the `ComparisonResult` / `scorers.score.compare`
+            # schema so a compromised pod cannot inject arbitrary DataFrame
+            # columns or spoof `generated_sql`.
+            clean: dict[str, Any] = {
+                "comparator": comp,
+                "score": score_val,
+                "comparison_logs": (
+                    score_row.get("comparison_logs")
+                    if isinstance(score_row.get("comparison_logs"), str)
+                    or score_row.get("comparison_logs") is None
+                    else str(score_row.get("comparison_logs"))
+                ),
+                "comparison_error": (
+                    score_row.get("comparison_error")
+                    if isinstance(score_row.get("comparison_error"), str)
+                    or score_row.get("comparison_error") is None
+                    else str(score_row.get("comparison_error"))
+                ),
+                "generated_error": (
+                    score_row.get("generated_error")
+                    if isinstance(score_row.get("generated_error"), str)
+                    or score_row.get("generated_error") is None
+                    else str(score_row.get("generated_error"))
+                ),
+                "generated_sql": "skipped",
+                "id": full_scenario.get("id"),
+                "job_id": job_id,
+                "dialects": list(trusted_metadata["dialects"]),
+                "database": trusted_metadata["database"],
+            }
+            if "trial_index" in full_scenario:
+                clean["prompt_id"] = full_scenario["prompt_id"]
+                clean["trial_index"] = full_scenario["trial_index"]
+            accepted.append(clean)
+        return accepted
+
+    def _score_cases_on_server(
+        self,
+        rows_by_case: list[Optional[dict]],
+        specs: list[EvalCaseSpec],
+        server_scorers: dict[str, Any],
+        cancelled: Optional[threading.Event],
+    ) -> tuple[list[list[dict]], dict[int, tuple[str, str]]]:
+        """Scores completed case rows on the eval server with unstripped scenarios."""
+        scored: list[list[dict]] = [[] for _ in rows_by_case]
+        errors: dict[int, tuple[str, str]] = {}
+        if not server_scorers:
+            return scored, errors
+
+        active_indices = [
+            i for i, row in enumerate(rows_by_case) if row is not None
+        ]
+        if not active_indices:
+            return scored, errors
+
+        scoring_config = {**self.config, "scorers": server_scorers}
+        global_models = {
+            "lock": threading.Lock(),
+            "semaphores": {},
+            "registered_models": {},
+        }
+
+        def score_one(row: dict) -> list[dict]:
+            if cancelled is not None and cancelled.is_set():
+                raise _ScoringCancelled()
+            case_scores: list[dict] = []
+            AgentScoreWork(
+                config=scoring_config,
+                eval_output=row,
+                scoring_results=case_scores,
+                global_models=global_models,
+            ).run()
+            return case_scores
+
+        def record_error(index: int, exc: Exception) -> None:
+            if isinstance(exc, _ScoringCancelled):
+                errors[index] = (
+                    "Cancelled: the eval RPC was cancelled before this case "
+                    "was scored.",
+                    "cancelled",
+                )
+            else:
+                logging.exception(
+                    "Server-side scoring failed for case %s",
+                    specs[index].case_id)
+                errors[index] = (
+                    f"Server-side scoring failed: {type(exc).__name__}: {exc}",
+                    "infrastructure",
+                )
+
+        if len(active_indices) == 1:
+            index = active_indices[0]
+            try:
+                scored[index] = score_one(rows_by_case[index])
+            except Exception as e:
+                record_error(index, e)
+            return scored, errors
+
+        max_workers = min(len(active_indices), _SERVER_SCORING_MAX_WORKERS)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="evalbench-container-score",
+        ) as pool:
+            futures = {
+                pool.submit(
+                    contextvars.copy_context().run,
+                    score_one,
+                    rows_by_case[i],
+                ): i
+                for i in active_indices
+            }
+            for future in concurrent.futures.as_completed(futures):
+                index = futures[future]
+                try:
+                    scored[index] = future.result()
+                except Exception as e:
+                    record_error(index, e)
+        return scored, errors
 
     @staticmethod
     def _incomplete_reason(
@@ -503,16 +776,26 @@ class ContainerAgentEvaluator:
                     spec.case_id, exc_info=True)
             raise
 
-        # Defense in depth: a container that exited ok with zero rows still
-        # failed to evaluate the scenario; turn it into an error before
-        # cleanup so failed-job retention applies and the case never drops.
-        if result.ok and not result.agent_results:
+        # Defense in depth: each case pod runs exactly one scenario, so a
+        # succeeded pod must produce exactly one dict row. Rejecting zero,
+        # multiple, or non-dict rows before cleanup keeps failed-job retention
+        # active and prevents row stuffing.
+        if result.ok and (
+            len(result.agent_results) != 1
+            or not isinstance(result.agent_results[0], dict)
+        ):
+            error_msg = (
+                f"Case {spec.case_id} finished without producing any "
+                f"result rows."
+                if not result.agent_results
+                else (
+                    f"Case {spec.case_id} produced invalid result rows "
+                    f"(expected 1 dict row, got {len(result.agent_results)})."
+                )
+            )
             result = CaseResult(
                 case_id=spec.case_id,
-                error=(
-                    f"Case {spec.case_id} finished without producing any "
-                    f"result rows."
-                ),
+                error=error_msg,
                 pool=result.pool or pool.name,
                 container_ref=result.container_ref or handle.name,
                 logs=result.logs,
@@ -711,7 +994,11 @@ class ContainerAgentEvaluator:
     # -- failure reporting -----------------------------------------------
 
     def _failure_row(
-        self, spec: EvalCaseSpec, result: CaseResult, job_id: str
+        self,
+        scenario: dict,
+        spec: EvalCaseSpec,
+        result: CaseResult,
+        job_id: str,
     ) -> dict:
         """An eval_output row for a case whose container never reported.
 
@@ -719,7 +1006,6 @@ class ContainerAgentEvaluator:
         dispatch-level failure shows up as a failed case in reporting instead
         of vanishing from the results.
         """
-        scenario = spec.scenario
         row = {
             "eval_id": scenario.get("id"),
             "stdout": "",
@@ -733,7 +1019,7 @@ class ContainerAgentEvaluator:
             "generated_sql": "skipped",
             "prompt": scenario.get("starting_prompt", ""),
             "conversation_history": json.dumps([], indent=2),
-            "scenario": scenario,
+            "scenario": copy.deepcopy(scenario),
             "accumulated_tools": [],
             "accumulated_skills": [],
             "job_id": job_id,

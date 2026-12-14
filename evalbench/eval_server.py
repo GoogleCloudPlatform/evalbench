@@ -66,6 +66,11 @@ _LOCALHOST = flags.DEFINE_bool(
 
 CLOUD_RUN = os.getenv("CLOUD_RUN", False)
 PORT = os.getenv("PORT", 50051)
+# Each inbound message on any EvalService RPC may be up to 32 MiB
+# (gRPC default: 4 MiB) so EvalConfigRequest can bundle large resources.
+# The send limit stays at gRPC's default (unlimited); clients enforce
+# their own receive limit.
+_MAX_GRPC_RECEIVE_MESSAGE_BYTES = 32 * 1024 * 1024
 _cleanup_coroutines = []
 
 
@@ -82,7 +87,12 @@ async def _serve():
         SessionManagerInterceptor("SessionManagerInterceptor"),
     ]
 
-    server = grpc.aio.server(interceptors=interceptors)
+    server = grpc.aio.server(
+        interceptors=interceptors,
+        options=[
+            ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
+        ],
+    )
     servicer = EvalServicer()
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
