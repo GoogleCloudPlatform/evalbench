@@ -94,6 +94,11 @@ DEFAULT_INHERITED_ENV = (
 # (`EVALBENCH_MAX_CONCURRENT_PER_POOL`) nor a local config overrides it.
 DEFAULT_MAX_CONCURRENT_PER_POOL = 8
 
+# Optional cap (in seconds) on how long a containerized run may wait for its
+# first free worker-pool slot before timing out (admission timeout). Unset or
+# empty waits indefinitely.
+MAX_SLOT_WAIT_ENV = "EVALBENCH_MAX_SLOT_WAIT_SECONDS"
+
 # Server-side kill switch: set to a falsy value (`false`, `0`, `no`, `off`)
 # to disable containerized execution for all new runs and fall back to
 # in-process execution without waiting for clients to edit run configs.
@@ -240,6 +245,10 @@ class ContainerizationConfig:
     ttl_seconds_after_finished: int = 900
     # Kubernetes-side deadline. None means "derive from the eval case timeout".
     job_timeout_seconds: Optional[float] = None
+    # Optional admission cap (seconds) on how long a containerized run may wait
+    # for its first free worker-pool slot when every pool is full. None means
+    # wait indefinitely.
+    slot_wait_timeout_seconds: Optional[float] = None
     taint_key: str = DEFAULT_TAINT_KEY
     taint_value: str = DEFAULT_TAINT_VALUE
     # Keep failed Jobs and their ConfigMaps around for `kubectl describe`
@@ -455,6 +464,64 @@ def _max_concurrent_from_env() -> int:
     return _parse_positive_int(raw, "EVALBENCH_MAX_CONCURRENT_PER_POOL")
 
 
+def max_slot_wait_from_env(
+    environ: Optional[dict] = None,
+) -> Optional[float]:
+    """Reads the optional slot wait timeout from `EVALBENCH_MAX_SLOT_WAIT_SECONDS`.
+
+    Unset, empty, or whitespace-only returns `None` (wait indefinitely).
+    Non-numeric, boolean, non-positive, NaN, or infinite values raise
+    `ValueError`.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(MAX_SLOT_WAIT_ENV)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError(
+            f"{MAX_SLOT_WAIT_ENV} must be a positive finite number of "
+            f"seconds, got {raw!r}."
+        )
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError as e:
+            raise ValueError(
+                f"{MAX_SLOT_WAIT_ENV} must be a positive finite number of "
+                f"seconds, got {raw!r}."
+            ) from e
+    else:
+        value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"{MAX_SLOT_WAIT_ENV} must be a positive finite number of "
+            f"seconds, got {raw!r}."
+        )
+    return value
+
+
+def _parse_slot_wait_timeout(raw: Any) -> Optional[float]:
+    """Parses local `containerization.slot_wait_timeout` into positive seconds."""
+    try:
+        value = parse_timeout_seconds(raw)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            f"containerization.slot_wait_timeout must be a positive finite "
+            f"duration, got {raw!r}."
+        ) from e
+    if value is None:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"containerization.slot_wait_timeout must be a positive finite "
+            f"duration, got {raw!r}."
+        )
+    return value
+
+
 def load_containerization_config(config: dict) -> ContainerizationConfig:
     """Reads `containerization:` out of a run config.
 
@@ -537,6 +604,14 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
     else:
         max_concurrent_per_pool = _max_concurrent_from_env()
 
+    raw_slot_wait = raw.get("slot_wait_timeout")
+    if raw_slot_wait is not None:
+        slot_wait_timeout_seconds = _parse_slot_wait_timeout(raw_slot_wait)
+        if slot_wait_timeout_seconds is None:
+            slot_wait_timeout_seconds = max_slot_wait_from_env()
+    else:
+        slot_wait_timeout_seconds = max_slot_wait_from_env()
+
     raw_poll = float(raw.get("poll_interval_seconds", 5))
     poll_interval = clamp_poll_interval(raw_poll)
     if poll_interval != raw_poll:
@@ -571,6 +646,7 @@ def load_containerization_config(config: dict) -> ContainerizationConfig:
         ttl_seconds_after_finished=int(
             raw.get("ttl_seconds_after_finished", 900)),
         job_timeout_seconds=parse_timeout_seconds(raw.get("job_timeout")),
+        slot_wait_timeout_seconds=slot_wait_timeout_seconds,
         taint_key=raw.get("taint_key", DEFAULT_TAINT_KEY),
         taint_value=raw.get("taint_value", DEFAULT_TAINT_VALUE),
         keep_failed_jobs=bool(raw.get("keep_failed_jobs", True)),
