@@ -236,9 +236,9 @@ def test_goal_completion_makes_the_sub_goals_one_time_for_all_trials(
     assert sum("Plan B." in prompt for prompt in prompts) == 1
 
 
-def test_goal_completion_makes_one_judge_call_in_a_case_container(
+def test_goal_completion_makes_one_judge_call_without_shared_sub_goals(
         make_evaluator):
-    """A case container runs one trial, with `num_trials: 1`."""
+    """A single-trial evaluator with trial_index does not share sub-goals."""
     item = _item({"id": "s1_trial_1", "prompt_id": "s1", "trial_index": 1,
                   "starting_prompt": "p", "conversation_plan": "Plan A."})
 

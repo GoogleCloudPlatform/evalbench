@@ -974,7 +974,7 @@ class TestMultiTrial(_EvaluatorTestBase):
             self.assertNotIn("num_trials", spec.scenario)
             self.assertIn("prompt_id", spec.scenario)
             self.assertIn("trial_index", spec.scenario)
-            # Each case has its own process, so it cannot share sub-goals.
+            # `shared_sub_goals` stays on the server and is stripped from pods.
             self.assertNotIn("shared_sub_goals", spec.scenario)
 
     def test_failed_trial_row_carries_prompt_id_and_trial_index(self):
@@ -1032,6 +1032,84 @@ class TestMultiTrial(_EvaluatorTestBase):
                 )
                 self.assertEqual(row["prompt_id"], "a")
                 self.assertEqual(row["trial_index"], idx)
+
+    def test_multi_trial_goal_completion_shares_sub_goals_on_server(self):
+        from scorers import goalcompletionrate
+
+        config = {
+            **self.config,
+            "num_trials": 3,
+            "scorers": {"goal_completion": {"model_config": "judge.yaml"}},
+        }
+        payload = {
+            "scenarios": [
+                {"id": "s1", "starting_prompt": "p1",
+                 "conversation_plan": "Plan A."},
+                {"id": "once", "starting_prompt": "p2",
+                 "conversation_plan": "Plan B.", "num_trials": 1},
+            ]
+        }
+        lock = threading.Lock()
+        prompts_by_plan = {"Plan A.": [], "Plan B.": []}
+        sub_goal_counter = [0]
+
+        def fake_generate(prompt):
+            with lock:
+                for plan in prompts_by_plan:
+                    if plan in prompt:
+                        prompts_by_plan[plan].append(prompt)
+                if "Conversation History" not in prompt:
+                    sub_goal_counter[0] += 1
+                    goal = f"Shared goal {sub_goal_counter[0]}."
+                    return json.dumps({"sub_goals": [{"goal": goal}]})
+            if "**Success Criteria:**" in prompt:
+                return json.dumps({
+                    "success_criteria": [
+                        {"index": 1, "met": True, "reasoning": "ok"}
+                    ]
+                })
+            return json.dumps({
+                "sub_goals": [
+                    {"goal": "Single-trial goal.", "met": True,
+                     "reasoning": "ok"}
+                ]
+            })
+
+        judge = unittest.mock.MagicMock(spec=["generate"])
+        judge.generate.side_effect = fake_generate
+        evaluator, backend = self._evaluator(config=config)
+
+        with unittest.mock.patch.dict(
+            goalcompletionrate._PLAN_SUB_GOALS, clear=True
+        ), unittest.mock.patch(
+            "scorers.goalcompletionrate.get_generator", return_value=judge
+        ):
+            _, scores = evaluator.evaluate(
+                [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))],
+                "job-1", _now())
+            stored = dict(goalcompletionrate._PLAN_SUB_GOALS)
+
+        # Pod specs never receive `shared_sub_goals`.
+        for spec, _, _ in backend.submissions:
+            self.assertNotIn("shared_sub_goals", spec.scenario)
+
+        # `s1` shares one stored sub-goal list across all 3 trials on server.
+        key = ("job-1", "judge.yaml", "Plan A.")
+        self.assertEqual(list(stored.keys()), [key])
+        winning_goal = stored[key][0]
+        s1_rows = [
+            s for s in scores
+            if s["comparator"] == "goal_completion"
+            and s.get("prompt_id") == "s1"
+        ]
+        self.assertEqual(len(s1_rows), 3)
+        for row in s1_rows:
+            self.assertEqual(row["score"], 100.0)
+            self.assertIn(f"[MET] {winning_goal}", row["comparison_logs"])
+
+        # `once` runs one trial, so it makes one judge call and stores nothing.
+        self.assertEqual(len(prompts_by_plan["Plan B."]), 1)
+        self.assertIn("Conversation History", prompts_by_plan["Plan B."][0])
 
     def test_validates_num_trials_in_run_config_and_scenarios(self):
         with self.assertRaisesRegex(ValueError, "num_trials"):

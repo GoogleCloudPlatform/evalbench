@@ -464,8 +464,7 @@ class TestGoalCompletionTrials(unittest.TestCase):
               model_config="fake_config", **scenario_fields):
         """Scores one trial. `trial` is None in a run with one trial.
 
-        `shared` is False for a trial in its own container, and for the only
-        trial of a scenario.
+        `shared` is False when the scenario runs in only one trial.
         """
         scenario = {"id": "s1", "conversation_plan": plan, **scenario_fields}
         if trial is not None:

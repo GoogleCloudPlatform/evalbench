@@ -112,11 +112,9 @@ class GoalCompletionRate(comparator.Comparator):
     `conversation_plan` into sub-goals. If the scenario sets the optional
     `success_criteria` list, the judge rules on those criteria instead.
 
-    If a scenario without `success_criteria` runs in more than one trial in
-    one process, the judge makes the sub-goals from the plan alone, one time.
-    It rules on the same sub-goals in each trial, so the scores of the trials
-    can be compared. In a containerized run, each trial has its own process,
-    so the judge makes the sub-goals again in each trial.
+    If a scenario without `success_criteria` runs in more than one trial, the
+    judge makes the sub-goals from the plan alone and rules on the same
+    sub-goals in each trial, so the scores of the trials can be compared.
     """
 
     def __init__(self, config: dict, global_models):
@@ -239,9 +237,9 @@ class GoalCompletionRate(comparator.Comparator):
         if not success_criteria and not str(conversation_plan or "").strip():
             raise ValueError("The scenario has no conversation_plan or "
                              "success_criteria to grade.")
-        # AgentEvaluator sets `shared_sub_goals` if the scenario runs in more
-        # than one trial in this process. The key of the stored sub-goals
-        # needs a job id. Without one, each trial makes its own sub-goals.
+        # The evaluator sets `shared_sub_goals` if the scenario runs in more
+        # than one trial. The key of the stored sub-goals needs a job id.
+        # Without one, each trial makes its own sub-goals.
         job_id = context.get("job_id")
         from_plan = bool(
             not success_criteria and scenario.get("shared_sub_goals")
