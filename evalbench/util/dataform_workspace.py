@@ -12,8 +12,9 @@ from google.cloud import dataform_v1beta1
 
 logger = logging.getLogger(__name__)
 
+_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _WORKSPACE_RE = re.compile(
-    r"^projects/[^/]+/locations/[^/]+/repositories/([^/]+)/workspaces/[^/]+$"
+    r"^projects/[^/]+/locations/[^/]+/repositories/([^/]+)/workspaces/[A-Za-z0-9_-]+$"
 )
 
 
@@ -205,8 +206,50 @@ class DataformWorkspaceManager:
 
         return workspace_path
 
-    def download_and_zip(self, workspace_uri: str) -> bytes:
-        """Downloads all workspace files and compresses them into ZIP bytes."""
+    def _validate_eval_workspace(
+        self, workspace_uri: str, job_id: str
+    ) -> str:
+        """Validates that workspace_uri belongs to job_id's eval repository.
+
+        Args:
+            workspace_uri: Full Dataform workspace resource URI.
+            job_id: Evaluation job ID owning the sandbox repository.
+
+        Returns:
+            The validated repository ID (`evalbench-{job_id}`).
+
+        Raises:
+            ValueError: If job_id is invalid, workspace_uri is malformed, or
+                workspace_uri does not belong to this project, location, and
+                job repository.
+        """
+        if not job_id or not _RESOURCE_ID_RE.match(job_id):
+            raise ValueError(f"Invalid job ID: {job_id!r}")
+        workspace_uri_match = _WORKSPACE_RE.match(workspace_uri)
+        if not workspace_uri_match:
+            raise ValueError(f"Invalid workspace URI: {workspace_uri!r}")
+        repository_id = workspace_uri_match.group(1)
+        expected_repo_id = self._repository_id(job_id)
+        expected_prefix = (
+            f"{self.parent}/repositories/{expected_repo_id}/workspaces/"
+        )
+        if (
+            not workspace_uri.startswith(expected_prefix)
+            or repository_id != expected_repo_id
+        ):
+            raise ValueError(
+                f"Workspace URI {workspace_uri!r} is not the repository of "
+                f"job {job_id!r} in {self.parent}"
+            )
+        return repository_id
+
+    def download_and_zip(self, workspace_uri: str, job_id: str) -> bytes:
+        """Downloads all workspace files and compresses them into ZIP bytes.
+
+        Raises ValueError unless workspace_uri belongs to job_id's evaluation
+        repository in this project and location.
+        """
+        self._validate_eval_workspace(workspace_uri, job_id)
         logger.info("Downloading and zipping workspace: %s...", workspace_uri)
         try:
             page_result = self.client.search_files(
@@ -254,16 +297,5 @@ class DataformWorkspaceManager:
         Raises ValueError unless the URI is in this project and location and
         names the repository of job_id. The URI comes from a client-writable file.
         """
-        workspace_uri_match = _WORKSPACE_RE.match(workspace_uri)
-        if not workspace_uri_match:
-            raise ValueError(f"Invalid workspace URI: {workspace_uri!r}")
-        repository_id = workspace_uri_match.group(1)
-        if (
-            not workspace_uri.startswith(f"{self.parent}/repositories/")
-            or repository_id != self._repository_id(job_id)
-        ):
-            raise ValueError(
-                f"Workspace URI {workspace_uri!r} is not the repository of "
-                f"job {job_id!r} in {self.parent}"
-            )
+        repository_id = self._validate_eval_workspace(workspace_uri, job_id)
         self._delete_repository(repository_id)

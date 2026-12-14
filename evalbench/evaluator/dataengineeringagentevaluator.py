@@ -281,7 +281,7 @@ class DataEngineeringAgentEvaluator:
                     "dataform_workspace_gcs_archive config."
                 )
             manager = DataformWorkspaceManager(project_id, location)
-            zip_bytes = manager.download_and_zip(workspace_uri)
+            zip_bytes = manager.download_and_zip(workspace_uri, job_id)
             gcs_client = storage.Client(project=project_id)
 
             try:

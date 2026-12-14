@@ -1,5 +1,6 @@
 """Cloud Dataform Scorers using Google Cloud Dataform API."""
 
+import re
 import time
 from typing import Tuple, List, Any
 from google.cloud import dataform_v1beta1
@@ -9,6 +10,8 @@ from scorers import comparator
 import logging
 
 logger = logging.getLogger(__name__)
+
+_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class DataformCloudBaseScorer(comparator.Comparator):
@@ -34,6 +37,12 @@ class DataformCloudBaseScorer(comparator.Comparator):
 
         self.repo_name: str | None = None
         self.workspace_name: str | None = None
+        self.job_id: str | None = config.get("job_id")
+        self.allowed_repository_id: str | None = (
+            config.get("repository_id")
+            or config.get("dataform_repository")
+            or (f"evalbench-{self.job_id}" if self.job_id else None)
+        )
         self.timeout_seconds = int(config.get("timeout_seconds"))
 
         # Setup client
@@ -111,6 +120,31 @@ class DataformCloudBaseScorer(comparator.Comparator):
                 repository_id = eval_data.get("dataform_repository")
                 workspace_id = eval_data.get("dataform_workspace")
                 if repository_id and repository_id != "N/A":
+                    if (
+                        not isinstance(repository_id, str)
+                        or not _RESOURCE_ID_RE.match(repository_id)
+                    ):
+                        raise ValueError(
+                            f"Invalid Dataform repository ID: {repository_id!r}"
+                        )
+                    if (
+                        not isinstance(workspace_id, str)
+                        or not _RESOURCE_ID_RE.match(workspace_id)
+                    ):
+                        raise ValueError(
+                            f"Invalid Dataform workspace ID: {workspace_id!r}"
+                        )
+                    if not self.allowed_repository_id:
+                        raise ValueError(
+                            "DataformCloudBaseScorer requires a trusted "
+                            "'job_id', 'repository_id', or "
+                            "'dataform_repository' in config."
+                        )
+                    if repository_id != self.allowed_repository_id:
+                        raise ValueError(
+                            f"Repository {repository_id!r} does not match "
+                            f"allowed repository {self.allowed_repository_id!r}."
+                        )
                     project = self.config.get("gcp_project_id")
                     location = self.config.get("gcp_region")
                     self.repo_name = (
