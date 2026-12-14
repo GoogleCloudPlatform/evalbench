@@ -192,13 +192,14 @@ class GoalCompletionRate(comparator.Comparator):
         if not sub_goals:
             raise RuntimeError(
                 f"No sub-goals returned: {response_text[:200]}")
-        logging.info(
-            "goal_completion sub-goals for all trials of the plan %r: %s",
-            conversation_plan, sub_goals)
         with _PLAN_SUB_GOALS_LOCK:
+            # If another thread stored a list first, use that list.
             sub_goals = _PLAN_SUB_GOALS.setdefault(key, sub_goals)
             if len(_PLAN_SUB_GOALS) > _MAX_PLAN_SUB_GOALS:
                 del _PLAN_SUB_GOALS[next(iter(_PLAN_SUB_GOALS))]
+        logging.info(
+            "goal_completion sub-goals for all trials of the plan %r: %s",
+            conversation_plan, sub_goals)
         return sub_goals
 
     def compare(
@@ -239,12 +240,14 @@ class GoalCompletionRate(comparator.Comparator):
             raise ValueError("The scenario has no conversation_plan or "
                              "success_criteria to grade.")
         # AgentEvaluator sets `shared_sub_goals` if the scenario runs in more
-        # than one trial in this process.
+        # than one trial in this process. The key of the stored sub-goals
+        # needs a job id. Without one, each trial makes its own sub-goals.
+        job_id = context.get("job_id")
         from_plan = bool(
-            not success_criteria and scenario.get("shared_sub_goals"))
+            not success_criteria and scenario.get("shared_sub_goals")
+            and job_id)
         if from_plan:
-            success_criteria = self._plan_sub_goals(
-                context.get("job_id"), conversation_plan)
+            success_criteria = self._plan_sub_goals(job_id, conversation_plan)
 
         prompt = build_goal_completion_prompt(
             conversation_plan=conversation_plan,

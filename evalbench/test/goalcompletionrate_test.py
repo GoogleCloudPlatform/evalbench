@@ -521,7 +521,7 @@ class TestGoalCompletionTrials(unittest.TestCase):
         def run():
             try:
                 self.score(trial=0)
-            except BaseException as exc:
+            except Exception as exc:
                 with lock:
                     errors.append(exc)
 
@@ -570,6 +570,18 @@ class TestGoalCompletionTrials(unittest.TestCase):
         self.assertEqual(100.0, score)
         self.assertEqual(1, self.judge.generate.call_count)
         self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS)
+
+    def test_a_trial_without_a_job_id_has_one_judge_call(self):
+        """The key of the stored sub-goals needs a job id."""
+        for calls, job_id in enumerate((None, ""), 1):
+            with self.subTest(job_id=job_id):
+                self.replies({"sub_goals": [sub_goal("g", True, "r")]})
+
+                score, _ = self.score(trial=0, job_id=job_id)
+
+                self.assertEqual(100.0, score)
+                self.assertEqual(calls, self.judge.generate.call_count)
+                self.assertEqual({}, goalcompletionrate._PLAN_SUB_GOALS)
 
     def test_a_plan_that_is_a_list_is_graded(self):
         plan = ["Approve the plan.", "Verify the file."]
@@ -678,7 +690,7 @@ class TestGoalCompletionJsonMode(unittest.TestCase):
             return scorer.compare(
                 "", "", "", "", "", "", "", "",
                 json.dumps({"conversation_history": "[]",
-                            "scenario": scenario}),
+                            "scenario": scenario, "job_id": "job-1"}),
                 "")
 
     def test_sub_goals_use_json_mode_and_keep_escapes(self):
