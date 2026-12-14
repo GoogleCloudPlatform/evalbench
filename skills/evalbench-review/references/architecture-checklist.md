@@ -11,6 +11,7 @@ schemas) and `docs/architecture.md` (external dependency graph).
 - [Layering](#layering)
 - [Scorers](#scorers)
 - [Generators](#generators)
+- [Databases](#databases)
 - [Per-case container runner](#per-case-container-runner-evalbenchcontainer)
 - [Multi-trial execution & run stats](#multi-trial-execution--run-stats)
 - [Work items and concurrency](#work-items-and-concurrency)
@@ -186,6 +187,27 @@ internals; a work item that talks to reporting directly.
     inject flags. When `--` is not supported, reject flag-like arguments
     starting with `-` (`#699`).
   - Have a per-harness doc: `docs/{gemini,claude_code,codex,agy}_cli_agent_testing.md`.
+
+## Databases
+
+**Base class:** `databases/db.py` — `DB`.
+**Factory:** `databases/__init__.py` — `get_database`.
+
+- **Least-privilege DQL/DML users (`create_tmp_users`, #774).** The read-only
+  DQL user executes untrusted model-generated SQL. Grant only what the target
+  database requires — never grant access to system schemas (such as
+  `GRANT SELECT ON mysql.*`, `#774`) or elevated instance roles.
+- **Factory registration and custom connectors (`databases/__init__.py`, #734).**
+  Built-in dialects register in `get_database`. Custom `connector_class`
+  implementations load through `util/class_loader.py` (restricted by
+  `EVALBENCH_CUSTOM_CLASS_MODULES` on server and case pods) and must return
+  `(result, eval_result, error)` where `result` is `list[dict[str, Any]]` (or
+  `None`/`[]`).
+- **Path containment, cleanup, and cache isolation (#732).** Validate file-backed
+  DB paths via `util/safepath.py:contained_path` (including callers such as
+  `db_manager.py:_get_setup_values`), clean up temporary databases, users, and
+  connections (`clean_tmp_creations`, `close_connections`), and keep database
+  identity in `_cache_scope()` / Redis cache keys.
 
 ## Per-case container runner (`evalbench/container/`)
 
@@ -374,15 +396,20 @@ developer's machine clean and isolate concurrent server sessions:
   camelCase (`DBPassword`, `JWTToken`, `SSHKey`), value suffixes
   (`api_key_value`, `private_key_pem`), URL passwords containing `@`, and logged
   MCP server headers on warning or error paths.
-- **Network, SSRF, binding, and release attestations (#644, #722, #739, #740).**
+- **Network, SSRF, REST path safety, binding, and release attestations (#644, #722, #739, #740, #772).**
   Verify TLS certificates on downloads (never disable SSL verification). Apply
   SSRF checks to both initial URLs and HTTP redirects, block RFC 6598
   `100.64.0.0/10`, `not ip.is_global`, `ip.is_unspecified`, and unwrapped
   `ip.ipv4_mapped`, connect to the validated IP to prevent DNS rebinding, and
   keep `*.sandbox.googleapis.com` allowlists narrowly scoped (`#644`, `#740`).
-  Bind loopback (`127.0.0.1`) under `--localhost` via `util/bindhost.py`.
-  Document release attestation checks with `--signer-workflow` and
-  `--source-ref` (`#739`).
+  For outbound authenticated GCP REST requests (such as `QueryDataAPIGenerator`,
+  `#772`), validate `project_id` and `location` via `util/gcp.py`
+  (`validate_gcp_project_id`, `validate_gcp_location`) both at init and before
+  URL construction, percent-encode path segments (`urllib.parse.quote(..., safe="")`),
+  and pass `allow_redirects=False` while rejecting `3xx` responses so untrusted
+  inputs cannot traverse paths or redirect ADC bearer tokens. Bind loopback
+  (`127.0.0.1`) under `--localhost` via `util/bindhost.py`. Document release
+  attestation checks with `--signer-workflow` and `--source-ref` (`#739`).
 - **Viewer safety (`viewer/`).** Keep Mesop debug mode disabled in production,
   escape run data rendered in trend charts/HTML, restrict model configs and run
   directories to trusted roots, and bound prompt sizes in AI comparison calls.

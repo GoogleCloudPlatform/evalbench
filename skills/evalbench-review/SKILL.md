@@ -88,10 +88,10 @@ Then classify the change, because it determines what "working" means:
 | `evalbench/evalproto/*.proto` | Regenerate and commit `*_pb2*.py`/`*.pyi` stubs via `make proto` (`verify-package.yml` builds wheels without running `protoc`), preserve wire compatibility with mirrored downstream clients (no field renumbering, type changes, or unused fields), and keep `EvalService`, `summary_in_response`, and stream-termination contracts intact |
 | `evalbench/eval_server.py`, `evalbench/eval_service.py`, `evalbench/client/`, `evalbench/util/bindhost.py`, `evalbench/util/health.py` | ALTS vs. `--localhost`/`EVALBENCH_INSECURE=true` parity, loopback (`127.0.0.1`) vs. `EVALBENCH_HOST=0.0.0.0`/`[::]` binding, `/healthz` & `/readyz` event-loop heartbeat, `client-rpc-id` validation, session isolation, `"Session not configured"` recovery, `summary_in_response` schema, keepalive & `"Server started"` |
 | `evalbench/scorers/` | Unit test for the scorer + registration in `DEFAULT_SCORERS` (or `multi_trial_score.py`) reachable from a run config + `generate_json` / non-zero-coerced judge errors + multi-trial/cache parity + symlink/FIFO safety when reading sandbox files |
-| `evalbench/generators/models/` | Unit test with the CLI/SDK stubbed; `AgentCliGenerator` contract; Google Managed MCP ADC-only auth (no OAuth DCR), token refresh, `oauth.scopes`, Workload Identity + explicit ADC, reused local `fake_home*` vs. server `/tmp_sessions`; never hit a live model in a test |
+| `evalbench/generators/models/` | Unit test with the CLI/SDK stubbed; `AgentCliGenerator` contract; Google Managed MCP ADC-only auth (no OAuth DCR), token refresh, `oauth.scopes`, Workload Identity + explicit ADC, reused local `fake_home*` vs. server `/tmp_sessions`; validate `project_id`/`location` (`util/gcp.py`) and disable redirects (`allow_redirects=False`) on authenticated REST calls (#772); never hit a live model in a test |
 | `evalbench/evaluator/`, `evalbench/work/`, `evalbench/mp/` | Evaluator/orchestrator tests + concurrency (`util/eval_executor.py`, `mprunner.py`) and multi-trial reset (`trialsnapshot.py`) invariants |
 | `evalbench/container/` | K8s Job backend unit tests + lazy `kubernetes` import, server-owned pool/slot-wait config (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch, `EVALBENCH_MAX_SLOT_WAIT_SECONDS` pushback), `generator_class` rejection & `allow_yaml_env` propagation, RBAC-free `evalbench-case-ksa`, no plaintext secrets, `ownerReferences`, bounded polling, `EVALBENCH_ALLOW_LOCAL_KUBECONFIG` guard |
-| `evalbench/databases/` | The dialect's test (may be skipped under `SKIP_CLOUD_TESTS=true` or without creds — say so explicitly) + DB identity in Redis cache keys |
+| `evalbench/databases/` | The dialect's test (may be skipped under `SKIP_CLOUD_TESTS=true` or without creds — say so explicitly), least-privilege DQL/DML grants (no system schema grants such as `mysql.*`, #774), `DB` cleanup/path containment (`#732`), and DB identity in Redis cache keys |
 | `evalbench/reporting/` | Round-trip a score through CSV / `run_stats.csv`, check BigQuery streaming schema, column sanitization, and wire caps, surface reporting errors (never silently return `OK`), and verify symlink/hardlink-safe GCS upload |
 | `viewer/` | `.github/workflows/viewer.yml` (`verify_viewer.py` + gunicorn boot), pandas `dtype=str` IDs, GCS FUSE I/O bounds, `NaN`-safe metric parity, Mesop debug off in prod, escaped chart data, trusted paths, no hardcoded team `gcp_project_id` overriding `EVAL_GCP_PROJECT_ID` |
 | `datasets/`, `docs/configs/`, `*.yaml` | Load the config and validate the schema; check server `!ENV` rejection (#769) and `EVALBENCH_DATASET_ENV_VARS` allowlist (#733) vs. local `!ENV`/`${VAR}` behavior; no Python tests will catch config drift |
@@ -363,6 +363,22 @@ Close with a short verdict: what you executed or inspected, pass/fail deltas
 against baseline (or CI checks relied upon), whether the image built, the
 reviewable size of the diff, what you could not verify, and whether the change
 is ready to merge.
+
+### Do not flag (known false positives)
+
+- Line lengths up to 160 chars or `E402, E501, W503, W504` when `pycodestyle`
+  passes (`.pycodestyle` overrides pyguide's 80-char limit).
+- `unknown format "google-duration" ignored` in stdout (harmless JSON-schema
+  draft warning).
+- Runtime per-session `agy` installation instead of baking `agy` into
+  `evalbench_service/Dockerfile` (deliberate).
+- Untouched legacy `EVAL_DB_PASSWORD` in existing GKE manifests (flag new
+  plaintext credentials, not unrelated legacy lines).
+- License headers, inaccessible internal `b/...` references in existing
+  comments, or untouched legacy module naming conventions.
+- Stubbing cloud SDKs or CLIs with mocks in offline unit tests
+  (`SKIP_CLOUD_TESTS=true`), as long as the test asserts concrete return values
+  and covers failure paths.
 
 ## Boundaries
 
