@@ -7,7 +7,14 @@ from unittest.mock import patch
 
 import yaml
 
-from container.spec import CASE_DIR, CONTAINER_WORK_DIR_ROOT, EvalCaseSpec, sanitize_case_id
+from container.spec import (
+    CASE_DIR,
+    CONTAINER_WORK_DIR_ROOT,
+    EvalCaseSpec,
+    expected_pod_comparators,
+    partition_scorers,
+    sanitize_case_id,
+)
 
 
 class TestSanitizeCaseId(unittest.TestCase):
@@ -67,28 +74,169 @@ class TestEvalCaseSpecBuild(unittest.TestCase):
 
     def test_inlines_every_referenced_model_config(self):
         spec = self._build()
-        # Two distinct files: the agent model and the judge model (referenced
-        # twice, inlined once).
+        # Two distinct files: the agent model and the simulated-user model.
+        # Server-side scorers (goal_completion, turn_count) are stripped.
         self.assertEqual(len(spec.model_files), 2)
         self.assertIn(
             "generator: claude_code", "".join(spec.model_files.values()))
+        self.assertEqual(spec.config["scorers"], {})
 
     def test_rewrites_model_paths_to_container_paths(self):
-        spec = self._build()
+        config = {
+            **self.config,
+            "scorers": {
+                "goal_completion": {"model_config": self.judge_path},
+                "skills_best_practices": {"model_config": self.judge_path},
+            },
+        }
+        spec = self._build(config=config)
         self.assertEqual(
             os.path.dirname(spec.config["model_config"]), CASE_DIR)
+        self.assertNotIn("goal_completion", spec.config["scorers"])
         self.assertEqual(
             os.path.dirname(
-                spec.config["scorers"]["goal_completion"]["model_config"]),
+                spec.config["scorers"]["skills_best_practices"]["model_config"]
+            ),
             CASE_DIR,
         )
 
     def test_deduplicates_a_path_referenced_twice(self):
-        spec = self._build()
+        config = {
+            **self.config,
+            "scorers": {
+                "skills_best_practices": {"model_config": self.judge_path},
+            },
+        }
+        spec = self._build(config=config)
         self.assertEqual(
             spec.config["simulated_user_model_config"],
-            spec.config["scorers"]["goal_completion"]["model_config"],
+            spec.config["scorers"]["skills_best_practices"]["model_config"],
         )
+
+    def test_strips_answer_key_fields_from_scenario(self):
+        scenario = {
+            "id": "cuj_01",
+            "starting_prompt": "hello",
+            "max_turns": 1,
+            "env": {"GOOGLE_CLOUD_PROJECT": "p"},
+            "conversation_plan": "secret plan",
+            "expected_trajectory": ["mcp__tool_a"],
+            "expected_skills": ["skill_a"],
+            "success_criteria": ["did X"],
+            "binary_rubric": ["must do Y"],
+            "golden_sql": "SELECT 1",
+            "custom_secret_answer": "42",
+        }
+        spec = self._build(scenario=scenario)
+        self.assertEqual(
+            spec.scenario,
+            {
+                "id": "cuj_01",
+                "starting_prompt": "hello",
+                "max_turns": 1,
+                "env": {"GOOGLE_CLOUD_PROJECT": "p"},
+            },
+        )
+        serialized = json.loads(spec.to_files()["scenario.json"])
+        for forbidden in (
+            "conversation_plan",
+            "expected_trajectory",
+            "expected_skills",
+            "success_criteria",
+            "binary_rubric",
+            "golden_sql",
+            "custom_secret_answer",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        # Caller dict is never mutated.
+        self.assertIn("expected_trajectory", scenario)
+
+    def test_keeps_conversation_plan_only_for_multiturn_scenarios(self):
+        scenario = {
+            "id": "cuj_02",
+            "starting_prompt": "I need a DB",
+            "max_turns": 3,
+            "conversation_plan": "Ask for a Postgres DB.",
+            "expected_trajectory": ["cloud-sql__create_instance"],
+        }
+        spec = self._build(scenario=scenario)
+        self.assertEqual(
+            spec.scenario["conversation_plan"], "Ask for a Postgres DB.")
+        self.assertNotIn("expected_trajectory", spec.scenario)
+
+    def test_partition_scorers_and_expected_pod_comparators(self):
+        scorers = {
+            "trajectory_matcher": {},
+            "goal_completion": {"model_config": self.judge_path},
+            "dataform_compile": {},
+            "dataform_run": None,
+            "dbt_compile": True,
+            "dbt_run": {"delegated": True},
+            "skills_best_practices": {"model_config": self.judge_path},
+            "skills_on_server": {
+                "type": "skills_best_practices",
+                "skills_dir": "/opt/skills",
+                "model_config": self.judge_path,
+            },
+            "named_dbt": {
+                "type": "dbt_compile",
+                "scorer_name": "custom_dbt_metric",
+            },
+            "nested_df": {
+                "dataform_compile": {},
+            },
+            "python_scorer": {"script_path": "check.py"},
+        }
+        pod, server = partition_scorers(scorers)
+        self.assertEqual(
+            set(pod),
+            {
+                "dataform_compile",
+                "dataform_run",
+                "dbt_compile",
+                "skills_best_practices",
+                "named_dbt",
+                "nested_df",
+            },
+        )
+        self.assertEqual(
+            set(server),
+            {
+                "trajectory_matcher",
+                "goal_completion",
+                "dbt_run",
+                "skills_on_server",
+                "python_scorer",
+            },
+        )
+        self.assertEqual(
+            expected_pod_comparators(pod),
+            frozenset({
+                "dataform_compile",
+                "dataform_run",
+                "dbt_compile",
+                "skills_best_practices",
+                "custom_dbt_metric",
+                "nested_df",
+            }),
+        )
+
+    def test_partition_scorers_matches_score_py_precedence(self):
+        # Built-in server scorer name or explicit non-pod `type` must stay on
+        # the server even if the config dict also contains a pod-type key.
+        scorers = {
+            "goal_completion": {
+                "model_config": self.judge_path,
+                "dbt_compile": {"nested": True},
+            },
+            "named_server": {
+                "type": "goal_completion",
+                "dbt_compile": {"nested": True},
+            },
+        }
+        pod, server = partition_scorers(scorers)
+        self.assertEqual(pod, {})
+        self.assertEqual(set(server), {"goal_completion", "named_server"})
 
     def test_strips_recursion_and_run_level_scripts(self):
         spec = self._build()
@@ -238,14 +386,20 @@ class TestSessionResourceShipping(unittest.TestCase):
 
     def test_a_referenced_session_file_is_shipped_and_its_path_rewritten(self):
         model = self._write("model.yaml", "generator: claude_code\n")
-        rubric = self._write("rubrics/goal.md", "be good")
+        pod_file = self._write("skills/prompt.md", "pod prompt")
+        server_rubric = self._write("rubrics/goal.md", "secret rubric")
         spec = self._build({
             "model_config": model,
-            "scorers": {"goal_completion": {"rubric": rubric}},
+            "scorers": {
+                "goal_completion": {"rubric": server_rubric},
+                "skills_best_practices": {"extra": pod_file},
+            },
         })
-        shipped = spec.config["scorers"]["goal_completion"]["rubric"]
+        self.assertNotIn("goal_completion", spec.config["scorers"])
+        self.assertNotIn("secret rubric", spec.to_files().values())
+        shipped = spec.config["scorers"]["skills_best_practices"]["extra"]
         self.assertEqual(os.path.dirname(shipped), CASE_DIR)
-        self.assertEqual(spec.to_files()[os.path.basename(shipped)], "be good")
+        self.assertEqual(spec.to_files()[os.path.basename(shipped)], "pod prompt")
 
     def test_session_paths_inside_model_yamls_are_shipped_too(self):
         prompt = self._write("prompts/system.txt", "you are an agent")

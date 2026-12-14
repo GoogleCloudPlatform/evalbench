@@ -163,29 +163,43 @@ Jobs (`evalbench/container/`).
   selecting a pod for `Ping`, and must stop startup log scanning at
   `"Server started"` so post-startup client errors do not trigger false
   rollbacks.
-- **Per-case containerized execution (#752–#771, `docs/containerized_evals.md`).**
+- **Per-case containerized execution (#734, #752–#781, `docs/containerized_evals.md`).**
   - Remote run configs may set only `containerization: true|false` (or
     `{enabled: true|false}`). `reject_server_owned_settings()` in
     `container/config.py` blocks client overrides of pools, concurrency,
-    resources, image, namespace, or service account (`#763`).
+    `slot_wait_timeout`, resources, image, namespace, or service account
+    (`#763`, `#781`). `ContainerAgentEvaluator` also rejects `generator_class`
+    when `containerization: true` (`#734`).
   - Operator deployment env vars control the cluster: `EVALBENCH_WORKER_POOLS`,
-    `EVALBENCH_MAX_CONCURRENT_PER_POOL`, `EVALBENCH_SERVER_CONTAINER`,
-    `EVALBENCH_CASE_IMAGE`, `EVALBENCH_CONTAINERIZATION_ENABLED` (kill switch:
-    falsy values fall back to in-process `AgentEvaluator` on
-    `get_eval_executor()`, unrecognized values raise `ValueError`, `#771`), and
-    Downward API `POD_NAME` / `POD_UID` / `POD_NAMESPACE` for `ownerReferences`.
+    `EVALBENCH_MAX_CONCURRENT_PER_POOL`, `EVALBENCH_MAX_SLOT_WAIT_SECONDS`
+    (admission pushback returning `RESOURCE_EXHAUSTED` on saturation without
+    self-starving admitted runs; invalid values log startup `WARNING` and return
+    `INTERNAL` before `set_up_script`, `#781`), `EVALBENCH_CUSTOM_CLASS_MODULES`
+    (default `""`, forwarded to case pods via `DEFAULT_INHERITED_ENV`, `#734`),
+    `EVALBENCH_SERVER_CONTAINER`, `EVALBENCH_CASE_IMAGE`,
+    `EVALBENCH_CONTAINERIZATION_ENABLED` (kill switch: falsy values fall back to
+    in-process `AgentEvaluator` on `get_eval_executor()`, unrecognized values
+    raise `ValueError`, `#771`), and Downward API `POD_NAME` / `POD_UID` /
+    `POD_NAMESPACE` for `ownerReferences`.
   - Case pods schedule only on labeled/tainted worker pools
     (`evalbench.io/worker-pool`, `evalbench.io/dedicated=eval-worker:NoSchedule`),
     run under `evalbench-case-ksa` (`automountServiceAccountToken: false`, zero
     K8s RBAC in `evalbench_service/k8s/worker_rbac.yaml`, `#761`), and inherit
     only `DEFAULT_INHERITED_ENV` (never plaintext secrets in Job `env:`).
-  - Inside a case pod, `case_runner.py` writes its result payload to stdout
-    between markers while all logs go to stderr (`#694`), and uploads its own
-    GCS sandbox archive (skipping symlinks, hardlinks, and special files) before
-    exiting (`#757`, `#764`).
-- **Untrusted server inputs (#733, #762).** On the eval server, dataset `${VAR}`
-  expansion is restricted to `EVALBENCH_DATASET_ENV_VARS` passed explicitly by
-  `eval_service.py` (do not rely solely on `sys.argv[0]` detection). Keep
+  - Inside a case pod, `case_runner.py` calls `restrict_custom_classes()`
+    (`#734`), honors `EvalCaseSpec.allow_yaml_env` by calling
+    `disable_yaml_env_expansion()` when `False` (`#769`), writes its result
+    payload to stdout between markers while all logs go to stderr (`#694`), and
+    uploads its own GCS sandbox archive (skipping symlinks, hardlinks, and
+    special files) before exiting (`#757`, `#764`).
+- **Untrusted server inputs (#733, #734, #762, #769).** On the eval server,
+  dataset `${VAR}` expansion is restricted to `EVALBENCH_DATASET_ENV_VARS`
+  passed explicitly by `eval_service.py` (`#733`), YAML `!ENV` expansion is
+  disabled (`disable_yaml_env_expansion()`, `EvalConfig` `yaml.safe_load`
+  validation of new and already-uploaded YAML resources, and isolated
+  `SafeLoader` subclass in `util/config.py`, `#769`), and dynamic custom classes
+  are restricted to `EVALBENCH_CUSTOM_CLASS_MODULES` (`#734`, default empty,
+  blocking re-exports). Do not rely solely on `sys.argv[0]` detection. Keep
   symlink and FIFO containment in `SkillsBestPractices` (`#762`),
   `util/sessionmgr.py` (`#657`), and `reporting/gcs_artifact.py` (`#764`).
 
@@ -258,13 +272,17 @@ lifetime, credentials, config expansion, and transport.
   - Multi-trial local runs (`num_trials > 1`) snapshot and restore `fake_home`
     and `work_dir` through `TrialSnapshot` (`#709`) without leaking new state or
     following symlinks.
-- **Local vs. server credential and config behavior (#703, #724, #733).** Local
-  runs copy host ADC into `fake_home`, allow `CLOUDSDK_CONFIG` to read host
-  `~/.config/gcloud`, copy only `.credentials.json` from `~/.claude` (never
-  `settings.json` or `CLAUDE.md`), and keep full YAML `!ENV` and dataset
-  `${VAR}` expansion. Hardening server mode must not break these local paths or
-  rely solely on `sys.argv[0].endswith("eval_server.py")` when an explicit
-  parameter or flag can separate server and local behavior (`#733`).
+- **Local vs. server credential and config behavior (#703, #724, #733, #769, #779).**
+  Local runs copy host ADC into `fake_home`, allow `CLOUDSDK_CONFIG` to read
+  host `~/.config/gcloud`, copy only `.credentials.json` from `~/.claude` via
+  `write_owner_only_file` (never `settings.json` or `CLAUDE.md`), and keep full
+  YAML `!ENV` and dataset `${VAR}` expansion (including local CLI containerized
+  runs where `EvalCaseSpec.allow_yaml_env` stays `True`). In shared server mode,
+  skip copying host ADC/`.credentials.json`, avoid baking static bearer tokens
+  into `mcp_servers.json` on `/tmp_sessions`, and disable `!ENV` expansion.
+  Hardening server mode must not break local paths or rely solely on
+  `sys.argv[0]` when an explicit parameter or flag can separate server and local
+  behavior (`#733`, `#769`).
 - **Local gRPC server and K8s safety gates (#336, #722, #752).** Local machines
   lack ALTS: start `eval_server.py --localhost` (binds `127.0.0.1:50051`) and
   connect with `EVALBENCH_INSECURE=true`. Notice `run_service.sh` hardcodes
@@ -312,9 +330,11 @@ whenever a PR edits `evalproto/`, `eval_server.py`, `eval_service.py`,
 - **Terminal vs. retriable gRPC status codes.** Unhandled Python exceptions in
   `EvalServicer` surface as `StatusCode.UNKNOWN`. Downstream clients retry
   `UNKNOWN`, `UNAVAILABLE`, and `CANCELLED`, which re-runs full multi-turn
-  evaluations. Return `INVALID_ARGUMENT` or `FAILED_PRECONDITION` (as with
-  `EmptyEvalResultError`) for validation, config, resource-path, or empty-result
-  errors.
+  evaluations. Return `INVALID_ARGUMENT` (including `!ENV` or YAML validation
+  errors, `#769`), `PERMISSION_DENIED` (disallowed custom class, `#734`),
+  `RESOURCE_EXHAUSTED` (worker-pool admission saturation, `#781`), or
+  `FAILED_PRECONDITION` (as with `EmptyEvalResultError`) so clients handle them
+  accurately.
 - **HTTP/2 keepalive and message size limits.** `eval_server.py` uses gRPC
   C-core's default ping policy (`min_ping_interval_without_data_ms=300000`,
   `max_ping_strikes=2`). Downstream clients set 330s keepalive and 100 MiB max

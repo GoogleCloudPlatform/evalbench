@@ -124,8 +124,18 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         )
 
     def test_runs_a_case_and_emits_a_parseable_payload(self):
-        case_dir = self._case_dir(
-            {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1})
+        case_dir = self._case_dir({
+            "id": "cuj_01",
+            "starting_prompt": "hello",
+            "max_turns": 1,
+            "expected_trajectory": ["secret__tool"],
+            "binary_rubric": ["secret criterion"],
+        })
+        with open(os.path.join(case_dir, "scenario.json"), encoding="utf-8") as f:
+            mounted_scenario = json.load(f)
+        self.assertNotIn("expected_trajectory", mounted_scenario)
+        self.assertNotIn("binary_rubric", mounted_scenario)
+
         proc = self._run(case_dir)
 
         payload = extract_result_payload(proc.stdout)
@@ -138,7 +148,8 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(payload["case_id"], "cuj_01")
         self.assertEqual(len(payload["agent_results"]), 1)
         self.assertEqual(payload["agent_results"][0]["eval_id"], "cuj_01")
-        self.assertTrue(payload["scoring_results"])
+        # Server-side scorers (`turn_count`, `agent_steps`) stay off the pod.
+        self.assertEqual(payload["scoring_results"], [])
         self.assertIn("agent_version", payload)
 
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
@@ -163,8 +174,9 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
     def test_a_case_that_produces_no_row_is_reported_as_failed(self):
         # The evaluator swallows an exception raised while running the
         # scenario and returns no row. Exiting 0 with no error made the case
-        # count as a success and vanish from the run.
-        config = dict(self.config, scorers={"goal_completion": {}})
+        # count as a success and vanish from the run. Use a pod-local scorer
+        # (`skills_best_practices` without `skills_dir`) so it runs in-pod.
+        config = dict(self.config, scorers={"skills_best_practices": {}})
         case_dir = self._case_dir(
             {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
             config=config)
