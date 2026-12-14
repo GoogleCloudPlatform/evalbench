@@ -155,6 +155,8 @@ The `reporting` section specifies how and where the evaluation results will be r
 ---
 > bigquery project_id: You can globally set your GCP project_id using the environment variables `EVAL_GCP_PROJECT_ID` or identify it separately.
 
+> `ignore_reporting_errors` (top-level run config key, optional, defaults to `false`): By default, `EvalService` (`Eval`, `Interact`, and `AgentInteract`) isolates reporter and per-table write failures so healthy tables and reporters still flush, then fails the RPC if any reporter errored. Set `ignore_reporting_errors: true` to opt into best-effort `OK` responses containing `summary["reporting_errors"]` (for `Eval`, also requires `summary_in_response: true`).
+
 ### BigQuery streaming notes
 
 - **Tables and quota:** `bigquery` appends rows to `configs`, `results`, `scores`, `summary`, and (for multi-trial agent runs) `run_stats` using streaming inserts (`tabledata.insertAll`) rather than batch load jobs, avoiding BigQuery's 1,500 load-jobs-per-table daily limit. Note that streaming inserts are billed per GB ingested and require `bigquery.tables.updateData` (plus `bigquery.datasets.create`, `bigquery.tables.create`, and `bigquery.tables.update` when auto-creating or evolving tables).
