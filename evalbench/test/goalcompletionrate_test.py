@@ -501,6 +501,51 @@ class TestGoalCompletionTrials(unittest.TestCase):
         self.assertTrue(second[1].startswith("1/2 sub-goals met."))
         self.assertIn("[UNMET] The agent validates state. — r", second[1])
 
+    def test_concurrent_calls_for_the_same_plan_share_the_first_list(self):
+        barrier = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        grade_prompts = []
+
+        def fake_generate(prompt):
+            if "Conversation History" not in prompt:
+                # Hold both threads so both miss the cache and call the judge.
+                idx = barrier.wait()
+                return json.dumps(self.sub_goals([f"goal-{idx}"]))
+            with lock:
+                grade_prompts.append(prompt)
+            return json.dumps(self.verdicts(True))
+
+        self.judge.generate.side_effect = fake_generate
+        errors = []
+
+        def run():
+            try:
+                self.score(trial=0)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual([], errors)
+
+        # Trial 1 must also grade against the same winning list.
+        self.score(trial=1)
+
+        stored = goalcompletionrate._PLAN_SUB_GOALS[
+            ("job-1", "fake_config", PLAN)]
+        self.assertIn(stored, [["goal-0"], ["goal-1"]])
+        winner = stored[0]
+        loser = "goal-1" if winner == "goal-0" else "goal-0"
+        self.assertEqual(3, len(grade_prompts))
+        for prompt in grade_prompts:
+            self.assertIn(f"1. {winner}", prompt)
+            self.assertNotIn(f"1. {loser}", prompt)
+
     def test_both_prompts_have_the_same_rule_for_sub_goals(self):
         self.assertIn("Do not merge two outcomes.", SUB_GOALS_RULE)
         self.assertIn(SUB_GOALS_RULE, build_sub_goals_prompt(PLAN))

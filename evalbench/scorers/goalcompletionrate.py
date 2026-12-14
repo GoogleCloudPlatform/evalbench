@@ -22,7 +22,7 @@ import threading
 # The sub-goals that the judge made from a plan, for multi-trial runs. The key
 # is the job id, the model config of the judge, and the plan. Above the limit,
 # the oldest entry is dropped, so a process that runs many jobs, such as the
-# eval server, does not keep all. The lock is for jobs that run at the same
+# eval server, does not keep all. The lock is for threads that run at the same
 # time.
 _PLAN_SUB_GOALS: dict[tuple, list[str]] = {}
 _PLAN_SUB_GOALS_LOCK = threading.Lock()
@@ -196,7 +196,7 @@ class GoalCompletionRate(comparator.Comparator):
             "goal_completion sub-goals for all trials of the plan %r: %s",
             conversation_plan, sub_goals)
         with _PLAN_SUB_GOALS_LOCK:
-            _PLAN_SUB_GOALS[key] = sub_goals
+            sub_goals = _PLAN_SUB_GOALS.setdefault(key, sub_goals)
             if len(_PLAN_SUB_GOALS) > _MAX_PLAN_SUB_GOALS:
                 del _PLAN_SUB_GOALS[next(iter(_PLAN_SUB_GOALS))]
         return sub_goals
