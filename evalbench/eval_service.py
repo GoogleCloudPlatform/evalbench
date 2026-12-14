@@ -273,6 +273,11 @@ async def _run_tear_down_script_off_loop(
     session_dir: Optional[str],
     timeout_seconds: float,
 ) -> None:
+    """Runs tear_down_script on the evaluation thread pool."""
+    # A run without the script has no work for the pool. A containerized run
+    # then uses no thread of the in-process pool.
+    if not config or not config.get("tear_down_script"):
+        return
     ctx = contextvars.copy_context()
     await get_eval_executor().run(ctx.run, functools.partial(
         _run_tear_down_script, config, session_dir,
