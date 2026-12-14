@@ -5,10 +5,11 @@ Invoked by the container backend as::
     python /evalbench/evalbench/container/case_runner.py --case_dir=/etc/evalbench-case
 
 Reads the `EvalCaseSpec` mounted at `--case_dir`, runs the scenario through the
-normal `AgentEvaluator` (so generation, the simulated user, and scoring behave
-exactly as they do in-process), and writes the result to stdout wrapped in
-sentinels the orchestrator greps for. Everything else -- harness logs, agent
-chatter -- goes to stderr so the payload stays clean.
+normal `AgentEvaluator` (running generation, the simulated user, and any
+sandbox-filesystem scorers kept in the trimmed spec; answer-key scorers run on
+the eval server), and writes the result to stdout wrapped in sentinels the
+orchestrator parses. Everything else -- harness logs, agent chatter -- goes to
+stderr so the payload stays clean.
 """
 
 import argparse
@@ -340,8 +341,10 @@ def main(argv: list[str]) -> int:
         return 1
 
     _emit(payload)
-    # Surface the failure in the Job status too, while still having emitted the
-    # payload so the orchestrator can report *why* it failed.
+    # Exit non-zero on errors so Kubernetes marks the Job Failed (triggering
+    # failed-job retention). `KubernetesJobBackend` ignores `RESULT_BEGIN`
+    # payloads from failed Jobs and reports diagnostics from stderr/pod logs;
+    # the emitted payload remains available for direct CLI/unit-test runs.
     return 1 if payload.get("error") else 0
 
 
