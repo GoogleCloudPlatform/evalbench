@@ -1,5 +1,5 @@
 from . import mcp_client
-from .agent_cli import AgentCliGenerator
+from .agent_cli import AgentCliGenerator, write_owner_only_file
 from .tool_naming import canonical_tool_name
 import subprocess
 import os
@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import shutil
-import sys
 import threading
 import time
 from typing import Optional, Union, Dict, List
@@ -78,7 +77,7 @@ class CodexCliGenerator(AgentCliGenerator):
 
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
-        if sys.argv[0].endswith("eval_server.py"):
+        if self._is_shared_sandbox():
             session_id = querygenerator_config.get("session_id")
             if not session_id:
                 ctx_id = rpc_id_var.get()
@@ -252,14 +251,11 @@ class CodexCliGenerator(AgentCliGenerator):
         """
         auth_path = os.path.join(self.codex_config_dir, "auth.json")
         payload = {"auth_mode": "apikey", "OPENAI_API_KEY": api_key}
-        with open(auth_path, "w") as f:
-            json.dump(payload, f)
-        try:
-            os.chmod(auth_path, 0o600)
-        except OSError as e:
-            logging.warning(
-                f"Failed to set permissions on {auth_path} to 0o600: {e}"
-            )
+        write_owner_only_file(
+            auth_path,
+            json.dumps(payload),
+            base_dir=self.fake_home,
+        )
 
     def _setup(self):
         """Performs initial setup for Codex CLI.
