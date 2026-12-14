@@ -6,6 +6,23 @@ contract — cite it when reporting a violation.
 Background: `AGENTS.md` (architecture overview, lifecycle diagrams, config
 schemas) and `docs/architecture.md` (external dependency graph).
 
+## Contents
+
+- [Layering](#layering)
+- [Scorers](#scorers)
+- [Generators](#generators)
+- [Per-case container runner](#per-case-container-runner-evalbenchcontainer)
+- [Multi-trial execution & run stats](#multi-trial-execution--run-stats)
+- [Work items and concurrency](#work-items-and-concurrency)
+- [Security & isolation contracts](#security--isolation-contracts)
+- [Imports and packaging](#imports-and-packaging)
+- [Configuration](#configuration)
+- [Datasets](#datasets)
+- [Reporting](#reporting)
+- [Viewer](#viewer)
+- [Dependencies](#dependencies)
+- [Docs](#docs)
+
 ## Layering
 
 The pipeline is `Orchestrator → Evaluator → Work items → Generator/Scorer → Reporting`.
@@ -59,6 +76,40 @@ internals; a work item that talks to reporting directly.
 - Workflow-specific scoring should use the existing `python_scorer` rather than
   adding a scorer to the framework — see `docs/scorers.md#custom-scorers`. A new
   first-class scorer needs a general-purpose justification.
+- **LLM judge decoding and schemas (#508, #626, #701).**
+  - Prefer `generate_json` (`response_schema`, `temperature=0`, as in
+    `scorers/goalcompletionrate.py`) over `GeminiGenerator.generate()`, which
+    runs `sanitize_sql`. Do not hardcode `max_output_tokens=65536` because older
+    models reject it (`#626`).
+  - Place `"reasoning"` before the verdict field (such as `"met"`) in judge JSON
+    schemas so reasoning precedes the decision (`#626`).
+  - Raise `RuntimeError` (writing `comparison_error` and marking the trial
+    unscored) on empty or malformed judge replies instead of returning `0`
+    (`#508`, `#626`, `#701`).
+- **Judge prompt fidelity and batching (#508, #626, #685, #766).**
+  - When `include_tool_calls=True`, instruct the judge to verify actual tool
+    calls and outputs instead of trusting agent self-reports. Failed tool calls
+    must not count as success.
+  - Pass `starting_prompt` when conversation plans reference it, include skills
+    alongside MCP tools, provide examples for generic shell tools, and require
+    verifiable reachability so criteria cannot game coverage.
+  - Watch for whole-dataset judge prompts emitting per-item tags that hit max
+    output token limits on large datasets (`#508`).
+- **Scorer caching, aliases, fan-out, and metric continuity (#533, #568, #712, #713, #716, #766).**
+  - In-process caches do not span per-case container pods. Gate in-process
+    optimizations explicitly so containerized runs and `num_trials: 1` runs do
+    not make wasted extra judge calls (`#766`). Cache keys must include
+    `self.model_config`, a non-empty `job_id`, and hashable values (for example
+    `str(conversation_plan)`, since plans can be lists).
+  - Named aliases (`NamedScorer`) wrapping fan-out scorers (such as
+    `binary_rubric_scorer`) must preserve per-criterion rows rather than
+    collapsing them (`#533`).
+  - Keep `reporting/runstats.py`, `reporting/analyzer.py`, and `viewer/` aligned
+    on nested scorer configs, partial credit, qualitative-only scorers
+    (`behavioral_metrics`, `parameter_analysis`), and `delegated: true` caveats
+    (`#626`, `#712`, `#713`, `#716`).
+  - Flag denominator or metric-key renames that break historical BigQuery
+    queries or viewer trend continuity (`#568`).
 
 ## Generators
 
@@ -84,12 +135,42 @@ internals; a work item that talks to reporting directly.
     `version`, `model_api_error`).
   - Use `_setup_gcloud_credentials` (or preserve its contract): in shared
     sandboxes (`eval_server.py`), never copy host ADC credential files onto the
-    shared `/tmp_sessions` volume.
+    shared `/tmp_sessions` volume (#724), while still honoring explicit
+    `GOOGLE_APPLICATION_CREDENTIALS` and Workload Identity / metadata fallback
+    (#630, #703).
+  - For Google Managed MCP endpoints (`authProviderType: google_credentials`):
+    preserve ADC-only bearer tokens (no OAuth DCR), per-connection/per-turn
+    refresh (`headersHelper` in `claude_code.py`, `EVALBENCH_GCLOUD_MCP_TOKEN`
+    in `codex_cli.py`, #485), `X-Goog-User-Project` headers, validated
+    `oauth.scopes` forwarding (`mcp_client.extract_mcp_oauth_scopes`, #647) with
+    the `oauth` block stripped for Claude Code/Codex, and verbatim `httpUrl`
+    paths (never append `/mcp`, #583).
   - Override `model_api_error` for quota/server errors so infrastructure errors
-    mark the trial unscored rather than polluting pass rates.
-  - Run inside the sandboxed home (`.venv/fake_home*` locally,
-    `/tmp_sessions/<session_id>/fake_home` on `eval_server.py`) — never the real
-    `$HOME`.
+    mark the trial unscored rather than polluting pass rates (#702). Keep
+    infra-error regexes specific to model API error formats (not tool errors,
+    retry logs, `"limit of 500"`, or content-filter stops), and reset API error
+    flags if a run recovers (`#702`).
+  - Handle CLI exit codes accurately (#577): non-zero exit codes do not always
+    mean timeout or failure (`agy_cli` can return valid output with a non-zero
+    exit), while Gemini timeout exit `124` must still preserve partial NDJSON
+    trajectories instead of losing them to `JSONDecodeError`.
+  - Parse shared config blocks (`oauth.scopes`, `session_id` resume,
+    `skills_dir`) with one shared helper across all four harnesses, including
+    AGY's plugin skills path `.gemini/config/plugins/<plugin>/skills/`
+    (`#617`, `#631`, `#647`).
+  - Protect shared files rewritten per turn across `agent_runners` threads
+    (such as `mcp_config.json`) with a `threading.Lock`, temp file, and atomic
+    `os.replace`, and cache tokens to avoid spawning a subprocess per turn
+    (`#707`).
+  - Reject silent fallbacks that hide broken configs: `git clone --branch <sha>`
+    falling back to the default branch (`#568`), `--scopes` falling back to
+    unscoped ADC on token refresh (`#707`), or partial `skills:` misses
+    shrinking denominators silently (`#568`). Raise `ValueError` instead of
+    `assert` for runtime config checks (`#647`).
+  - Run inside the sandboxed home (`.venv/fake_home*` reused across local runs,
+    `/tmp_sessions/<session_id>/fake_home` per session on `eval_server.py`) —
+    never the real `$HOME`. Keep `agy_cli` auto-update disabled and update-once
+    version locking intact for local runs (#666).
   - Install MCP servers / extensions / skills **idempotently**; a re-run must
     not duplicate or fail.
   - Emit tool names in canonical `<server>__<tool>` form via
@@ -98,7 +179,8 @@ internals; a work item that talks to reporting directly.
     belongs in the adapter, not the scorer.
   - Pass `--` before untrusted prompts/arguments in subprocess argv when the
     target CLI supports option parsing, so prompt text starting with `-` cannot
-    inject flags.
+    inject flags. When `--` is not supported, reject flag-like arguments
+    starting with `-` (`#699`).
   - Have a per-harness doc: `docs/{gemini,claude_code,codex,agy}_cli_agent_testing.md`.
 
 ## Per-case container runner (`evalbench/container/`)
@@ -110,9 +192,24 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
 - **Lazy `kubernetes` import.** `kubernetes>=36.0.3,<37` is imported lazily in
   `container/k8s_backend.py` so non-containerized runs never load it. Do not add
   a top-level `import kubernetes` in hot startup modules.
-- **Dedicated RBAC-free KSA.** Case pods run untrusted agent output and must use
-  `DEFAULT_SERVICE_ACCOUNT` (`evalbench-case-ksa`) with no Kubernetes RBAC —
-  never the dispatcher's `evalbench-ksa`.
+- **Server-owned cluster settings & kill switch (#763, #771).** Remote run
+  configs may set only `containerization: true|false` (or `{enabled: ...}`);
+  `reject_server_owned_settings()` in `container/config.py` blocks client
+  overrides of worker pools, concurrency, resources, images, namespaces, or
+  service accounts. Cluster pools come from `EVALBENCH_WORKER_POOLS` and
+  `EVALBENCH_MAX_CONCURRENT_PER_POOL`. Respect the server kill switch
+  `EVALBENCH_CONTAINERIZATION_ENABLED`: falsy values fall back to in-process
+  `AgentEvaluator` on CPU-bounded `get_eval_executor()`, and unrecognized values
+  raise `ValueError`.
+- **Dedicated RBAC-free KSA & worker pool isolation (#761).** Case pods run
+  untrusted agent output and must use `DEFAULT_SERVICE_ACCOUNT`
+  (`evalbench-case-ksa`, `automountServiceAccountToken: false`, zero K8s RBAC in
+  `evalbench_service/k8s/worker_rbac.yaml`) — never the dispatcher's
+  `evalbench-ksa`. Keep node selection pinned to `evalbench.io/worker-pool` +
+  taint `evalbench.io/dedicated=eval-worker:NoSchedule`.
+- **Local kubeconfig guard (#752).** Local CLI runs must refuse to submit
+  Kubernetes Jobs via local kubeconfig unless `EVALBENCH_ALLOW_LOCAL_KUBECONFIG=1`
+  is explicitly set, and must never sweep Jobs belonging to other runs.
 - **No secrets in plaintext Job `env:`.** Job specs are readable by anyone with
   `get jobs` in the namespace. `DEFAULT_INHERITED_ENV` carries only non-secret
   config (`EVAL_GCP_PROJECT_ID`, etc.); credentials must go through `secrets:`
@@ -131,11 +228,21 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
   `TrialSnapshot` saves and restores `fake_home` (skipping `HOME_SKIP =
   {".npm", ".cache", ".local"}`) and scenario `work_dir`s between trials using
   `0700` `tempfile.mkdtemp` next to `fake_home`. New per-trial state or caches
-  must not leak across trials or leave credential copies behind on error.
-- **Unscored infrastructure errors.** Model API quota/server errors and
-  simulated-user errors mark a trial unscored so they are excluded from
-  pass-rate denominators (`reporting/analyzer.py`, `reporting/runstats.py`).
-  Do not silently coerce infrastructure failures into `0` scores.
+  must not leak across trials or leave credential copies behind on error. If
+  `TrialSnapshot.restore` fails partway, keep the backup snapshot and log its
+  path instead of deleting the only copy (`#709`). Scope snapshot cleanup (for
+  example by PID) or document limits so concurrent local runs do not delete
+  another live job's snapshot (`#709`).
+- **Startup validation regardless of top-level flags (#700, #709).** Validate
+  scenario `num_trials` and `pass_threshold` even when run-level
+  `num_trials == 1`, and support both string and dict (`prompts_file`) forms of
+  `dataset_config`.
+- **Unscored infrastructure errors and incomplete runs.** Model API quota/server
+  errors and simulated-user errors mark a trial unscored so they are excluded
+  from pass-rate denominators (`reporting/analyzer.py`, `reporting/runstats.py`).
+  Do not silently coerce infrastructure failures into `0` scores. An early stop
+  or reset failure (`incomplete_reason`) must not exit `0` or write `status=PASS`
+  in `run_stats.csv` with missing trials (`#709`, `#713`).
 - **Run stats reporting.** Multi-trial agent runs produce per-scenario stats in
   `run_stats.csv` (`CsvReporter`), suite stats in `summary.csv`, and BigQuery
   run stats rows (`reporting/runstats.py`, `reporting/bqstore.py`). Changes to
@@ -145,11 +252,20 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
 ## Work items and concurrency
 
 **Base class:** `work/work.py` — `Work`, with `run(work_config)`.
-**Runner:** `mp/mprunner.py` — a `ThreadPoolExecutor`, sized by `runners:` in
-the run config (default 10 agent runners).
+**Runners:** `mp/mprunner.py` (`ThreadPoolExecutor`, sized by `runners:` in the
+run config, default 10 agent runners) and `util/eval_executor.py` (dedicated
+server RPC pools: CPU-bounded `get_eval_executor()` vs. 512-thread
+`get_container_eval_executor()`, #682).
 
 Despite the `mp` name these are **threads sharing one address space**, which
 makes shared mutable state the dominant risk:
+
+- Never run blocking evals or long scripts directly on `eval_server.py`'s
+  single asyncio event loop or default executor (blocks `/healthz` heartbeats
+  and can deadlock `Interact` queue polling, #682).
+- `GrpcProxyModel` must route strictly to its server-assigned owning session ID
+  (never read `session_id` from client model config and never fall back to
+  another active session, #736).
 
 - No mutable module-level state, no writing to shared dicts without a lock. The
   reference pattern is `get_generator` in `generators/models/__init__.py`:
@@ -171,24 +287,62 @@ makes shared mutable state the dominant risk:
   primitive representation instead of widening the allowlist.
 - Reviewing a concurrency change: ask whether it still behaves with
   `agent_runners: 1` **and** with the default 10.
+- **Daemon loop resilience (`util/sessionmgr.py:reap_expired`, #708).** Catch
+  `OSError` per session, prune disk files before deleting session metadata so
+  failed prunes retry on the next pass, and log at `WARNING` rather than
+  `ERROR` with a traceback (the release gate rolls back on startup `ERROR`
+  logs).
 
 ## Security & isolation contracts
 
 Every multi-turn execution runs in a sandboxed home directory to keep the
 developer's machine clean and isolate concurrent server sessions:
 
-- **Path & symlink containment.** Validate session IDs and resource paths via
-  `util/sessionmgr.py` (`validate_session_id`, `safe_resource_path`). Skip
-  symlinks and special files when zipping/uploading artifacts
-  (`reporting/gcs_artifact.py`), keep dataset filenames contained, and unlink
-  symlinked session entries instead of recursively walking them.
-- **Credentials & file permissions.** Write credential files with `0o600` and
-  `O_NOFOLLOW` where applicable; prefer Workload Identity over static service
-  account keys; never copy host ADC files into shared `/tmp_sessions`.
-- **Network & binding safety.** Verify TLS certificates on downloads (never
-  disable SSL verification); apply SSRF checks to HTTP redirect targets as well
-  as initial URLs; bind loopback (`127.0.0.1`) under `--localhost` via
-  `util/bindhost.py`.
+- **Path, symlink, and FIFO containment (#657, #732, #762, #764).** Validate
+  session IDs and resource paths via `util/sessionmgr.py`
+  (`validate_session_id`, `safe_resource_path`). Validate all uploaded resource
+  paths and detect file-vs-directory conflicts (`a` and `a/b`) before writing
+  any file (`_check_path_conflicts`) so clients receive `INVALID_ARGUMENT`
+  instead of partial writes and `UNKNOWN` (`#657`). Containment helpers
+  (`util/safepath.py:contained_path`) must return the normalized `real_path` —
+  returning unnormalized `os.path.join(base, name)` lets
+  `sub/../../outside/../base/a.txt` create `outside` via `os.makedirs`
+  (`#732`). Always audit sibling entry points before the patched site (for
+  example `db_manager.py:_get_setup_values` before `SQLiteDB`, `#732`). Skip
+  symlinks, hardlinks, and special files when zipping or uploading artifacts
+  (`reporting/gcs_artifact.py`, `#764`), reject symlinks/FIFOs when reading
+  `SKILL.md` (`scorers/skillsbestpractices.py`, `#762`), and unlink symlinked
+  session entries instead of walking them.
+- **Explicit server-mode enforcement — never `sys.argv[0]` alone (#733, #734).**
+  Do not gate security checks on `sys.argv[0].endswith("eval_server.py")`: it
+  fails on empty `sys.argv`, fails open under wrappers or
+  `container/case_runner.py`, and over-matches `my_eval_server.py`. Pass
+  explicit parameters, startup flags, or `ContextVar`s, enforce them in both
+  `EvalServicer` and `case_runner.py` (and `ContainerAgentEvaluator`), and check
+  `DEFAULT_INHERITED_ENV` when server env vars must reach case pods. On the eval
+  server, dataset `${VAR}` expansion stays restricted to
+  `EVALBENCH_DATASET_ENV_VARS`, while local CLI `${VAR}` / `!ENV` expansion
+  remains intact (`#733`).
+- **Custom class loading allowlists (`util/class_loader.py`, #734).** Any
+  dynamic class allowlist must fail closed by default (empty allowlist) and
+  check `inspect.isclass(loaded)` so permitted modules expose only classes, not
+  module-level functions. Do not swallow `PermissionError` in DB orchestrators.
+- **Credentials, file permissions, and secret redaction (#731, #735).** Write
+  credential files with `0o600` and `O_NOFOLLOW` where applicable. Prefer
+  Workload Identity over static service account keys, and never copy host ADC
+  files into shared `/tmp_sessions`. Check `util/config.py:redact_secrets` edge
+  cases: acronym camelCase (`DBPassword`, `JWTToken`, `SSHKey`), value suffixes
+  (`api_key_value`, `private_key_pem`), URL passwords containing `@`, and logged
+  MCP server headers on warning or error paths.
+- **Network, SSRF, binding, and release attestations (#644, #722, #739, #740).**
+  Verify TLS certificates on downloads (never disable SSL verification). Apply
+  SSRF checks to both initial URLs and HTTP redirects, block RFC 6598
+  `100.64.0.0/10`, `not ip.is_global`, `ip.is_unspecified`, and unwrapped
+  `ip.ipv4_mapped`, connect to the validated IP to prevent DNS rebinding, and
+  keep `*.sandbox.googleapis.com` allowlists narrowly scoped (`#644`, `#740`).
+  Bind loopback (`127.0.0.1`) under `--localhost` via `util/bindhost.py`.
+  Document release attestation checks with `--signer-workflow` and
+  `--source-ref` (`#739`).
 - **Viewer safety (`viewer/`).** Keep Mesop debug mode disabled in production,
   escape run data rendered in trend charts/HTML, restrict model configs and run
   directories to trusted roots, and bound prompt sizes in AI comparison calls.
@@ -247,10 +401,49 @@ developer's machine clean and isolate concurrent server sessions:
 
 - A scorer's output reaches CSV and BigQuery through the standard score path in
   `reporting/report.py` / `csv.py` / `bqstore.py`. Don't add bespoke columns.
-- BigQuery writes are append-only against an existing schema; a new field is a
-  schema migration, not a code detail. Flag it.
-- `reporting/gcs_artifact.py` handles artifact upload — check for leaked
-  absolute local paths and skipped symlinks/special files.
+- **Reporting errors must not silently return `OK` (#729, #753).** Isolate
+  reporters so healthy reporters and temp-file cleanup still finish in
+  `finally`, then surface reporting failures unless a caller explicitly opts
+  out. Reject invalid non-dict `reporting:` configs instead of disabling
+  reporting silently.
+- **BigQuery streaming, schema, and column safety (`reporting/bqstore.py`, #716, #729, #758).**
+  - BigQuery writes default to streaming inserts (`tabledata.insertAll`, `#729`)
+    instead of per-eval load jobs (1,500 load jobs/table/day quota) and are
+    append-only against an existing schema. Treat any new field as a schema
+    migration, not a code detail, and flag it.
+  - Column names must start with a letter or `_` (`_column_name` prefixes `_`
+    for digit-first names), and sanitization must watch for case-insensitive or
+    punctuation collisions (`my-scorer` vs. `my.scorer` vs. `MyScorer`, `#716`).
+  - Recurse into `RECORD`/`STRUCT` subfields during JSON coercion, pass
+    per-request timeouts (`_STREAMING_REQUEST_TIMEOUT_SECONDS`), stay within
+    BigQuery's 50,000-row and 10 MB wire limits
+    (`_MAX_STREAMING_REQUEST_BYTES`), and account for streaming-buffer lag (and
+    `bigquery.jobs.create` IAM requirements for any load write mode, `#758`).
+- `reporting/gcs_artifact.py` handles artifact upload (shared by `GcsReporter`
+  and in-pod `case_runner.py`, #757, #764) — check for leaked absolute local
+  paths, validated blob names, and skipped symlinks, hardlinks, and special
+  files.
+
+## Viewer
+
+- **Preserve string ID dtypes in pandas (#741, #744).** Pass `dtype=str` on ID
+  columns (`prompt_id`, `eval_id`, `scenario_id`, `id`) so pandas does not strip
+  leading zeros or coerce IDs to floats (`"101.0"` vs. `"101"`) when `NaN` is
+  present.
+- **Bound GCS FUSE I/O, memory, and concurrent AI calls (#741, #744).** Use
+  `nrows=0` plus `usecols` and `(path, mtime)` caching on large CSVs
+  (`evals.csv`), bound CSV memory usage, and deduplicate concurrent AI
+  comparison calls.
+- **Keep metric aggregation consistent across reporting and viewer (#674).**
+  `reporting/analyzer.py`, `viewer/dashboard.py`, and
+  `viewer/precompute_trends.py` must handle `NaN` consistently (for example
+  `pd.to_numeric(..., errors="coerce").fillna(0).mean()` rather than `mean()`
+  silently skipping `NaN`).
+- **In-flight runs and raw judge log fallbacks (#531, #744).**
+  `viewer/precompute_dataset_quality.py` must not mark in-flight run directories
+  that lack `scores.csv` as permanently processed (`#531`). When structured
+  judge markers (`[MET]`/`[UNMET]`) are absent, fall back to showing truncated
+  raw judge logs instead of blank output (`#744`).
 
 ## Dependencies
 

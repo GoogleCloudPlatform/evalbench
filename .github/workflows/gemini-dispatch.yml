@@ -18,8 +18,9 @@
 #   1. Automatic review on same-repo, non-draft, human-authored PRs
 #      (`opened`, `ready_for_review`). Excludes forks and bots.
 #   2. Manual label trigger (`gemini-review`) on same-repo PRs (`pull_request`).
-#   3. Manual comment trigger (`@gemini-cli /review [optional focus]`) on any
-#      PR (including fork PRs) from an OWNER, MEMBER, or COLLABORATOR.
+#   3. Manual comment trigger (`@agy /review [optional focus]` or
+#      `@gemini-cli /review [optional focus]`) on any PR (including fork PRs)
+#      from an OWNER, MEMBER, or COLLABORATOR.
 
 name: 'Gemini Review Dispatch'
 
@@ -27,8 +28,9 @@ on:
   pull_request:
     types: ['opened', 'ready_for_review', 'labeled']
 
-  # Gated below to PR comments starting with `@gemini-cli /review` from an
-  # OWNER, MEMBER, or COLLABORATOR (works for both same-repo and fork PRs).
+  # Gated below to PR comments starting with `@agy /review` or
+  # `@gemini-cli /review` from an OWNER, MEMBER, or COLLABORATOR (works for
+  # both same-repo and fork PRs).
   issue_comment:
     types: ['created']
 
@@ -59,12 +61,17 @@ jobs:
         github.event.label.name == 'gemini-review'
       ) || (
         (
-          github.event_name == 'pull_request_review_comment' ||
-          github.event_name == 'pull_request_review' ||
+          (
+            (github.event_name == 'pull_request_review_comment' || github.event_name == 'pull_request_review') &&
+            github.event.pull_request.head.repo.full_name == github.repository
+          ) ||
           (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
         ) &&
         github.event.sender.type == 'User' &&
-        startsWith(github.event.comment.body || github.event.review.body || '', '@gemini-cli /review') &&
+        (
+          startsWith(github.event.comment.body || github.event.review.body || '', '@gemini-cli /review') ||
+          startsWith(github.event.comment.body || github.event.review.body || '', '@agy /review')
+        ) &&
         contains(
           fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
           github.event.comment.author_association || github.event.review.author_association
@@ -111,7 +118,7 @@ jobs:
               core.setOutput('automatic', 'false');
               core.setOutput('additional_context', '');
             } else {
-              const match = request.match(/^@gemini-cli\s+\/review(?:\s+([\s\S]*))?$/);
+              const match = request.match(/^@(?:gemini-cli|agy)\s+\/review(?:\s+([\s\S]*))?$/);
               if (match) {
                 core.setOutput('command', 'review');
                 core.setOutput('automatic', 'false');
@@ -135,7 +142,7 @@ jobs:
           RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
         run: |-
           if [[ "${AUTOMATIC}" == "true" ]]; then
-            MESSAGE="🤖 Hi @${ACTOR}, I'm running an automatic EvalBench review of this pull request. You can track progress [in the logs](${RUN_URL}). To request another review later, add the \`gemini-review\` label or comment \`@gemini-cli /review\`."
+            MESSAGE="🤖 Hi @${ACTOR}, I'm running an automatic EvalBench review of this pull request. You can track progress [in the logs](${RUN_URL}). To request another review later, add the \`gemini-review\` label or comment \`@agy /review\` (or \`@gemini-cli /review\`)."
           else
             MESSAGE="🤖 Hi @${ACTOR}, I've received your EvalBench review request and I'm working on it now! You can track progress [in the logs](${RUN_URL})."
           fi

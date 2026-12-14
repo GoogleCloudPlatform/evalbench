@@ -201,7 +201,7 @@ The model config defines the Gemini CLI version, environment, and the tool setup
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `gemini_cli_version` | Yes | NPM package specifier for Gemini CLI (e.g., `@google/gemini-cli@0.25.1`) |
+| `gemini_cli_version` | Yes | NPM package specifier for Gemini CLI (e.g., `@google/gemini-cli@0.73.0`) |
 | `generator` | Yes | Must be `gemini_cli` |
 | `env` | Optional | Environment variables passed to the CLI process |
 | `setup` | Optional | Tool setup block containing `mcp_servers`, `extensions`, `skills`, or `fake_mcp_servers` |
@@ -324,12 +324,13 @@ setup:
 
 ```yaml
 # datasets/model_configs/gemini_cli_model.yaml
-gemini_cli_version: "@google/gemini-cli@0.25.1"
+gemini_cli_version: "@google/gemini-cli@0.73.0"
 generator: gemini_cli
 env:
   GOOGLE_CLOUD_PROJECT: "my-project"
   GOOGLE_CLOUD_LOCATION: "us-central1"
   GOOGLE_GENAI_USE_VERTEXAI: "true"
+  GEMINI_MODEL: "gemini-2.5-flash"
 setup:
   mcp_servers:
     "cloud-sql":
@@ -374,7 +375,7 @@ setup:
 
 ```yaml
 # Model config with extensions
-gemini_cli_version: "@google/gemini-cli@0.25.1"
+gemini_cli_version: "@google/gemini-cli@0.73.0"
 generator: gemini_cli
 env:
   GOOGLE_CLOUD_PROJECT: "my-project"
@@ -456,7 +457,7 @@ setup:
 
 ```yaml
 # datasets/model_configs/gemini_cli_skills_model.yaml
-gemini_cli_version: "@google/gemini-cli@0.31.0"
+gemini_cli_version: "@google/gemini-cli@0.73.0"
 generator: gemini_cli
 env:
   GOOGLE_CLOUD_PROJECT: "my-project"
@@ -541,12 +542,13 @@ fake_mcp_tools:
 
 ```yaml
 # datasets/model_configs/gemini_cli_fake_model.yaml
-gemini_cli_version: "@google/gemini-cli@0.25.1"
+gemini_cli_version: "@google/gemini-cli@0.73.0"
 generator: gemini_cli
 env:
   GOOGLE_CLOUD_PROJECT: "astana-evaluation"
   GOOGLE_CLOUD_LOCATION: "us-central1"
   GOOGLE_GENAI_USE_VERTEXAI: "true"
+  GEMINI_MODEL: "gemini-2.5-flash"
 setup:
   fake_mcp_servers:
     "cloud-sql":
@@ -711,12 +713,13 @@ reporting:
 
 1. **Create model config** (`model_configs/gemini_cli_model.yaml`):
    ```yaml
-   gemini_cli_version: "@google/gemini-cli@0.25.1"
+   gemini_cli_version: "@google/gemini-cli@0.73.0"
    generator: gemini_cli
    env:
      GOOGLE_CLOUD_PROJECT: "my-project"
      GOOGLE_CLOUD_LOCATION: "us-central1"
      GOOGLE_GENAI_USE_VERTEXAI: "true"
+     GEMINI_MODEL: "gemini-2.5-flash"
    setup:
      mcp_servers:
        "cloud-sql":
@@ -775,7 +778,7 @@ reporting:
 
 1. **Create model config** (`model_configs/gemini_cli_skills_model.yaml`):
    ```yaml
-   gemini_cli_version: "@google/gemini-cli@0.31.0"
+   gemini_cli_version: "@google/gemini-cli@0.73.0"
    generator: gemini_cli
    env:
      GOOGLE_CLOUD_PROJECT: "my-project"

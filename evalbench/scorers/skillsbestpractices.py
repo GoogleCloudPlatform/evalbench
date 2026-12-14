@@ -6,11 +6,13 @@ name compliance, description quality, body completeness, no TODOs,
 and progressive disclosure design.
 """
 from typing import Tuple, Any
+import errno
 import glob
+import json
 import logging
 import os
 import re
-import json
+import stat
 from scorers import comparator
 from generators.models import get_generator
 from .prompt.skillsbestpractices import SKILLS_BEST_PRACTICES_PROMPT
@@ -23,6 +25,15 @@ _SKILL_ROOT_PATTERNS = (
     os.path.join(".gemini", "skills"),
     os.path.join(".gemini", "config", "plugins", "*", "skills"),
     os.path.join(".claude", "plugins", "marketplaces", "*", "skills"),
+)
+
+# Cap SKILL.md reads so a prompt-injected agent cannot force oversized files
+# into memory or the LLM judge prompt. Normal SKILL.md files are a few KiB.
+_MAX_SKILL_MD_BYTES = 256 * 1024
+
+_SYMLINK_SANDBOX_HINT = (
+    "symlink not allowed inside sandbox (set "
+    "scorers.skills_best_practices.skills_dir or copy/install the skill instead)"
 )
 
 
@@ -51,42 +62,236 @@ class SkillsBestPractices(comparator.Comparator):
         # sandbox paths used by the agent generators dynamically during comparison.
         self.skills_dir = config.get("skills_dir") or ""
 
-    def _resolve_skill_roots(self, fake_home: str) -> list:
-        """Lists the skill roots inside the sandbox of the run being scored.
+    @staticmethod
+    def _is_safe_skill_name(skill_name: Any) -> bool:
+        """Returns True if skill_name is a single path component without traversal."""
+        if not isinstance(skill_name, str) or not skill_name or skill_name in (".", ".."):
+            return False
+        bad = {"\x00", "/", "\\", os.sep} | ({os.altsep} if os.altsep else set())
+        return not any(ch in skill_name for ch in bad)
 
-        Only ever looks under `fake_home`, so a run is never scored against
-        another harness's sandbox.
-        """
+    @staticmethod
+    def _is_contained(real_base: str, real_target: str) -> bool:
+        if real_target == real_base:
+            return False
+        try:
+            return os.path.commonpath([real_base, real_target]) == real_base
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _split_sandbox_root(root: str) -> Tuple[str, list[str]]:
+        """Splits a sandbox skill root into (anchor, rel_dirs) anchored at
+        fake_home so every directory beneath fake_home is walked with O_NOFOLLOW."""
+        abs_root = os.path.abspath(root)
+        parts, cur = [], abs_root
+        for _ in range(5):
+            parent, name = os.path.split(cur)
+            if not name or parent == cur:
+                break
+            parts.append(name)
+            cur = parent
+            rev = tuple(reversed(parts))
+            if rev in ((".codex", "skills"), (".gemini", "skills")) or (
+                len(rev) == 5
+                and rev[4] == "skills"
+                and rev[:3] in ((".gemini", "config", "plugins"), (".claude", "plugins", "marketplaces"))
+            ):
+                return cur, list(rev)
+        parent, name = os.path.split(abs_root)
+        return (parent, [name]) if (name and parent != abs_root) else (abs_root, [])
+
+    @classmethod
+    def _lstat_walk_dirs(cls, anchor: str, rel_dirs: list[str]) -> str:
+        """Walks rel_dirs beneath anchor via lstat, raising ELOOP/ENOTDIR on unsafe entries."""
+        cur = os.path.abspath(anchor)
+        for part in rel_dirs:
+            cur = os.path.join(cur, part)
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, "symlink not allowed", cur)
+            if not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.ENOTDIR, "not a directory", cur)
+        return cur
+
+    def _resolve_skill_roots(self, fake_home: str) -> list:
+        """Lists skill roots inside `fake_home`, rejecting roots that traverse
+        symlinks or escape `fake_home`."""
         if self.skills_dir:
             return [self.skills_dir]
-        if not fake_home:
+        if not fake_home or not isinstance(fake_home, str) or not os.path.isdir(fake_home):
             return []
+        real_home = os.path.realpath(fake_home)
         roots = []
         for pattern in _SKILL_ROOT_PATTERNS:
-            roots.extend(
-                sorted(d for d in glob.glob(os.path.join(fake_home, pattern))
-                       if os.path.isdir(d)))
+            for rel_match in sorted(glob.glob(pattern, root_dir=fake_home)):
+                candidate = os.path.join(fake_home, rel_match)
+                try:
+                    leaf = self._lstat_walk_dirs(fake_home, rel_match.split(os.sep))
+                    if self._is_contained(real_home, os.path.realpath(leaf)):
+                        roots.append(candidate)
+                        continue
+                except OSError as exc:
+                    logging.warning(
+                        "Skipping unsafe skill root %r under %r: %s",
+                        candidate,
+                        fake_home,
+                        exc,
+                    )
+                    continue
+                logging.warning("Skipping unsafe skill root %r under %r.", candidate, fake_home)
         return roots
 
-    def _find_skill_md(self, skill_name: str, skills_roots: list) -> str | None:
-        """Resolves the SKILL.md path for a given skill name.
+    def _open_skill_md_fd(self, skills_dir: str, entry_name: str) -> int:
+        """Opens skills_dir/<entry_name>/SKILL.md without following symlinks or
+        blocking on FIFOs, walking directory descriptors from the trust anchor."""
+        # Allow an operator-configured skills_dir itself to be a symlink, while
+        # walking every component beneath fake_home with O_NOFOLLOW in sandbox mode.
+        if self.skills_dir:
+            anchor, rel_dirs = skills_dir, [entry_name]
+        else:
+            anchor, root_dirs = self._split_sandbox_root(skills_dir)
+            rel_dirs = root_dirs + [entry_name]
 
-        Searches each root for a subdirectory whose name matches skill_name,
-        then returns the path to its SKILL.md. Returns None if not found.
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        non_block = getattr(os, "O_NONBLOCK", 0)
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        dir_flag = getattr(os, "O_DIRECTORY", 0)
+        binary_flag = getattr(os, "O_BINARY", 0)
+
+        if os.open in os.supports_dir_fd:
+            cur_fd = os.open(anchor, os.O_RDONLY | dir_flag | non_block | cloexec)
+            try:
+                for part in rel_dirs:
+                    try:
+                        next_fd = os.open(
+                            part, os.O_RDONLY | dir_flag | no_follow | non_block | cloexec, dir_fd=cur_fd,
+                        )
+                    except OSError as e:
+                        # Linux returns ENOTDIR (not ELOOP) for O_DIRECTORY|O_NOFOLLOW on symlinks.
+                        if (
+                            e.errno == errno.ENOTDIR
+                            and os.stat in os.supports_dir_fd
+                            and stat.S_ISLNK(os.stat(part, dir_fd=cur_fd, follow_symlinks=False).st_mode)
+                        ):
+                            raise OSError(errno.ELOOP, "symlink not allowed", part) from e
+                        raise
+                    old_fd, cur_fd = cur_fd, next_fd
+                    os.close(old_fd)
+                fd = os.open(
+                    "SKILL.md", os.O_RDONLY | no_follow | non_block | cloexec | binary_flag, dir_fd=cur_fd,
+                )
+            finally:
+                os.close(cur_fd)
+        else:
+            # Fallback for platforms without dir_fd support (e.g. Windows).
+            target = os.path.join(self._lstat_walk_dirs(anchor, rel_dirs), "SKILL.md")
+            st = os.lstat(target)
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, "symlink not allowed", target)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"not a regular file (mode={st.st_mode:o})")
+            fd = os.open(target, os.O_RDONLY | no_follow | non_block | cloexec | binary_flag)
+
+        candidate = os.path.join(anchor, *rel_dirs, "SKILL.md")
+        if not self._is_contained(os.path.realpath(anchor), os.path.realpath(candidate)):
+            os.close(fd)
+            raise OSError("path escapes allowed root")
+        return fd
+
+    @staticmethod
+    def _validate_and_read_fd(fd: int, read: bool) -> str | None:
+        """Validates an opened SKILL.md fd via fstat and optionally reads bounded UTF-8."""
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"not a regular file (mode={st.st_mode:o})")
+            if st.st_nlink != 1:
+                raise OSError(f"hard-linked file not allowed (nlink={st.st_nlink})")
+            if not read:
+                return None
+            if st.st_size > _MAX_SKILL_MD_BYTES:
+                raise OSError(
+                    f"exceeds maximum size of {_MAX_SKILL_MD_BYTES} bytes ({st.st_size} bytes)"
+                )
+            chunks, total, limit = [], 0, _MAX_SKILL_MD_BYTES + 1
+            while total < limit:
+                chunk = os.read(fd, min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+        finally:
+            os.close(fd)
+
+        if total > _MAX_SKILL_MD_BYTES:
+            raise OSError(f"exceeds maximum size of {_MAX_SKILL_MD_BYTES} bytes")
+        try:
+            return b"".join(chunks).decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise OSError(f"not valid UTF-8: {e}") from e
+
+    def _load_skill_md(
+        self, skill_name: str, skills_roots: list, read: bool
+    ) -> Tuple[str | None, str | None, str | None]:
+        """Locates, validates, and optionally reads SKILL.md across skills_roots.
+
+        Returns (path, content, refusal_reason). Missing files leave
+        refusal_reason as None; refused files return a concise explanation.
         """
+        if not self._is_safe_skill_name(skill_name):
+            reason = f"unsafe skill name {skill_name!r}"
+            logging.warning("Refusing SKILL.md for %r: %s", skill_name, reason)
+            return None, None, reason
+
+        def _try_open(skills_dir: str, entry: str):
+            fd = self._open_skill_md_fd(skills_dir, entry)
+            return os.path.join(skills_dir, entry, "SKILL.md"), self._validate_and_read_fd(fd, read=read)
+
+        def _reason(err: OSError) -> str:
+            if err.errno == errno.ELOOP:
+                return _SYMLINK_SANDBOX_HINT if not self.skills_dir else "symlink not allowed"
+            return str(err)
+
+        first_refusal = None
         for skills_dir in skills_roots:
-            candidate = os.path.join(skills_dir, skill_name, "SKILL.md")
-            if os.path.exists(candidate):
-                return candidate
-            if not os.path.isdir(skills_dir):
+            if not isinstance(skills_dir, str) or not skills_dir:
                 continue
-            # Case-insensitive fallback
-            for entry in os.listdir(skills_dir):
-                if entry.lower() == skill_name.lower():
-                    candidate = os.path.join(skills_dir, entry, "SKILL.md")
-                    if os.path.exists(candidate):
-                        return candidate
-        return None
+            try:
+                path, content = _try_open(skills_dir, skill_name)
+                return path, content, None
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                reason = _reason(e)
+                logging.warning("Refusing SKILL.md for %r in %r: %s", skill_name, skills_dir, reason)
+                first_refusal = first_refusal or reason
+                continue
+
+            if not os.path.isdir(skills_dir) or (not self.skills_dir and os.path.islink(skills_dir)):
+                continue
+            try:
+                entries = sorted(os.listdir(skills_dir))
+            except OSError:
+                continue
+            for entry in entries:
+                if entry == skill_name or entry.lower() != skill_name.lower() or not self._is_safe_skill_name(entry):
+                    continue
+                try:
+                    path, content = _try_open(skills_dir, entry)
+                    return path, content, None
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    reason = _reason(e)
+                    logging.warning("Refusing SKILL.md for %r (%r) in %r: %s", skill_name, entry, skills_dir, reason)
+                    first_refusal = first_refusal or reason
+        return None, None, first_refusal
+
+    def _find_skill_md(self, skill_name: str, skills_roots: list) -> str | None:
+        """Resolves a validated SKILL.md path for skill_name, or None if missing/refused."""
+        path, _, _ = self._load_skill_md(skill_name, skills_roots, read=False)
+        return path
 
     _CATEGORIES = (
         "metadata_quality",
@@ -118,15 +323,13 @@ class SkillsBestPractices(comparator.Comparator):
         return None
 
     def _score_skill(self, skill_name: str, skills_roots: list) -> Tuple[float, str]:
-        skill_md_path = self._find_skill_md(skill_name, skills_roots)
-        if not skill_md_path:
+        skill_md_path, skill_md_content, refusal = self._load_skill_md(
+            skill_name, skills_roots, read=True
+        )
+        if not skill_md_path or skill_md_content is None:
+            if refusal:
+                return 0.0, f"Refused SKILL.md for '{skill_name}': {refusal}"
             return 0.0, f"SKILL.md not found for skill '{skill_name}' in {skills_roots}"
-
-        try:
-            with open(skill_md_path, "r", encoding="utf-8") as f:
-                skill_md_content = f.read()
-        except OSError as e:
-            return 0.0, f"Failed to read SKILL.md for '{skill_name}': {e}"
 
         prompt = SKILLS_BEST_PRACTICES_PROMPT.format(
             skill_md_content=skill_md_content,
@@ -194,6 +397,9 @@ class SkillsBestPractices(comparator.Comparator):
                 else generated_eval_result
             )
         except (json.JSONDecodeError, TypeError):
+            return 0.0, "Invalid or missing eval result context."
+
+        if not isinstance(context, dict):
             return 0.0, "Invalid or missing eval result context."
 
         # A skill appears in accumulated_skills once per turn it was used in.

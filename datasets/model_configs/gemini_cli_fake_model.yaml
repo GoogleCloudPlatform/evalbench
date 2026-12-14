@@ -1,9 +1,10 @@
-gemini_cli_version: "@google/gemini-cli@0.25.1"
+gemini_cli_version: "@google/gemini-cli@0.73.0"
 generator: gemini_cli
 env:
   GOOGLE_CLOUD_PROJECT: "astana-evaluation"
   GOOGLE_CLOUD_LOCATION: "us-central1"
   GOOGLE_GENAI_USE_VERTEXAI: "true"
+  GEMINI_MODEL: "gemini-2.5-flash"
 setup:
   fake_mcp_servers:
     "cloud-sql":

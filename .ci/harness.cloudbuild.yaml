@@ -13,14 +13,6 @@ steps:
            '-t', 'us-central1-docker.pkg.dev/$PROJECT_ID/evalbench/evalbench-harness-ci:cache',
            '-f', 'evalbench_service/Dockerfile', '.']
 
-  # Pushed here rather than via top-level `images:`, which only runs when the
-  # whole build succeeds -- a failing build would never warm the cache.
-  - id: push-cache
-    name: 'gcr.io/cloud-builders/docker'
-    waitFor: ['build-image']
-    allowFailure: true
-    args: ['push', 'us-central1-docker.pkg.dev/$PROJECT_ID/evalbench/evalbench-harness-ci:cache']
-
   # agy authenticates as the build service account via the metadata server.
   - id: agy-cli
     name: 'evalbench-harness-ci'
@@ -119,6 +111,13 @@ steps:
     env:
       - 'EVAL_GCP_PROJECT_ID=${_EVAL_PROJECT}'
     volumes: *results_volume
+
+  # Do not overwrite :cache on failed builds. allowFailure keeps push errors non-fatal.
+  - id: push-cache
+    name: 'gcr.io/cloud-builders/docker'
+    waitFor: ['verify']
+    allowFailure: true
+    args: ['push', 'us-central1-docker.pkg.dev/$PROJECT_ID/evalbench/evalbench-harness-ci:cache']
 
 availableSecrets:
   secretManager:
