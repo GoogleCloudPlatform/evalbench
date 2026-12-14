@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import socket
 import threading
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,44 @@ def _load_script():
 
 
 wait_for_ready = _load_script()
+
+_READY = b"HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nok: serving\n"
+# Answers that stop before their end.
+_BROKEN = {
+    "bad status line": b"garbage\r\n\r\n",
+    "short 200 body": b"HTTP/1.0 200 OK\r\nContent-Length: 100\r\n\r\nok",
+    "short 503 body": (b"HTTP/1.0 503 Service Unavailable\r\n"
+                       b"Content-Length: 100\r\n\r\nunhealthy"),
+}
+
+
+def _serve_raw(test, answers):
+    """Answers each connection with the next raw answer. The last one repeats.
+
+    Sets EVALBENCH_HEALTH_PORT to the port of the server.
+    """
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    test.addCleanup(listener.close)
+    answers = list(answers)
+
+    def loop():
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                connection.recv(4096)
+                answer = answers.pop(0) if len(answers) > 1 else answers[0]
+                connection.sendall(answer)
+
+    threading.Thread(target=loop, daemon=True).start()
+    port = str(listener.getsockname()[1])
+    patcher = patch.dict(os.environ, {"EVALBENCH_HEALTH_PORT": port})
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 class TestWaitForReady(unittest.TestCase):
@@ -63,6 +102,24 @@ class TestWaitForReady(unittest.TestCase):
         proxy = {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}
         with patch.dict(os.environ, proxy):
             self.assertEqual(wait_for_ready.wait(timeout=2, interval=0.2), 0)
+
+
+class TestBrokenAnswers(unittest.TestCase):
+    """A server that starts or restarts can send an answer that stops early."""
+
+    def test_keeps_waiting_after_a_broken_answer(self):
+        for name, answer in _BROKEN.items():
+            with self.subTest(name):
+                _serve_raw(self, [answer])
+                self.assertEqual(
+                    wait_for_ready.wait(timeout=0.5, interval=0.1), 1)
+
+    def test_returns_0_if_the_server_becomes_ready_after_a_broken_answer(self):
+        for name, answer in _BROKEN.items():
+            with self.subTest(name):
+                _serve_raw(self, [answer, _READY])
+                self.assertEqual(
+                    wait_for_ready.wait(timeout=5, interval=0.1), 0)
 
 
 if __name__ == "__main__":

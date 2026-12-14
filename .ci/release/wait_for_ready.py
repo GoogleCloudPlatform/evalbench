@@ -11,6 +11,7 @@ Exit codes:
     1  the deadline passed
 """
 import argparse
+import http.client
 import os
 import sys
 import time
@@ -18,6 +19,18 @@ import urllib.error
 import urllib.request
 
 _DEFAULT_PORT = 8000
+
+
+def _get(opener, url: str, timeout: float) -> tuple[int, str]:
+    """Returns the status code and the body of one GET request."""
+    try:
+        response = opener.open(url, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        # 503: the server runs, and is not ready. The error is the response.
+        response = e
+    with response:
+        body = response.read().decode("utf-8", "replace").strip()
+        return response.getcode(), body
 
 
 def wait(timeout: float, interval: float) -> int:
@@ -33,16 +46,16 @@ def wait(timeout: float, interval: float) -> int:
     while time.monotonic() < deadline:
         attempt += 1
         try:
-            with opener.open(url, timeout=interval) as response:
-                body = response.read().decode("utf-8", "replace").strip()
-            print(f"Ready after {attempt} attempts: {body}")
-            return 0
-        except urllib.error.HTTPError as e:
-            # 503: the server runs, and is not ready.
-            body = e.read().decode("utf-8", "replace").strip()
-            last_answer = f"HTTP {e.code}: {body}"
-        except (OSError, ValueError) as e:
+            status, body = _get(opener, url, interval)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            # No answer, or an answer that stopped before its end. A server
+            # that starts or restarts can cause both, so try again.
             last_answer = f"{type(e).__name__}: {e}"
+        else:
+            if status == 200:
+                print(f"Ready after {attempt} attempts: {body}")
+                return 0
+            last_answer = f"HTTP {status}: {body}"
         time.sleep(interval)
 
     print(f"Not ready within {timeout:.0f}s after {attempt} attempts.")
