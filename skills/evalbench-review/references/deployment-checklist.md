@@ -116,15 +116,13 @@ mounts:
 | `/tmp_sessions/` | `util/sessionmgr.py` (`SESSION_RESOURCES_PATH`) | PVC `evalbench-ssd-pvc`, `premium-rwo` SSD, 1000Gi | **not mounted** | created by Dockerfile |
 | `/tmp_session_files` | `reporting/csv.py` (`CsvReporter.__init__`), `viewer/*` readers | GCS Fuse CSI, bucket `evalbench-sessions-cloud-db-nl2sql` | Cloud Storage volume, same bucket | created by Dockerfile |
 
-Agent sandboxes move with the runtime: the four CLI generators (`gemini_cli.py`,
-`claude_code.py`, `codex_cli.py`, `agy_cli.py`) check
-`sys.argv[0].endswith("eval_server.py")` to select
-`/tmp_sessions/<session_id>/fake_home` on the eval server and
-`.venv/fake_home*` for local CLI runs (and
-`AgentCliGenerator._is_shared_sandbox()` uses the same check in
-`_setup_gcloud_credentials`). Review sandbox changes against both, and do not
-add new security gates that rely on `sys.argv[0].endswith("eval_server.py")`
-alone (see `references/architecture-checklist.md`).
+Agent sandboxes move with the runtime: `AgentCliGenerator._is_shared_sandbox()`
+checks `os.path.basename(sys.argv[0]) == "eval_server.py"` (`#779`, with
+`gemini_cli.py` and `agy_cli.py` still checking `sys.argv[0]` for path
+selection) to pick `/tmp_sessions/<session_id>/fake_home` on the eval server and
+`.venv/fake_home*` for local CLI runs. Review sandbox changes against both, and
+do not add new security gates that rely on `sys.argv[0]` alone (see
+`references/architecture-checklist.md`).
 
 Rules:
 
@@ -171,12 +169,14 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   regressions: raising `replicas`/`maxReplicas > 1`, switching back to
   `RollingUpdate`, or assuming state in `/tmp_sessions` is shared across
   replicas will strand pods waiting on the RWO volume.
-- **Downward API, worker pools & per-case Jobs (#761, #763, #771).** Both
-  `evalbench.yaml` and `evalbench-test.yaml` inject `POD_NAME`, `POD_UID`, and
-  `POD_NAMESPACE` via the Downward API so `container/k8s_backend.py` can set
-  `ownerReferences` on case Jobs/ConfigMaps for garbage collection, and
-  configure `EVALBENCH_WORKER_POOLS` (plus optional
-  `EVALBENCH_MAX_CONCURRENT_PER_POOL`, `EVALBENCH_SERVER_CONTAINER`,
+- **Downward API, worker pools & per-case Jobs (#734, #761, #763, #771, #781).**
+  Both `evalbench.yaml` and `evalbench-test.yaml` inject `POD_NAME`, `POD_UID`,
+  and `POD_NAMESPACE` via the Downward API so `container/k8s_backend.py` can set
+  `ownerReferences` on case Jobs/ConfigMaps for garbage collection, set
+  `EVALBENCH_CUSTOM_CLASS_MODULES: ""` (default closed, also inherited into case
+  pods via `DEFAULT_INHERITED_ENV`, `#734`), and configure
+  `EVALBENCH_WORKER_POOLS` (plus optional `EVALBENCH_MAX_CONCURRENT_PER_POOL`,
+  `EVALBENCH_MAX_SLOT_WAIT_SECONDS`, `EVALBENCH_SERVER_CONTAINER`,
   `EVALBENCH_CASE_IMAGE`, and `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch).
   `worker_rbac.yaml` defines the RBAC-free `evalbench-case-ksa`
   (`automountServiceAccountToken: false`) and minimal namespace-scoped
@@ -210,7 +210,11 @@ updated by `.ci/release.cloudbuild.yaml`).
 - **4 CPU / 8Gi**, versus GKE's 20/80Gi. Work sized for the cluster OOMs here.
 - `--port=3000`, `CLOUD_RUN=True`, `min-instances=1`, `--no-cpu-throttling`,
   internal ingress on `cr-infra-vpc-network`.
-- GCS volume at `/tmp_session_files`; no PVC.
+- GCS volume at `/tmp_session_files`; no PVC. The Cloud Run service account
+  needs **read-write** GCS object access (`roles/storage.objectUser`, not
+  `roles/storage.objectViewer`) because `viewer/run_precompute.py`,
+  `precompute-job`, and `recompute-job` write lease and cache files under
+  `/tmp_session_files/results`.
 - **Cloud Run multi-project viewer configs.** Do not hardcode a team GCP
   project in `viewer/config/*.yaml` where a non-empty `gcp_project_id` overrides
   `EVAL_GCP_PROJECT_ID` in `util/gcp.py` for downstream deployments.
@@ -240,6 +244,14 @@ Five Cloud Build pipelines gate and ship EvalBench:
 - **Two-PR migration for trigger config paths (#629).** Never rename or move a
   `.ci/*.cloudbuild.yaml` trigger target in one PR. Add the new file first,
   repoint the Cloud Build trigger, and delete the old file in a follow-up PR.
+- **Isolate release helpers, state, and `HOME` from the smoke gate (`.ci/release.cloudbuild.yaml`, #737).**
+  The smoke-gate step runs the untrusted candidate image, and Cloud Build shares
+  `/workspace` and the default `HOME` across steps. Keep all other release
+  steps mounting the `release-state` volume at `/release` (never mount it in the
+  smoke gate), copy `.ci/release` to `/release/ci` during `resolve-release`,
+  load `lib.sh` from `/release/ci` (which sets `HOME` inside `/release`), store
+  `image_repo.txt` / `image_digest.txt` / `release_tag.txt` in `/release`, and
+  never read `/workspace` again after `resolve-release`.
 - **Gate cache pushes and bound verification scripts (#634, #643).** Push
   `:build-cache` or `:cache` tags only after verification steps pass, and add
   explicit timeouts to verification scripts so hung checks fail cleanly.

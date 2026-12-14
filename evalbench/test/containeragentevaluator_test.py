@@ -1201,6 +1201,7 @@ class TestOrchestratorSelection(unittest.TestCase):
         with unittest.mock.patch(
                 "evaluator.agentorchestrator.AgentEvaluator") as in_process:
             self.assertIs(orchestrator._get_evaluator(), in_process.return_value)
+        self.assertFalse(orchestrator.containerization_disabled_by_env)
 
     def test_enabled_containerization_selects_the_container_evaluator(self):
         from evaluator.agentorchestrator import AgentOrchestrator
@@ -1218,6 +1219,9 @@ class TestOrchestratorSelection(unittest.TestCase):
                     ) as container:
                         self.assertIs(
                             orchestrator._get_evaluator(), container.return_value
+                        )
+                        self.assertFalse(
+                            orchestrator.containerization_disabled_by_env
                         )
 
     def test_kill_switch_falls_back_to_in_process_evaluator(self):
@@ -1240,6 +1244,9 @@ class TestOrchestratorSelection(unittest.TestCase):
                         self.assertIs(
                             orchestrator._get_evaluator(),
                             in_process.return_value,
+                        )
+                        self.assertTrue(
+                            orchestrator.containerization_disabled_by_env
                         )
 
             # Unsupported orchestrators still fail validation when disabled.
@@ -1296,7 +1303,9 @@ class TestEvalServiceWiring(unittest.TestCase):
     """
 
     def setUp(self):
-        env_patcher = unittest.mock.patch.dict(os.environ, {})
+        env_patcher = unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": ""}
+        )
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
         os.environ.pop(MAX_SLOT_WAIT_ENV, None)

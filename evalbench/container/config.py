@@ -102,6 +102,8 @@ MAX_SLOT_WAIT_ENV = "EVALBENCH_MAX_SLOT_WAIT_SECONDS"
 # Server-side kill switch: set to a falsy value (`false`, `0`, `no`, `off`)
 # to disable containerized execution for all new runs and fall back to
 # in-process execution without waiting for clients to edit run configs.
+# Updating this env var on the GKE Deployment restarts the singleton server
+# pod and terminates any in-flight runs and case Jobs.
 CONTAINERIZATION_ENABLED_ENV = "EVALBENCH_CONTAINERIZATION_ENABLED"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
