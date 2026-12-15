@@ -13,6 +13,7 @@ from datetime import timezone
 from google.api_core import exceptions
 from google.cloud import spanner
 from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
+import sqlglot
 
 from .db import DB
 from .util import (
@@ -177,17 +178,84 @@ class SpannerDB(DB):
                 break
         return stripped
 
+    _DML_TOKEN_TYPES = frozenset({
+        sqlglot.TokenType.INSERT,
+        sqlglot.TokenType.UPDATE,
+        sqlglot.TokenType.DELETE,
+        sqlglot.TokenType.MERGE,
+    })
+
+    @staticmethod
+    def _strip_spanner_hint_tokens(tokens: List[Any]) -> List[Any]:
+        """Strips Spanner @{...} hint token sequences from a sqlglot token list."""
+        out = []
+        i = 0
+        n = len(tokens)
+        while i < n:
+            if (
+                tokens[i].text == "@"
+                and i + 1 < n
+                and tokens[i + 1].token_type == sqlglot.TokenType.L_BRACE
+            ):
+                i += 2
+                depth = 1
+                while i < n and depth > 0:
+                    if tokens[i].token_type == sqlglot.TokenType.L_BRACE:
+                        depth += 1
+                    elif tokens[i].token_type == sqlglot.TokenType.R_BRACE:
+                        depth -= 1
+                    i += 1
+                continue
+            out.append(tokens[i])
+            i += 1
+        return out
+
     @classmethod
-    def _is_dml_query(cls, query: str) -> bool:
-        upper = cls._strip_leading_comments_and_hints(query).upper()
-        if re.match(r"^(INSERT|UPDATE|DELETE)\b", upper):
-            return True
-        # PostgreSQL writable CTE: WITH ... INSERT/UPDATE/DELETE
-        if re.match(r"^WITH\b", upper) and re.search(
-            r"\)\s*(INSERT|UPDATE|DELETE)\b", upper
-        ):
-            return True
-        return False
+    def _is_dml_query(cls, query: str, dialect: Optional[str] = None) -> bool:
+        q = (query or "").lstrip("\ufeff")
+        if not q.strip():
+            return False
+        if dialect == "POSTGRESQL":
+            dialects = ("postgres",)
+        elif dialect == "GOOGLE_STANDARD_SQL":
+            dialects = ("bigquery",)
+        else:
+            dialects = ("postgres", "bigquery")
+
+        for d in dialects:
+            try:
+                raw_tokens = sqlglot.tokenize(q, read=d)
+            except sqlglot.errors.TokenError:
+                continue
+            tokens = cls._strip_spanner_hint_tokens(raw_tokens)
+            while tokens and tokens[0].token_type == sqlglot.TokenType.SEMICOLON:
+                tokens.pop(0)
+            if not tokens:
+                return False
+            first = tokens[0]
+            if first.token_type in cls._DML_TOKEN_TYPES:
+                return True
+            if first.token_type == sqlglot.TokenType.WITH:
+                if (
+                    d == "postgres"
+                    and len(dialects) > 1
+                    and any(t.text == "#" for t in tokens)
+                ):
+                    continue
+                for idx in range(1, len(tokens)):
+                    if (
+                        tokens[idx].token_type in cls._DML_TOKEN_TYPES
+                        and tokens[idx - 1].token_type
+                        in (sqlglot.TokenType.L_PAREN, sqlglot.TokenType.R_PAREN)
+                    ):
+                        return True
+                return False
+            if d == "postgres" and len(dialects) > 1 and first.text == "#":
+                continue
+            return False
+
+        stripped = cls._strip_leading_comments_and_hints(q).upper()
+        return bool(re.match(r"^(INSERT|UPDATE|DELETE|MERGE)\b", stripped))
 
     @staticmethod
     def _is_transient_abort(err: Any, *, allow_unavailable: bool = True) -> bool:
@@ -237,15 +305,17 @@ class SpannerDB(DB):
         if "information_schema" in query.lower():
             rollback = False
 
-        is_dml = self._is_dml_query(query)
+        is_dml = self._is_dml_query(
+            query, dialect=getattr(self, "expected_dialect_str", None)
+        )
         use_rw_tx = is_dml
         cfg = getattr(self, "config", None)
         raw_retries = (
-            cfg.get("spanner_aborted_max_retries", 2)
+            cfg.get("spanner_aborted_max_retries")
             if isinstance(cfg, dict)
-            else 2
+            else None
         )
-        max_aborted_retries = max(0, int(raw_retries))
+        max_aborted_retries = max(0, int(2 if raw_retries is None else raw_retries))
 
         def _run_once(query, eval_query=None, rollback=False):
             result, eval_result, error = [], [], None
@@ -310,34 +380,17 @@ class SpannerDB(DB):
             return result, eval_result, error
 
         def _run_execute(query, eval_query=None, rollback=False):
-            last_error = None
             allow_unavail = (not use_rw_tx) or bool(rollback)
             for attempt in range(max_aborted_retries + 1):
                 try:
-                    result, eval_result, error = _run_once(query, eval_query, rollback)
-                    if (
-                        error
-                        and self._is_transient_abort(error, allow_unavailable=allow_unavail)
-                        and attempt < max_aborted_retries
-                    ):
-                        last_error = error
-                        backoff = self._compute_backoff_s(error, attempt)
-                        snippet = error.replace("\n", " ")[:160]
-                        logging.warning(
-                            "Spanner transient error (attempt %d/%d); retrying in %.2fs: %s",
-                            attempt + 1, max_aborted_retries + 1, backoff, snippet,
-                        )
-                        time.sleep(backoff)
-                        continue
-                    return result, eval_result, error
+                    return _run_once(query, eval_query, rollback)
                 except Exception as e:
                     if (
                         self._is_transient_abort(e, allow_unavailable=allow_unavail)
                         and attempt < max_aborted_retries
                     ):
-                        last_error = str(e)
                         backoff = self._compute_backoff_s(e, attempt)
-                        snippet = last_error.replace("\n", " ")[:160]
+                        snippet = str(e).replace("\n", " ")[:160]
                         logging.warning(
                             "Spanner 409/503 abort (attempt %d/%d); retrying in %.2fs: %s",
                             attempt + 1, max_aborted_retries + 1, backoff, snippet,
@@ -345,7 +398,6 @@ class SpannerDB(DB):
                         time.sleep(backoff)
                         continue
                     return [], [], str(e)
-            return [], [], last_error
 
         try:
             return rate_limit(

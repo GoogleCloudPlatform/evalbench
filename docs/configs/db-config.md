@@ -20,6 +20,7 @@ The YAML configuration file is structured as follows:
 | `secret_manager_path`       | No (alternative to password) | An alternative to `password` that specifies the path to your secret in GCP Secret Manager. Use this if you prefer not to store the password directly. |
 | `extension`                 | Conditionally (if needed)    | Required only for SQLite when datasets do not use the default `.db` extension. |
 | `location`                  | Conditionally (if needed)    | Specifies the location of your dataset. Required for BigQuery. Default is "US".|
+| `spanner_aborted_max_retries` | No                         | Optional maximum retries for transient Spanner transaction aborts (`409 Aborted`) and read-only/rollback `503 ServiceUnavailable` errors. Defaults to `2`; set to `0` to disable retries. |
 
 
 ## Important Notes

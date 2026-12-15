@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from google.api_core import exceptions
+from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
 
 from databases.spanner import SpannerDB
 
@@ -12,6 +13,9 @@ def _make_stub_spanner_db(**db_config_overrides):
     db.execs_per_minute = None
     db.semaphore = None
     db.max_attempts = 1
+    db.instance_id = "test-inst"
+    db.expected_dialect_str = "GOOGLE_STANDARD_SQL"
+    db.dialect_enum = DatabaseDialect.GOOGLE_STANDARD_SQL
     db.config = dict(db_config_overrides)
     db.database = MagicMock()
     return db
@@ -26,10 +30,57 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertFalse(SpannerDB._is_dml_query("UPDATED_AT"))
         self.assertTrue(SpannerDB._is_dml_query("INSERT INTO t VALUES (1)"))
         self.assertTrue(SpannerDB._is_dml_query("-- note\nUPDATE t SET a = 1"))
+        self.assertTrue(SpannerDB._is_dml_query("# note\nDELETE FROM t"))
         self.assertTrue(SpannerDB._is_dml_query("/* block /* nested */ */ DELETE FROM t"))
         self.assertTrue(SpannerDB._is_dml_query("@{FORCE_INDEX=idx} UPDATE t SET a = 1"))
         self.assertTrue(SpannerDB._is_dml_query("\ufeff; DELETE FROM t"))
         self.assertTrue(SpannerDB._is_dml_query("WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte"))
+        self.assertTrue(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM cte",
+                dialect="POSTGRESQL",
+            )
+        )
+        self.assertTrue(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) @{FORCE_INDEX=idx} UPDATE t SET a = 1",
+                dialect="GOOGLE_STANDARD_SQL",
+            )
+        )
+        # Comments, string literals, and quoted identifiers inside WITH queries must stay DQL
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) -- (a) update check\nSELECT * FROM cte"
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) # ) delete\nSELECT * FROM cte",
+                dialect="GOOGLE_STANDARD_SQL",
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) SELECT * FROM t WHERE note = ') delete'"
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) /* outer /* inner */ ) DELETE FROM t */ SELECT * FROM cte",
+                dialect="POSTGRESQL",
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) SELECT * FROM t WHERE note = $$ ) delete $$",
+                dialect="POSTGRESQL",
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) SELECT 1 AS update FROM cte"
+            )
+        )
 
     def test_read_only_dql_uses_snapshot_even_with_rollback_true(self):
         db = _make_stub_spanner_db()
@@ -150,6 +201,134 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         err = "409 Transaction was aborted\nretry_delay {\n  seconds: 12\n  nanos: 500000000\n}"
         self.assertAlmostEqual(SpannerDB._extract_retry_delay_s(err), 12.5)
         self.assertGreaterEqual(SpannerDB._compute_backoff_s(err, 0), 12.5)
+
+    def test_tx_logic_executes_dml_with_eval_query_and_rolls_back(self):
+        db = _make_stub_spanner_db()
+        mock_tx = MagicMock()
+        mock_tx.execute_update.return_value = 3
+        eval_res = MagicMock()
+        eval_res.fields = [MagicMock()]
+        eval_res.fields[0].name = "cnt"
+        eval_res.__iter__.return_value = iter([[3]])
+        mock_tx.execute_sql.return_value = eval_res
+
+        raised_types = []
+
+        def run_tx(fn):
+            try:
+                return fn(mock_tx)
+            except Exception as exc:
+                raised_types.append(type(exc).__name__)
+                raise
+
+        db.database.run_in_transaction.side_effect = run_tx
+
+        result, eval_rows, err = db._execute(
+            "UPDATE t SET a = 1", eval_query="SELECT COUNT(*) AS cnt FROM t", rollback=True
+        )
+        self.assertIsNone(err)
+        self.assertEqual(result, [{"rows_affected": 3}])
+        self.assertEqual(eval_rows, [{"cnt": 3}])
+        self.assertEqual(raised_types, ["RollbackException"])
+        mock_tx.execute_update.assert_called_once_with("UPDATE t SET a = 1", timeout=30)
+        mock_tx.execute_sql.assert_called_once_with(
+            "SELECT COUNT(*) AS cnt FROM t", timeout=30
+        )
+
+    @patch("databases.spanner.time.sleep")
+    def test_tx_logic_retries_aborted_and_rollback_503_on_dml(self, mock_sleep):
+        for exc_cls, msg in (
+            (exceptions.Aborted, "409 Transaction was aborted"),
+            (exceptions.ServiceUnavailable, "503 Service Unavailable"),
+        ):
+            with self.subTest(exc=exc_cls.__name__):
+                mock_sleep.reset_mock()
+                db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+                mock_tx = MagicMock()
+                mock_tx.execute_update.side_effect = [exc_cls(msg), 1]
+                db.database.run_in_transaction.side_effect = lambda fn: fn(mock_tx)
+
+                result, _, err = db._execute("INSERT INTO t VALUES (1)", rollback=True)
+                self.assertIsNone(err)
+                self.assertEqual(result, [{"rows_affected": 1}])
+                self.assertEqual(mock_tx.execute_update.call_count, 2)
+                mock_sleep.assert_called_once()
+
+    @patch("databases.spanner.time.sleep")
+    def test_invalid_argument_with_aborted_phrase_does_not_retry_on_dml_or_snapshot_eval(
+        self, mock_sleep
+    ):
+        # 1. DML inside _tx_logic
+        db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        mock_tx = MagicMock()
+        mock_tx.execute_update.side_effect = exceptions.InvalidArgument(
+            "invalid syntax: transaction was aborted"
+        )
+        db.database.run_in_transaction.side_effect = lambda fn: fn(mock_tx)
+
+        _, _, err = db._execute("UPDATE t SET a = 1", rollback=True)
+        self.assertIsNotNone(err)
+        self.assertIn("transaction was aborted", err)
+        self.assertEqual(mock_tx.execute_update.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # 2. Snapshot eval_query
+        mock_sleep.reset_mock()
+        db2 = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        res1 = MagicMock()
+        res1.fields = [MagicMock()]
+        res1.fields[0].name = "a"
+        res1.__iter__.return_value = iter([[1]])
+        snap = MagicMock()
+        snap.execute_sql.side_effect = [
+            res1,
+            exceptions.InvalidArgument("bad eval_query: transaction was aborted"),
+        ]
+        db2.database.snapshot.return_value.__enter__.return_value = snap
+
+        result, _, err2 = db2._execute(
+            "SELECT 1 AS a", eval_query="SELECT bad", rollback=True
+        )
+        self.assertEqual(result, [{"a": 1}])
+        self.assertIsNotNone(err2)
+        self.assertIn("transaction was aborted", err2)
+        self.assertEqual(snap.execute_sql.call_count, 2)
+        mock_sleep.assert_not_called()
+
+    @patch("databases.spanner.time.sleep")
+    def test_none_max_retries_defaults_to_two(self, mock_sleep):
+        db = _make_stub_spanner_db(spanner_aborted_max_retries=None)
+        snap = MagicMock()
+        snap.execute_sql.side_effect = exceptions.Aborted("409 Transaction was aborted")
+        db.database.snapshot.return_value.__enter__.return_value = snap
+
+        _, _, err = db._execute("SELECT 1", rollback=True)
+        self.assertIsNotNone(err)
+        # 1 initial attempt + 2 default retries = 3 calls
+        self.assertEqual(snap.execute_sql.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
+    @patch("databases.spanner.spanner.Client")
+    def test_ensure_database_exists_passes_configured_dialect(self, mock_client_cls):
+        db = _make_stub_spanner_db()
+        db.instance_id = "my-instance"
+        db.dialect_enum = DatabaseDialect.POSTGRESQL
+        mock_instance = MagicMock()
+        mock_database = MagicMock()
+        mock_op = MagicMock()
+        mock_database.create.return_value = mock_op
+        mock_instance.database.return_value = mock_database
+        mock_client_cls.return_value.instance.return_value = mock_instance
+
+        db.ensure_database_exists("pg_eval_db")
+
+        mock_client_cls.assert_called_once_with(disable_builtin_metrics=True)
+        mock_client_cls.return_value.instance.assert_called_once_with("my-instance")
+        mock_instance.database.assert_called_once_with(
+            "pg_eval_db", database_dialect=DatabaseDialect.POSTGRESQL
+        )
+        mock_database.create.assert_called_once_with()
+        mock_op.result.assert_called_once_with()
 
 
 if __name__ == "__main__":
