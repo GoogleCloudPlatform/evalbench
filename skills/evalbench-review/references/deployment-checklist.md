@@ -36,15 +36,15 @@ Consequences to check:
 - Code reachable only from the frontend still runs on GKE if it's imported at
   module load. Cloud Run has no eval server, so eval-server-only work silently
   never happens there.
-- `eval_server.py` serves with ALTS on `[::]` by default (GKE only), serves
-  without ALTS on `[::]` when `CLOUD_RUN` is set, and binds `127.0.0.1` with
-  `--localhost` unless `EVALBENCH_HOST` is set (`util/bindhost.py`, #722).
+- `eval_server.py` serves with ALTS on `[::]` by default (GKE only) and binds
+  `127.0.0.1` without ALTS with `--localhost`, unless `EVALBENCH_HOST` is set
+  (`util/bindhost.py`, #722). `CLOUD_RUN` does not affect `eval_server.py`.
   A container that publishes port `50051` and starts the server with
   `--localhost` must set `EVALBENCH_HOST=0.0.0.0`, and matching local/CI
   clients must set `EVALBENCH_INSECURE=true` (`#336`, `#629`).
-  `supervisord_combined.conf` starts `eval_server.py` without `--localhost` and
-  ignores `-e OPTION=--localhost`, so insecure local clients fail with ALTS
-  handshake errors (`Input frame length is out of range` or `Socket closed`).
+  `supervisord_combined.conf` starts `eval_server.py --localhost`, so the local
+  container serves gRPC without ALTS on `127.0.0.1`. `-e OPTION=--localhost`
+  has no effect.
 
 ## Does the image still build?
 
@@ -160,7 +160,7 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   `EVALBENCH_SERVER_CONTAINER: evalbench-test-eval` (#761). A change to
   `evalbench.yaml` that skips `evalbench-test.yaml` leaves the test environment
   diverged.
-- **Capacity.** Prod requests equal limits at **20 CPU / 80Gi**. Raising default
+- **Capacity.** Prod requests equal limits at **30 CPU / 112Gi**. Raising default
   `runners:` concurrency, per-scenario memory, or adding an in-memory cache is a
   capacity change against that ceiling — flag it explicitly.
 - **Singleton Deployment & HPA/PVC invariant.** `pvc.yaml` is `ReadWriteOnce`,
@@ -207,7 +207,7 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
 `us-central1-docker.pkg.dev/evalbench-dev/cr-images/eval_server:latest` (also
 updated by `.ci/release.cloudbuild.yaml`).
 
-- **4 CPU / 8Gi**, versus GKE's 20/80Gi. Work sized for the cluster OOMs here.
+- **4 CPU / 8Gi**, versus GKE's 30/112Gi. Work sized for the cluster OOMs here.
 - `--port=3000`, `CLOUD_RUN=True`, `min-instances=1`, `--no-cpu-throttling`,
   internal ingress on `cr-infra-vpc-network`.
 - GCS volume at `/tmp_session_files`; no PVC. The Cloud Run service account
@@ -274,8 +274,9 @@ docker build -f evalbench_service/Dockerfile -t evalbench-review .
 kubectl apply --dry-run=client -f evalbench_service/k8s/<changed>.yaml   # client-side only
 ```
 
-Optional smoke test of the built image: `make container` (binds 3000/50051 and
-mounts `~/.config/gcloud`), or `make shell` for an interactive poke.
+Optional smoke test of the built image: `make container` (serves the UI on
+`3000` and gRPC without ALTS on `127.0.0.1:50051`, and mounts
+`~/.config/gcloud`), or `make shell` for an interactive poke.
 
 **Never run during a review:** `make deploy`, `deploy-test`, `deploy-corprun`,
 `push`, `push-test`, `push-corprun`, `undeploy*`, `redeploy*`, `run-*-job`, or

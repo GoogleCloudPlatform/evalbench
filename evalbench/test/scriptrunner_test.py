@@ -33,7 +33,10 @@ class TestScriptTimeoutConfig(unittest.TestCase):
             300.0)
 
     def test_rejects_zero_non_finite_and_invalid_duration(self):
-        for bad in (0, "0s", "soon", "inf", "nan", float("inf"), float("nan")):
+        for bad in (
+            0, "0s", "-5", "soon", "inf", "nan",
+            float("inf"), float("nan"), True, False, [10],
+        ):
             with self.assertRaises(ValueError, msg=bad):
                 get_script_timeout({"script_timeout": bad})
 

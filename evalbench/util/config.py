@@ -483,7 +483,10 @@ def get_script_timeout(
     If `max_seconds` is set, the returned timeout never exceeds it.
     Raises ValueError if the value is not a finite number greater than 0.
     """
-    val = parse_timeout_seconds((config or {}).get("script_timeout"))
+    try:
+        val = parse_timeout_seconds((config or {}).get("script_timeout"))
+    except TypeError as e:
+        raise ValueError(str(e)) from e
     if val is None:
         return default
     if not math.isfinite(val) or val <= 0:

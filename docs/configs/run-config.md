@@ -130,7 +130,7 @@ EvalBench runs each script as `bash <script> <directory>`. It writes the script 
 | --- | --- | --- |
 | Directory | `<output_directory>/<job_id>` of the `csv` reporter (default `results/<job_id>`) | `/tmp_sessions/<session_id>` |
 | `set_up_script` exits with a non-zero code or reaches `script_timeout` | EvalBench logs the error and runs the evaluation. | The run fails with `FAILED_PRECONDITION`. The evaluation and `tear_down_script` do not run. |
-| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | Only after a successful run. |
+| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish (before `incomplete_reason` checks), or on `SlotWaitTimedOut` if `set_up_script` ran. |
 
 In both modes:
  - If a script file does not exist, EvalBench logs an error and continues.

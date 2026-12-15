@@ -3,12 +3,15 @@
 import asyncio
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 import grpc
+import yaml
 
 import eval_service
+from evalproto import eval_config_pb2
 from util.context import rpc_id_var
 
 _SESSION_ID = "session1"
@@ -99,14 +102,20 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
     async def test_failed_set_up_script_stops_the_eval(self):
         self.config["set_up_script"] = self._script(
             "setup.sh", "echo broken\nexit 3\n")
+        self.config["tear_down_script"] = self._script(
+            "teardown.sh", 'touch "$1/teardown_ran"\n')
         response = await self._eval()
         self._assert_eval_did_not_run(response, "failed with return code 3")
+        self.assertFalse(self._ran("teardown_ran"))
 
     async def test_set_up_script_that_times_out_stops_the_eval(self):
         self.config["script_timeout"] = "1s"
         self.config["set_up_script"] = self._script("setup.sh", "sleep 300\n")
+        self.config["tear_down_script"] = self._script(
+            "teardown.sh", 'touch "$1/teardown_ran"\n')
         response = await self._eval()
         self._assert_eval_did_not_run(response, "timed out after 1s")
+        self.assertFalse(self._ran("teardown_ran"))
 
     async def test_server_env_caps_client_script_timeout(self):
         self.config["script_timeout"] = "2h"
@@ -145,6 +154,35 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
         response = await self._eval()
         self.assertEqual(response.response, "job1")
         self.context.set_code.assert_not_called()
+
+    async def test_tear_down_script_that_times_out_does_not_fail_the_eval(self):
+        self.config["script_timeout"] = "1s"
+        self.config["tear_down_script"] = self._script(
+            "teardown.sh", "sleep 300\n")
+        start = time.monotonic()
+        response = await self._eval()
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(response.response, "job1")
+        self.context.set_code.assert_not_called()
+
+    async def test_invalid_script_timeout_returns_invalid_argument(self):
+        for bad in ("0s", "-5", "soon", "inf", True, [10]):
+            with self.subTest(bad=bad):
+                self.context.reset_mock()
+                self.get_orchestrator.reset_mock()
+                self.config["script_timeout"] = bad
+                response = await self._eval()
+                self.context.set_code.assert_called_once_with(
+                    grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertEqual(response.response, "")
+                self.get_orchestrator.assert_not_called()
+
+                req = eval_config_pb2.EvalConfigRequest(
+                    yaml_config=yaml.safe_dump(
+                        {"script_timeout": bad}).encode("utf-8"),
+                )
+                with self.assertRaises(eval_service._InvalidEvalConfigError):
+                    eval_service._apply_eval_config(req, _SESSION_ID)
 
 
 if __name__ == "__main__":
