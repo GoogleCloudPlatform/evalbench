@@ -109,6 +109,9 @@ class TestSupervisordEvalbenchConf(unittest.TestCase):
         parser = configparser.ConfigParser()
         read_files = parser.read(_SUPERVISORD_CONF)
         self.assertEqual(read_files, [_SUPERVISORD_CONF])
+        self.assertTrue(parser.has_section("program:evalbench_server"))
+        server_section = parser["program:evalbench_server"]
+        self.assertGreaterEqual(int(server_section["startsecs"]), 5)
         self.assertTrue(parser.has_section("eventlistener:exit_on_fatal"))
         section = parser["eventlistener:exit_on_fatal"]
         self.assertEqual(section["events"], "PROCESS_STATE_FATAL")
@@ -143,8 +146,8 @@ class TestK8sCallerPolicySecretRef(unittest.TestCase):
                     secret_refs,
                 )
                 env_names = {entry["name"] for entry in container.get("env", [])}
+                self.assertNotIn("EVALBENCH_CALLER_CHECK", env_names)
                 self.assertNotIn("EVALBENCH_ALLOWED_CALLERS", env_names)
-                self.assertNotIn("EVALBENCH_SCRIPT_ALLOWED_CALLERS", env_names)
 
 
 if __name__ == "__main__":

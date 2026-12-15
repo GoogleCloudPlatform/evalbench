@@ -60,7 +60,7 @@ spec:
         - name: EVALBENCH_CUSTOM_CLASS_MODULES
           value: ""
         # Optional Secret for caller policy settings (EVALBENCH_CALLER_CHECK,
-        # EVALBENCH_ALLOWED_CALLERS, EVALBENCH_SCRIPT_ALLOWED_CALLERS).
+        # EVALBENCH_ALLOWED_CALLERS).
         envFrom:
         - secretRef:
             name: evalbench-caller-policy
