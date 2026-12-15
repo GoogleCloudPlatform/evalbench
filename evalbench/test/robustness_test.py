@@ -102,7 +102,7 @@ class TestStability(unittest.TestCase):
             side_effect=ResourceExhaustedError("429")
         )
 
-        with self.assertRaises(ResourceExhaustedError):
+        with self.assertRaises(ResourceExhaustedError) as cm:
             rate_limit(
                 query=("prompt",),
                 execution_method=execution_method,
@@ -111,7 +111,33 @@ class TestStability(unittest.TestCase):
                 max_attempts=2,
             )
 
+        self.assertEqual(str(cm.exception), "429")
         self.assertEqual(execution_method.call_count, 2)
+        semaphore.acquire.assert_not_called()
+        semaphore.release.assert_not_called()
+        mock_sleep.assert_called_once_with(10)
+
+    @patch("util.rate_limit.time.sleep")
+    def test_rate_limit_raises_after_exhausting_retries_with_qpm(self, mock_sleep):
+        semaphore = MagicMock()
+        execution_method = MagicMock(
+            side_effect=ResourceExhaustedError("429")
+        )
+
+        with self.assertRaises(ResourceExhaustedError) as cm:
+            rate_limit(
+                query=("prompt",),
+                execution_method=execution_method,
+                execs_per_minute=60,
+                semaphore=semaphore,
+                max_attempts=2,
+            )
+
+        self.assertEqual(str(cm.exception), "429")
+        self.assertEqual(execution_method.call_count, 2)
+        semaphore.acquire.assert_called_once()
+        semaphore.release.assert_called_once()
+        # Only the retry backoff sleep (10s) runs; trailing pacing sleep (1s) is skipped
         mock_sleep.assert_called_once_with(10)
 
     def test_sqlexecwork_guaranteed_queue_return(self):

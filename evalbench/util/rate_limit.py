@@ -12,9 +12,9 @@ class ResourceExhaustedError(Exception):
 def rate_limit(
     query: Tuple,
     execution_method,
-    execs_per_minute: int | None,
-    semaphore: Semaphore,
-    max_attempts: int,
+    execs_per_minute: int | float | None,
+    semaphore: Semaphore | None,
+    max_attempts: int | None,
 ) -> Any:
     has_qpm_limit = (
         isinstance(execs_per_minute, (int, float))
