@@ -14,7 +14,7 @@ def _make_stub_spanner_db(**db_config_overrides):
     db.semaphore = None
     db.max_attempts = 1
     db.instance_id = "test-inst"
-    db.expected_dialect_str = "GOOGLE_STANDARD_SQL"
+    db.expected_dialect_str = "GOOGLESQL"
     db.dialect_enum = DatabaseDialect.GOOGLE_STANDARD_SQL
     db.config = dict(db_config_overrides)
     db.database = MagicMock()
@@ -44,10 +44,24 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertTrue(
             SpannerDB._is_dml_query(
                 "WITH cte AS (SELECT 1) @{FORCE_INDEX=idx} UPDATE t SET a = 1",
-                dialect="GOOGLE_STANDARD_SQL",
+                dialect="GOOGLESQL",
             )
         )
-        # Comments, string literals, and quoted identifiers inside WITH queries must stay DQL
+        self.assertTrue(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1), cte2(a) AS MATERIALIZED "
+                "(DELETE FROM t RETURNING a) SELECT * FROM cte2",
+                dialect="POSTGRESQL",
+            )
+        )
+        self.assertTrue(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (WITH inner_cte AS (DELETE FROM t RETURNING *) "
+                "SELECT * FROM inner_cte) SELECT * FROM cte",
+                dialect="POSTGRESQL",
+            )
+        )
+        # Comments, string literals, quoted/unquoted column names, and escaped quotes inside WITH stay DQL
         self.assertFalse(
             SpannerDB._is_dml_query(
                 "WITH cte AS (SELECT 1) -- (a) update check\nSELECT * FROM cte"
@@ -56,12 +70,29 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertFalse(
             SpannerDB._is_dml_query(
                 "WITH cte AS (SELECT 1) # ) delete\nSELECT * FROM cte",
-                dialect="GOOGLE_STANDARD_SQL",
+                dialect="GOOGLESQL",
             )
         )
         self.assertFalse(
             SpannerDB._is_dml_query(
                 "WITH cte AS (SELECT 1) SELECT * FROM t WHERE note = ') delete'"
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) SELECT * FROM t "
+                "WHERE a = 'it\\'s' AND b = ') DELETE FROM t' AND c = 'a\\'b'",
+                dialect="GOOGLESQL",
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT * FROM audit) SELECT COUNT(delete) FROM cte"
+            )
+        )
+        self.assertFalse(
+            SpannerDB._is_dml_query(
+                "WITH cte AS (SELECT 1) SELECT * FROM t WHERE (update = TRUE)"
             )
         )
         self.assertFalse(
@@ -329,6 +360,55 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         )
         mock_database.create.assert_called_once_with()
         mock_op.result.assert_called_once_with()
+
+    def test_googlesql_with_escaped_quotes_routes_to_snapshot(self):
+        db = _make_stub_spanner_db()
+        mock_res = MagicMock()
+        mock_res.fields = [MagicMock()]
+        mock_res.fields[0].name = "ok"
+        mock_res.__iter__.return_value = iter([[1]])
+        snap = MagicMock()
+        snap.execute_sql.return_value = mock_res
+        db.database.snapshot.return_value.__enter__.return_value = snap
+
+        query = (
+            "WITH cte AS (SELECT 1) SELECT 1 AS ok FROM t "
+            "WHERE a = 'it\\'s' AND b = ') DELETE FROM t' AND c = 'a\\'b'"
+        )
+        result, _, err = db._execute(query, rollback=True)
+        self.assertIsNone(err)
+        self.assertEqual(result, [{"ok": 1}])
+        db.database.snapshot.assert_called_once_with()
+        db.database.run_in_transaction.assert_not_called()
+
+    def test_tx_logic_resets_result_across_internal_run_in_transaction_retries(self):
+        db = _make_stub_spanner_db()
+        mock_tx = MagicMock()
+        # Attempt 1: execute_update succeeds (sets result), eval_query aborts.
+        # Attempt 2 (internal retry by run_in_transaction): execute_update fails non-transiently.
+        mock_tx.execute_update.side_effect = [
+            5,
+            exceptions.InvalidArgument("constraint violation"),
+        ]
+        mock_tx.execute_sql.side_effect = [
+            exceptions.Aborted("409 Transaction was aborted")
+        ]
+
+        def run_tx_with_internal_retry(fn):
+            try:
+                return fn(mock_tx)
+            except exceptions.Aborted:
+                return fn(mock_tx)
+
+        db.database.run_in_transaction.side_effect = run_tx_with_internal_retry
+
+        result, eval_rows, err = db._execute(
+            "UPDATE t SET a = 1", eval_query="SELECT * FROM t", rollback=True
+        )
+        self.assertEqual(result, [])
+        self.assertEqual(eval_rows, [])
+        self.assertIsNotNone(err)
+        self.assertIn("constraint violation", err)
 
 
 if __name__ == "__main__":

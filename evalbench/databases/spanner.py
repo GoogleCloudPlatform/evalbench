@@ -210,14 +210,87 @@ class SpannerDB(DB):
             i += 1
         return out
 
+    @staticmethod
+    def _skip_balanced_parens(tokens: List[Any], start_idx: int) -> int:
+        """Returns the index right after the matching ')' for '(' at start_idx."""
+        depth = 0
+        pos = start_idx
+        n = len(tokens)
+        while pos < n:
+            tt = tokens[pos].token_type
+            if tt == sqlglot.TokenType.L_PAREN:
+                depth += 1
+            elif tt == sqlglot.TokenType.R_PAREN:
+                depth -= 1
+                if depth == 0:
+                    return pos + 1
+            pos += 1
+        return n
+
+    @classmethod
+    def _tokens_are_dml(cls, tokens: List[Any]) -> bool:
+        """Inspects hint-stripped sqlglot tokens for top-level or CTE DML."""
+        pos = 0
+        n = len(tokens)
+        while pos < n and tokens[pos].token_type == sqlglot.TokenType.SEMICOLON:
+            pos += 1
+        if pos >= n:
+            return False
+        first = tokens[pos]
+        if first.token_type in cls._DML_TOKEN_TYPES:
+            return True
+        if first.token_type != sqlglot.TokenType.WITH:
+            return False
+
+        pos += 1
+        if pos < n and tokens[pos].text.upper() == "RECURSIVE":
+            pos += 1
+
+        # Walk CTE definitions:
+        #   name [(col, ...)] AS [NOT] [MATERIALIZED] ( <cte_body> ) [, ...]
+        # and then inspect the first token of the main statement.
+        while pos < n:
+            pos += 1  # CTE name
+            if pos < n and tokens[pos].token_type == sqlglot.TokenType.L_PAREN:
+                pos = cls._skip_balanced_parens(tokens, pos)
+            if pos >= n or tokens[pos].text.upper() != "AS":
+                return False
+            pos += 1
+            if pos < n and tokens[pos].text.upper() == "NOT":
+                pos += 1
+            if pos < n and tokens[pos].text.upper() == "MATERIALIZED":
+                pos += 1
+            if pos >= n or tokens[pos].token_type != sqlglot.TokenType.L_PAREN:
+                return False
+            body_start = pos + 1
+            after_body = cls._skip_balanced_parens(tokens, pos)
+            body_end = (
+                after_body - 1
+                if (
+                    after_body > body_start
+                    and tokens[after_body - 1].token_type == sqlglot.TokenType.R_PAREN
+                )
+                else after_body
+            )
+            if cls._tokens_are_dml(tokens[body_start:body_end]):
+                return True
+            pos = after_body
+            if pos < n and tokens[pos].token_type == sqlglot.TokenType.COMMA:
+                pos += 1
+                continue
+            break
+
+        return pos < n and tokens[pos].token_type in cls._DML_TOKEN_TYPES
+
     @classmethod
     def _is_dml_query(cls, query: str, dialect: Optional[str] = None) -> bool:
         q = (query or "").lstrip("\ufeff")
         if not q.strip():
             return False
-        if dialect == "POSTGRESQL":
+        d_upper = (dialect or "").upper()
+        if "PG" in d_upper or "POSTGRES" in d_upper:
             dialects = ("postgres",)
-        elif dialect == "GOOGLE_STANDARD_SQL":
+        elif d_upper in ("GOOGLESQL", "GOOGLE_STANDARD_SQL") or "GSQL" in d_upper:
             dialects = ("bigquery",)
         else:
             dialects = ("postgres", "bigquery")
@@ -232,27 +305,19 @@ class SpannerDB(DB):
                 tokens.pop(0)
             if not tokens:
                 return False
-            first = tokens[0]
-            if first.token_type in cls._DML_TOKEN_TYPES:
-                return True
-            if first.token_type == sqlglot.TokenType.WITH:
-                if (
-                    d == "postgres"
-                    and len(dialects) > 1
-                    and any(t.text == "#" for t in tokens)
-                ):
-                    continue
-                for idx in range(1, len(tokens)):
-                    if (
-                        tokens[idx].token_type in cls._DML_TOKEN_TYPES
-                        and tokens[idx - 1].token_type
-                        in (sqlglot.TokenType.L_PAREN, sqlglot.TokenType.R_PAREN)
-                    ):
-                        return True
-                return False
-            if d == "postgres" and len(dialects) > 1 and first.text == "#":
+            if (
+                d == "postgres"
+                and len(dialects) > 1
+                and (
+                    tokens[0].text == "#"
+                    or (
+                        tokens[0].token_type == sqlglot.TokenType.WITH
+                        and any(t.text == "#" for t in tokens)
+                    )
+                )
+            ):
                 continue
-            return False
+            return cls._tokens_are_dml(tokens)
 
         stripped = cls._strip_leading_comments_and_hints(q).upper()
         return bool(re.match(r"^(INSERT|UPDATE|DELETE|MERGE)\b", stripped))
@@ -326,6 +391,7 @@ class SpannerDB(DB):
 
                 def _tx_logic(transaction):
                     nonlocal result, eval_result, error
+                    result, eval_result, error = [], [], None
                     try:
                         rows_affected = transaction.execute_update(
                             query, timeout=self.query_timeout)
