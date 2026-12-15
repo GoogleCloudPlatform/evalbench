@@ -1,6 +1,7 @@
 """Subprocess tests for eval_server.py ALTS caller-policy startup wiring."""
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ def _probe_startup(localhost: bool) -> dict:
         "health_started": False,
         "server_created": False,
         "ports": [],
+        "logs": [],
         "error": None,
     }
 
@@ -56,6 +58,16 @@ def _probe_startup(localhost: bool) -> dict:
     sys.modules["eval_service"] = stub_eval_service
 
     import eval_server
+
+    class _LogRecorder(logging.Handler):
+        def emit(self, record):
+            captured["logs"].append(
+                [record.levelno, record.levelname, record.getMessage()]
+            )
+
+    absl_logger = eval_server.logging.get_absl_logger()
+    log_recorder = _LogRecorder()
+    absl_logger.addHandler(log_recorder)
 
     argv = ["eval_server.py", "--localhost"] if localhost else ["eval_server.py"]
     eval_server.flags.FLAGS(argv)
@@ -98,6 +110,8 @@ def _probe_startup(localhost: bool) -> dict:
             eval_server.main(["eval_server.py"])
     except Exception as e:
         captured["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        absl_logger.removeHandler(log_recorder)
 
     return captured
 
@@ -148,6 +162,10 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)
         self.assertEqual(out["ports"], [["secure", "[::]:50051"]])
+        self.assertFalse(
+            any(level >= logging.WARNING for level, _, _ in out["logs"]),
+            out["logs"],
+        )
 
     def test_alts_enforce_wires_allowed_callers_to_interceptor(self):
         out = self._run_probe(extra_env={
@@ -164,6 +182,36 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)
         self.assertEqual(out["ports"], [["secure", "[::]:50051"]])
+        self.assertFalse(
+            any(level >= logging.WARNING for level, _, _ in out["logs"]),
+            out["logs"],
+        )
+
+    def test_alts_warns_when_script_caller_is_not_in_allowed_callers(self):
+        out = self._run_probe(extra_env={
+            "EVALBENCH_CALLER_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
+            "EVALBENCH_SCRIPT_ALLOWED_CALLERS": (
+                "a@example.com, typo@example.com"
+            ),
+        })
+        self.assertIsNone(out["error"])
+        warnings = [
+            msg for level, _, msg in out["logs"] if level == logging.WARNING
+        ]
+        self.assertTrue(
+            any(
+                "EVALBENCH_SCRIPT_ALLOWED_CALLERS" in msg
+                and "EVALBENCH_ALLOWED_CALLERS" in msg
+                and "typo@example.com" in msg
+                for msg in warnings
+            ),
+            out["logs"],
+        )
+        self.assertFalse(
+            any(level >= logging.ERROR for level, _, _ in out["logs"]),
+            out["logs"],
+        )
 
     def test_alts_enforce_allows_empty_script_callers(self):
         out = self._run_probe(extra_env={
@@ -181,15 +229,20 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertEqual(out["servicer_caller_policy"], expected)
 
     def test_alts_enforce_without_allowed_callers_fails_before_binding(self):
-        out = self._run_probe(extra_env={
-            "EVALBENCH_CALLER_CHECK": "enforce",
-            "EVALBENCH_ALLOWED_CALLERS": "",
-        })
-        self.assertIsNotNone(out["error"])
-        self.assertTrue(out["error"].startswith("ValueError:"), out["error"])
-        self.assertFalse(out["health_started"])
-        self.assertFalse(out["server_created"])
-        self.assertEqual(out["ports"], [])
+        for script_callers in ("", "a@example.com"):
+            with self.subTest(script_callers=script_callers):
+                out = self._run_probe(extra_env={
+                    "EVALBENCH_CALLER_CHECK": "enforce",
+                    "EVALBENCH_ALLOWED_CALLERS": "",
+                    "EVALBENCH_SCRIPT_ALLOWED_CALLERS": script_callers,
+                })
+                self.assertIsNotNone(out["error"])
+                self.assertTrue(
+                    out["error"].startswith("ValueError:"), out["error"]
+                )
+                self.assertFalse(out["health_started"])
+                self.assertFalse(out["server_created"])
+                self.assertEqual(out["ports"], [])
 
     def test_alts_invalid_mode_fails_before_binding(self):
         out = self._run_probe(extra_env={
@@ -230,6 +283,10 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)
         self.assertEqual(out["ports"], [["secure", "[::]:50051"]])
+        self.assertFalse(
+            any(level >= logging.WARNING for level, _, _ in out["logs"]),
+            out["logs"],
+        )
 
 
 if __name__ == "__main__":

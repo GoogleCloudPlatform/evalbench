@@ -45,7 +45,7 @@ def safe_script_path(session_dir: str, script_path: object) -> str:
     Raises ValueError if `script_path` is not a non-empty string, contains NUL
     bytes or traversal segments, is not an absolute path inside `session_dir`,
     traverses or points to a symlink inside `session_dir`, or resolves to a
-    directory.
+    non-regular file (such as a directory or FIFO).
     """
     if (
         not isinstance(script_path, str)
@@ -95,9 +95,9 @@ def safe_script_path(session_dir: str, script_path: object) -> str:
         raise ValueError(
             f"Script path escapes session directory: {script_path!r}"
         )
-    if os.path.isdir(real_path):
+    if os.path.lexists(real_path) and not os.path.isfile(real_path):
         raise ValueError(
-            f"Script path must not be a directory: {script_path!r}"
+            f"Script path must be a regular file: {script_path!r}"
         )
     return real_path
 

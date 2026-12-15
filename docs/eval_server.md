@@ -14,7 +14,7 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 | `EVALBENCH_SCRIPT_ALLOWED_CALLERS` | The service accounts that can run `set_up_script` and `tear_down_script`, separated by commas. Empty by default. Callers must also be in `EVALBENCH_ALLOWED_CALLERS`. |
 | `EVALBENCH_CALLER_CHECK` | `log` (default): the server rejects no caller. It logs each caller and warns when a caller is not in the required allowlist. <br> `enforce`: callers missing from the required allowlist get `PERMISSION_DENIED`. |
 
-Start with `log` to find the service accounts of your callers. Then add them to the list and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
+Start with `log` to find the service accounts of your callers. Add them to `EVALBENCH_ALLOWED_CALLERS`, add script callers to `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
 
 With `enforce`:
 

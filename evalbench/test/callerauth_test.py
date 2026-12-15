@@ -7,6 +7,7 @@ from util.callerauth import CallerPolicy
 
 _CALLER = "caller-a@example.iam.gserviceaccount.com"
 _OTHER = "caller-b@example.iam.gserviceaccount.com"
+_STRANGER = "stranger@example.iam.gserviceaccount.com"
 
 
 def _alts(*accounts: bytes) -> dict:
@@ -60,11 +61,13 @@ class TestCallerPolicy(unittest.TestCase):
         policy = CallerPolicy.from_env({
             callerauth.CALLER_CHECK_SETTING: " Enforce ",
             callerauth.ALLOWED_CALLERS_SETTING: f" {_CALLER} ,, {_OTHER},",
-            callerauth.SCRIPT_ALLOWED_CALLERS_SETTING: f" , {_CALLER} , ",
+            callerauth.SCRIPT_ALLOWED_CALLERS_SETTING: (
+                f" , {_CALLER} ,, {_OTHER} , "
+            ),
         })
         self.assertTrue(policy.enforce)
         self.assertEqual(policy.allowed_callers, {_CALLER, _OTHER})
-        self.assertEqual(policy.script_allowed_callers, {_CALLER})
+        self.assertEqual(policy.script_allowed_callers, {_CALLER, _OTHER})
 
     def test_permits_only_the_listed_callers(self):
         policy = CallerPolicy(
@@ -74,10 +77,12 @@ class TestCallerPolicy(unittest.TestCase):
         )
         self.assertTrue(policy.permits(_CALLER))
         self.assertTrue(policy.permits(_OTHER))
+        self.assertFalse(policy.permits(_STRANGER))
         self.assertFalse(policy.permits(_CALLER.upper()))
         self.assertFalse(policy.permits(None))
         self.assertTrue(policy.permits_scripts(_CALLER))
         self.assertFalse(policy.permits_scripts(_OTHER))
+        self.assertFalse(policy.permits_scripts(_STRANGER))
         self.assertFalse(policy.permits_scripts(_CALLER.upper()))
         self.assertFalse(policy.permits_scripts(None))
 
@@ -103,13 +108,19 @@ class TestCallerPolicy(unittest.TestCase):
 
     def test_rejects_enforce_without_a_permitted_caller(self):
         for callers in ("", " , "):
-            with self.subTest(callers=callers):
-                with self.assertRaisesRegex(
-                        ValueError, callerauth.ALLOWED_CALLERS_SETTING):
-                    CallerPolicy.from_env({
-                        callerauth.CALLER_CHECK_SETTING: "enforce",
-                        callerauth.ALLOWED_CALLERS_SETTING: callers,
-                    })
+            for script_callers in ("", _CALLER):
+                with self.subTest(
+                    callers=callers, script_callers=script_callers
+                ):
+                    with self.assertRaisesRegex(
+                            ValueError, callerauth.ALLOWED_CALLERS_SETTING):
+                        CallerPolicy.from_env({
+                            callerauth.CALLER_CHECK_SETTING: "enforce",
+                            callerauth.ALLOWED_CALLERS_SETTING: callers,
+                            callerauth.SCRIPT_ALLOWED_CALLERS_SETTING: (
+                                script_callers
+                            ),
+                        })
 
     def test_log_without_a_permitted_caller_is_valid(self):
         policy = CallerPolicy.from_env(

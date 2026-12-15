@@ -37,7 +37,11 @@ from util import class_loader
 from util import get_SessionManager
 from util.scriptrunner import run_script
 import sys
-from util.sessionmgr import SESSION_RESOURCES_PATH
+from util.sessionmgr import (
+    SESSION_RESOURCES_PATH,
+    safe_script_path,
+    validate_session_id,
+)
 from util.eval_executor import get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
@@ -49,7 +53,6 @@ from container.config import (
     reject_server_owned_settings,
 )
 from container.pool_router import SlotWaitTimedOut
-from util.sessionmgr import safe_script_path, validate_session_id
 from dataset.dataset import load_dataset_from_json, server_env_names
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
@@ -383,14 +386,14 @@ def _run_tear_down_script(
     if not config or not session_dir:
         return
     tear_down_script = config.get("tear_down_script")
-    if not tear_down_script:
+    if tear_down_script is None or tear_down_script == "":
         return
     try:
         resolved_script = safe_script_path(session_dir, tear_down_script)
     except ValueError as e:
         logging.warning("Eval: Refusing to run tear_down_script: %s", e)
         return
-    if os.path.exists(resolved_script):
+    if os.path.isfile(resolved_script):
         logging.info(
             f"Eval: Executing tear_down_script '{resolved_script}'")
         run_script(resolved_script, session_dir, "teardown")
@@ -693,7 +696,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             set_up_script = resolved_scripts.get("set_up_script")
             if set_up_script:
-                if os.path.exists(set_up_script):
+                if os.path.isfile(set_up_script):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
                     set_up_ran = True

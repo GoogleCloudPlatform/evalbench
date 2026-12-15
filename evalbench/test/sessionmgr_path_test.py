@@ -117,8 +117,12 @@ def test_safe_script_path_allows_symlink_above_session_dir(tmp_path):
     (real_root / "sid").mkdir()
     script = session_dir / "setup.sh"
     script.write_text("#!/bin/bash\n")
-    assert safe_script_path(str(session_dir), str(script)) == os.path.realpath(
-        str(script)
+    expected = os.path.realpath(str(script))
+    assert safe_script_path(str(session_dir), str(script)) == expected
+    # Also accept a script path already expressed via the canonical root.
+    canonical_script = real_root / "sid" / "setup.sh"
+    assert (
+        safe_script_path(str(session_dir), str(canonical_script)) == expected
     )
 
 
@@ -128,6 +132,10 @@ def test_safe_script_path_allows_symlink_above_session_dir(tmp_path):
         None,
         "",
         "   ",
+        False,
+        0,
+        [],
+        {},
         123,
         ["setup.sh"],
         True,
@@ -181,12 +189,15 @@ def test_safe_script_path_rejects_symlinks(session_root, tmp_path):
     real_subdir.mkdir()
     int_dir_link = session_dir / "int_dir"
     os.symlink(real_subdir, int_dir_link)
+    dangling_link = session_dir / "dangling.sh"
+    os.symlink(session_dir / "missing.sh", dangling_link)
 
     for linked in (
         ext_file_link,
         int_file_link,
         ext_dir_link / "outside.sh",
         int_dir_link / "setup.sh",
+        dangling_link,
     ):
         with pytest.raises(ValueError):
             safe_script_path(str(session_dir), str(linked))
@@ -195,6 +206,17 @@ def test_safe_script_path_rejects_symlinks(session_root, tmp_path):
     os.symlink(session_dir, symlinked_session)
     with pytest.raises(ValueError):
         safe_script_path(str(symlinked_session), str(symlinked_session / "real.sh"))
+
+
+def test_safe_script_path_rejects_fifo(session_root):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo is unavailable on this platform")
+    session_dir = session_root / "sid"
+    session_dir.mkdir()
+    fifo_path = session_dir / "pipe.sh"
+    os.mkfifo(fifo_path)
+    with pytest.raises(ValueError):
+        safe_script_path(str(session_dir), str(fifo_path))
 
 
 def test_prune_removes_symlink_but_keeps_target(session_root, manager):

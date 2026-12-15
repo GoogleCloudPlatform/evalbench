@@ -122,6 +122,18 @@ async def _serve():
             ", ".join(sorted(caller_policy.allowed_callers)) or "none",
             ", ".join(sorted(caller_policy.script_allowed_callers)) or "none",
         )
+        if caller_policy.allowed_callers:
+            unlisted_script_callers = sorted(
+                caller_policy.script_allowed_callers
+                - caller_policy.allowed_callers
+            )
+            if unlisted_script_callers:
+                logging.warning(
+                    "%s includes callers not in %s: %s",
+                    callerauth.SCRIPT_ALLOWED_CALLERS_SETTING,
+                    callerauth.ALLOWED_CALLERS_SETTING,
+                    ", ".join(unlisted_script_callers),
+                )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)
 

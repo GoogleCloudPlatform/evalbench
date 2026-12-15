@@ -52,15 +52,17 @@ local Docker/Podman containers, and standard Cloud Build containers.
   Flag any PR that replaces HTTP `:8000` probes with gRPC probes on `:50051`.
 - **Caller allowlist, script allowlist, and session owner.** On the ALTS server,
   `SessionManagerInterceptor` checks the ALTS identity of the caller against
-  `EVALBENCH_ALLOWED_CALLERS` (`util/callerauth.py`), and then the owner of the
-  session. gRPC gives the identity only to the handler, so the checks run in
-  `_guarded_handler`, before the RPC method and before `create_session()`.
-  `EvalServicer` also checks `EVALBENCH_SCRIPT_ALLOWED_CALLERS` and confines
-  `set_up_script`/`tear_down_script` inside `session_dir` (`safe_script_path`)
-  at both `EvalConfig` and `Eval`. Flag any PR that creates a session or runs an
-  RPC method before these checks, that logs a rejection at ERROR (the release
+  `EVALBENCH_ALLOWED_CALLERS` (`util/callerauth.py`), and then checks the
+  session owner. gRPC gives the identity only to the handler, so these checks
+  run in `_guarded_handler`, before the RPC method and before
+  `create_session()`. Flag any PR that creates a session or runs an RPC method
+  before these interceptor checks, that logs a rejection at ERROR (the release
   gate fails on it), or that adds a streaming RPC method that is not an async
-  generator. `--localhost` skips caller checks, while script path confinement
+  generator. Inside `EvalConfig` and `Eval`, `EvalServicer` also checks
+  `EVALBENCH_SCRIPT_ALLOWED_CALLERS` and confines
+  `set_up_script`/`tear_down_script` inside `session_dir` (`safe_script_path`).
+  Flag any PR that writes resources or runs scripts before these `EvalServicer`
+  checks. `--localhost` skips caller checks, while script path confinement
   still applies in all server modes.
 - **Blocking the gRPC asyncio event loop (#682).** `eval_server.py` runs one
   asyncio loop that drives RPCs and the `/healthz` heartbeat. Long evaluations
