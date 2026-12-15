@@ -23,6 +23,36 @@ class AlloyDBTest(unittest.TestCase):
 
     @patch("databases.alloydb.sqlalchemy.create_engine")
     @patch("databases.alloydb.get_connector")
+    @patch("databases.postgres.get_adc_user_email")
+    def test_adc_init(self, mock_get_email, mock_get_connector, mock_create_engine):
+        mock_get_email.return_value = "dummy@google.com"
+        mock_connector = MagicMock()
+        mock_get_connector.return_value = mock_connector
+
+        db_config = {
+            "database_path": "projects/p/locations/l/clusters/c/instances/i",
+            "database_name": "db",
+            "db_type": "alloydb",
+            "max_executions_per_minute": 10,
+            "nl_config": {},
+        }
+
+        alloydb = AlloyDB(db_config)
+
+        # Verify that use_adc is True (inherited from PGDB) and username derives from ADC email
+        self.assertTrue(alloydb.use_adc)
+        self.assertEqual(alloydb.username, "dummy@google.com")
+
+        creator = mock_create_engine.call_args.kwargs["creator"]
+        creator()
+        mock_connector.connect.assert_called_once()
+        _, kwargs = mock_connector.connect.call_args
+        self.assertEqual(kwargs["user"], "dummy@google.com")
+        self.assertTrue(kwargs["enable_iam_auth"])
+        self.assertEqual(kwargs["ip_type"], AlloyDBIPTypes.PUBLIC)
+
+    @patch("databases.alloydb.sqlalchemy.create_engine")
+    @patch("databases.alloydb.get_connector")
     def test_ip_type_defaults_and_variants(self, mock_get_connector, mock_create_engine):
         cases = [
             (None, AlloyDBIPTypes.PUBLIC),
