@@ -32,6 +32,13 @@ def is_valid_gcs_uri(uri: Any) -> bool:
 RESULT_BEGIN = "===EVALBENCH_CASE_RESULT_BEGIN==="
 RESULT_END = "===EVALBENCH_CASE_RESULT_END==="
 
+_RESULT_BEGIN_LINE_RE = re.compile(
+    rf"^{re.escape(RESULT_BEGIN)}\r?$", re.MULTILINE
+)
+_RESULT_END_LINE_RE = re.compile(
+    rf"^{re.escape(RESULT_END)}\r?$", re.MULTILINE
+)
+
 
 @dataclass
 class CaseResult:
@@ -57,8 +64,9 @@ class CaseResult:
     # "infrastructure". None when the case itself reported the error.
     failure_category: Optional[str] = None
     # Where the case pod uploaded its sandbox home, when
-    # `reporting.gcs_artifacts` is configured. Set on failures too: those are
-    # the cases worth debugging.
+    # `reporting.gcs_artifacts` is configured. Populated from succeeded pods;
+    # failed Kubernetes Jobs ignore `RESULT_BEGIN` payloads, though the pod
+    # still uploads its sandbox archive to GCS on caught crashes for debugging.
     artifact_uri: Optional[str] = None
 
     @property
@@ -235,18 +243,18 @@ def extract_result_payload(logs: str) -> Optional[dict]:
     """
     import json
 
-    # The case runner escapes `=` inside the payload (see
-    # `case_runner._emit`), so a marker can only occur where the runner wrote
-    # one, never inside a prompt or agent output it echoes.
-    begin = logs.rfind(RESULT_BEGIN)
-    if begin == -1:
+    # The case runner writes each marker on its own line and escapes `=` inside
+    # the payload (see `case_runner._emit`), so line-anchored markers only match
+    # standalone delimiter lines, never text embedded inside another log line.
+    begin_matches = list(_RESULT_BEGIN_LINE_RE.finditer(logs))
+    if not begin_matches:
         return None
-    start = begin + len(RESULT_BEGIN)
-    end = logs.find(RESULT_END, start)
-    if end == -1:
+    last_begin = begin_matches[-1]
+    end_match = _RESULT_END_LINE_RE.search(logs, last_begin.end())
+    if end_match is None:
         return None
     try:
-        payload = json.loads(logs[start:end].strip())
+        payload = json.loads(logs[last_begin.end():end_match.start()].strip())
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
