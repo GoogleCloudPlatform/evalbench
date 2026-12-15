@@ -11,8 +11,8 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 | **Setting** | **Description** |
 | ----------- | --------------- |
 | `EVALBENCH_ALLOWED_CALLERS` | The service accounts that can call the server, separated by commas. |
-| `EVALBENCH_SCRIPT_ALLOWED_CALLERS` | The service accounts that can run `set_up_script` and `tear_down_script`, separated by commas. Empty by default. |
-| `EVALBENCH_CALLER_CHECK` | `log` (default): the server rejects no caller. It logs each caller, and a warning for a caller that is not in the list. <br> `enforce`: a caller that is not in the list gets `PERMISSION_DENIED`. |
+| `EVALBENCH_SCRIPT_ALLOWED_CALLERS` | The service accounts that can run `set_up_script` and `tear_down_script`, separated by commas. Empty by default. Callers must also be in `EVALBENCH_ALLOWED_CALLERS`. |
+| `EVALBENCH_CALLER_CHECK` | `log` (default): the server rejects no caller. It logs each caller and warns when a caller is not in the required allowlist. <br> `enforce`: callers missing from the required allowlist get `PERMISSION_DENIED`. |
 
 Start with `log` to find the service accounts of your callers. Then add them to the list and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
 
@@ -26,8 +26,8 @@ With `enforce`:
 
 ## Script path rules
 
-In server mode (both ALTS and `--localhost`), `set_up_script` and `tear_down_script` paths are checked on both `EvalConfig` and `Eval`. Each path must resolve inside the session directory with no symlinks or `..` traversal, or the RPC fails with `INVALID_ARGUMENT`.
+In server mode (both ALTS and `--localhost`), upload setup and teardown scripts as `EvalConfig` resources. The server checks `set_up_script` and `tear_down_script` paths on both `EvalConfig` and `Eval`. Each path must resolve inside the session directory with no symlinks or `..` traversal, or the RPC fails with `INVALID_ARGUMENT`.
 
 ## Local server
 
-A server that you start with `--localhost` does not use ALTS and checks no caller. By default, it accepts connections from the same machine only.
+A server started with `--localhost` does not use ALTS and checks no caller. Setup and teardown scripts stay enabled, while script path rules still apply. By default, it accepts connections from the same machine only.
