@@ -64,7 +64,6 @@ _LOCALHOST = flags.DEFINE_bool(
     "another interface.",
 )
 
-CLOUD_RUN = os.getenv("CLOUD_RUN", False)
 PORT = os.getenv("PORT", 50051)
 # Each inbound message on any EvalService RPC may be up to 32 MiB
 # (gRPC default: 4 MiB) so EvalConfigRequest can bundle large resources.
@@ -97,13 +96,11 @@ async def _serve():
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,
-        cloud_run=bool(CLOUD_RUN),
         env_host=os.getenv("EVALBENCH_HOST"),
     )
-    if _LOCALHOST.value or CLOUD_RUN:
+    if _LOCALHOST.value:
         logging.info("Using localhost server insecure credentials per flag")
-        # On Cloud Run, the platform controls access to the container.
-        if not CLOUD_RUN and not bindhost.is_loopback(host):
+        if not bindhost.is_loopback(host):
             logging.warning(
                 "EVALBENCH_HOST=%s: the server accepts connections without "
                 "authentication from other machines.", host,

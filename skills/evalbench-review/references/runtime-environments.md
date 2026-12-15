@@ -26,7 +26,7 @@ local Docker/Podman containers, and standard Cloud Build containers.
 
 | Component | Default mode | Insecure / non-ALTS override | Bind / dial behavior |
 |---|---|---|---|
-| `evalbench/eval_server.py` | ALTS (`grpc.alts_server_credentials()`) | `--localhost` flag or `CLOUD_RUN` env var | ALTS and `CLOUD_RUN` bind `[::]:$PORT`. `--localhost` without `CLOUD_RUN` binds `127.0.0.1:$PORT` (`util/bindhost.py`, #722). `EVALBENCH_HOST` overrides both. |
+| `evalbench/eval_server.py` | ALTS (`grpc.alts_server_credentials()`) | `--localhost` flag | ALTS binds `[::]:$PORT`. `--localhost` binds `127.0.0.1:$PORT` (`util/bindhost.py`, #722). `EVALBENCH_HOST` overrides both. |
 | `evalbench/client/eval_client.py` (`--endpoint=local`) | ALTS (`grpc.alts_channel_credentials()`) | `EVALBENCH_INSECURE=true` | Dials `$EVALBENCH_HOST:$PORT` (defaults `localhost:50051`). |
 | `evalbench/client/eval_client.py` (`--endpoint=<host>`) | TLS + Google OIDC ID token | None | Dials `<host>:443` with `composite_channel_credentials` (SSL + `fetch_id_token`). |
 
