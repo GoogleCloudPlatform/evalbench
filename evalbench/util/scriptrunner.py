@@ -1,14 +1,76 @@
 import os
 import subprocess
 import sys
+from typing import Iterable, Mapping, Optional
 from absl import logging
+
+SCRIPT_ENV_VARS_SETTING = "EVALBENCH_SCRIPT_ENV_VARS"
+
+# Safe base environment variables forwarded to setup and teardown scripts in
+# server mode. Extra names can be added with EVALBENCH_SCRIPT_ENV_VARS.
+DEFAULT_SERVER_SCRIPT_ENV_VARS: frozenset[str] = frozenset({
+    "PATH",
+    "HOME",
+    "VIRTUAL_ENV",
+    "CLOUDSDK_CONFIG",
+    "GCLOUD_CONFIG",
+    "GOOGLE_CLOUD_PROJECT",
+    "EVAL_GCP_PROJECT_ID",
+    "EVAL_GCP_PROJECT_REGION",
+    "UV_CACHE_DIR",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+})
+
+
+def server_script_env_names(
+    environ: Optional[Mapping[str, str]] = None,
+) -> frozenset[str]:
+    """Returns environment variable names forwarded to scripts in server mode.
+
+    Starts from `DEFAULT_SERVER_SCRIPT_ENV_VARS` and adds any comma-separated
+    names configured in `EVALBENCH_SCRIPT_ENV_VARS`.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(SCRIPT_ENV_VARS_SETTING, "")
+    extra = frozenset(name.strip() for name in raw.split(",") if name.strip())
+    return DEFAULT_SERVER_SCRIPT_ENV_VARS | extra
+
+
+def build_script_env(
+    environ: Mapping[str, str],
+    allowed_env_names: Optional[Iterable[str]] = None,
+    env_updates: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Builds the subprocess environment for `run_script`.
+
+    When `allowed_env_names` is None (CLI mode), copies `environ` in full.
+    When `allowed_env_names` is provided (server mode), copies only variables
+    whose names appear in `allowed_env_names`, then merges `env_updates`.
+    """
+    if allowed_env_names is None:
+        env = dict(environ)
+    else:
+        allowed = set(allowed_env_names)
+        env = {k: v for k, v in environ.items() if k in allowed}
+    if env_updates:
+        env.update(env_updates)
+    return env
 
 
 def run_script(
     script_path: str,
     session_dir: str,
     label: str = "script",
-    env_updates: dict = None
+    env_updates: dict = None,
+    allowed_env_names: Optional[Iterable[str]] = None,
 ) -> int:
     """Runs a shell script, capturing and logging all output to stdout and a file.
 
@@ -18,6 +80,9 @@ def run_script(
         label: A descriptive name for the script (e.g. 'setup') to use in the log filename.
         env_updates: Optional dictionary of environment variables to merge
                      into the script's environment.
+        allowed_env_names: Optional allowlist of environment variable names to
+                           copy from `os.environ`. When None, copies all of
+                           `os.environ` (CLI behavior).
 
     Returns:
         The return code of the process, or -1 if execution failed.
@@ -41,9 +106,11 @@ def run_script(
     try:
         with open(log_file_path, "w", encoding="utf-8") as log_file:
 
-            env = os.environ.copy()
-            if env_updates:
-                env.update(env_updates)
+            env = build_script_env(
+                os.environ,
+                allowed_env_names=allowed_env_names,
+                env_updates=env_updates,
+            )
 
             # Use bash explicitly to execute the shell script
             # Merge stderr into stdout using STDOUT so all outputs are chronologically interleaved

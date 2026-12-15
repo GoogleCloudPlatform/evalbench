@@ -22,6 +22,12 @@ With `enforce`:
 - A session belongs to the caller that created it. A different caller gets `PERMISSION_DENIED` on that session.
 - After a restart of the server, an RPC on an earlier session gets `FAILED_PRECONDITION` (`Session not configured`). The client must start a new session.
 
+## Script environment variables
+
+In server mode, `set_up_script` and `tear_down_script` do not inherit the full server environment. The server forwards only a safe base allowlist (`PATH`, `HOME`, `VIRTUAL_ENV`, `CLOUDSDK_CONFIG`, `GCLOUD_CONFIG`, `GOOGLE_CLOUD_PROJECT`, `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `UV_CACHE_DIR`, `TMPDIR`, `LANG`, `LC_ALL`, and standard HTTP proxy variables).
+
+To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_ENV_VARS` to a comma-separated list of variable names. Local CLI runs (`evalbench.py`) keep their full environment unchanged.
+
 ## Local server
 
 A server that you start with `--localhost` does not use ALTS and checks no caller. By default, it accepts connections from the same machine only.

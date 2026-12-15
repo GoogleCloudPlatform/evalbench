@@ -35,7 +35,7 @@ from util.config import with_agent_version, with_containerization_override
 from util import callerauth
 from util import class_loader
 from util import get_SessionManager
-from util.scriptrunner import run_script
+from util.scriptrunner import run_script, server_script_env_names
 import sys
 from util.sessionmgr import SESSION_RESOURCES_PATH
 from util.eval_executor import get_container_eval_executor, get_eval_executor
@@ -326,7 +326,12 @@ def _run_tear_down_script(
     if os.path.exists(tear_down_script):
         logging.info(
             f"Eval: Executing tear_down_script '{tear_down_script}'")
-        run_script(tear_down_script, session_dir, "teardown")
+        run_script(
+            tear_down_script,
+            session_dir,
+            "teardown",
+            allowed_env_names=server_script_env_names(),
+        )
     else:
         logging.error(
             f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
@@ -592,7 +597,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
                     set_up_ran = True
-                    run_script(set_up_script, session_dir, "setup")
+                    run_script(
+                        set_up_script,
+                        session_dir,
+                        "setup",
+                        allowed_env_names=server_script_env_names(),
+                    )
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
