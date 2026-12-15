@@ -269,10 +269,11 @@ class TestScoreModule(unittest.TestCase):
             "dataform_cloud_compile", base_cfg, {}, eval_item, {}
         )
         self.assertEqual(
-            dynamic_instances[0].allowed_repository_id, "evalbench-job-99"
+            dynamic_instances[0].allowed_repository_ids, {"evalbench-job-99"}
         )
 
-        # Static mode: inherits experiment_config["dataform_repository"].
+        # Static + dynamic config in local mode: allows both evalbench-{job_id}
+        # (when setup scripts override static config) and the static repo.
         static_instances = score.get_scorer_instance(
             "dataform_cloud_run",
             base_cfg,
@@ -281,7 +282,8 @@ class TestScoreModule(unittest.TestCase):
             {},
         )
         self.assertEqual(
-            static_instances[0].allowed_repository_id, "team-static-repo"
+            static_instances[0].allowed_repository_ids,
+            {"evalbench-job-99", "team-static-repo"},
         )
 
 

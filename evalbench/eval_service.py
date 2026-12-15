@@ -506,6 +506,45 @@ _EVAL_CONFIG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 
 
+def _reject_static_dataform_overrides(config: object) -> None:
+    """Rejects client-supplied static Dataform repository overrides on eval_server."""
+    if not isinstance(config, dict):
+        return
+    if config.get("dataform_repository"):
+        raise ValueError(
+            "A run config sent to the eval server cannot set "
+            "`dataform_repository`. Dynamic per-job repositories are enforced."
+        )
+    scorers = config.get("scorers")
+    if not isinstance(scorers, dict):
+        return
+    for scorer_name, scorer_cfg in scorers.items():
+        if not isinstance(scorer_cfg, dict):
+            continue
+        is_df_cloud = (
+            scorer_name in ("dataform_cloud_compile", "dataform_cloud_run")
+            or scorer_cfg.get("type")
+            in ("dataform_cloud_compile", "dataform_cloud_run")
+            or "dataform_cloud_compile" in scorer_cfg
+            or "dataform_cloud_run" in scorer_cfg
+        )
+        if not is_df_cloud:
+            continue
+        nested = (
+            scorer_cfg.get("dataform_cloud_compile")
+            or scorer_cfg.get("dataform_cloud_run")
+            or scorer_cfg
+        )
+        if isinstance(nested, dict) and (
+            nested.get("repository_id") or nested.get("dataform_repository")
+        ):
+            raise ValueError(
+                f"A run config sent to the eval server cannot set "
+                f"`repository_id` or `dataform_repository` on scorer "
+                f"{scorer_name!r}."
+            )
+
+
 def _apply_eval_config(
     request,
     session_id: str,
@@ -524,6 +563,7 @@ def _apply_eval_config(
         reject_server_owned_settings(experiment_config)
         if isinstance(experiment_config, dict):
             get_script_timeout(experiment_config)
+        _reject_static_dataform_overrides(experiment_config)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
