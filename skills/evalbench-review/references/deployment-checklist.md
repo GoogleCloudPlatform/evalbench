@@ -36,9 +36,9 @@ Consequences to check:
 - Code reachable only from the frontend still runs on GKE if it's imported at
   module load. Cloud Run has no eval server, so eval-server-only work silently
   never happens there.
-- `eval_server.py` serves with ALTS on `[::]` by default (GKE only), serves
-  without ALTS on `[::]` when `CLOUD_RUN` is set, and binds `127.0.0.1` with
-  `--localhost` unless `EVALBENCH_HOST` is set (`util/bindhost.py`, #722).
+- `eval_server.py` serves with ALTS on `[::]` by default (GKE only) and binds
+  `127.0.0.1` without ALTS with `--localhost`, unless `EVALBENCH_HOST` is set
+  (`util/bindhost.py`, #722). `CLOUD_RUN` does not affect `eval_server.py`.
   A container that publishes port `50051` and starts the server with
   `--localhost` must set `EVALBENCH_HOST=0.0.0.0`, and matching local/CI
   clients must set `EVALBENCH_INSECURE=true` (`#336`, `#629`).
