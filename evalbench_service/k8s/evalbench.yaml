@@ -134,7 +134,10 @@ spec:
       - name: tmp-volume
         emptyDir: {}
       # Dedicated 200Gi generic ephemeral disk for /tmp/uv-cache. Keeps 50+ GiB
-      # of uv caches off the 100GB node boot disk and resets clean on restart.
+      # of uv caches off the 100GB node boot disk. The PVC is owned by the Pod,
+      # so it resets clean on Pod recreation (rollout or `kubectl delete pod`),
+      # not on in-place container restarts (entrypoint.sh prunes unreachable
+      # entries on container startup).
       - name: uv-cache
         ephemeral:
           volumeClaimTemplate:

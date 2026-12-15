@@ -215,7 +215,7 @@ class TestServerDeploymentManifests(unittest.TestCase):
         doc = self._load_manifest(_EVALBENCH_YAML)
         spec = doc["spec"]
         self.assertEqual(spec["replicas"], 1)
-        self.assertEqual(spec["strategy"]["type"], "Recreate")
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
 
         pod_spec = spec["template"]["spec"]
         container = pod_spec["containers"][0]
@@ -237,6 +237,14 @@ class TestServerDeploymentManifests(unittest.TestCase):
         self.assertEqual(uv_claim_spec["storageClassName"], "standard-rwo")
         self.assertEqual(uv_claim_spec["accessModes"], ["ReadWriteOnce"])
         self.assertEqual(uv_claim_spec["resources"]["requests"]["storage"], "200Gi")
+
+    def test_entrypoint_prunes_writable_uv_cache_on_gke_startup(self):
+        entrypoint = os.path.join(_REPO_ROOT, "evalbench_service", "entrypoint.sh")
+        with open(entrypoint, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("UV_CACHE_DIR", content)
+        self.assertIn("uv cache prune --no-progress", content)
+        self.assertIn("timeout 60 uv cache prune", content)
 
 
 class TestExampleContainerizedConfig(unittest.TestCase):

@@ -146,7 +146,9 @@ Jobs (`evalbench/container/`).
 
 - **Production vs. test securityContext disparity (#761).** `evalbench.yaml`
   runs as `runAsUser: 0` with `readOnlyRootFilesystem: false`, 30 CPU / 112Gi,
-  a 200Gi generic ephemeral disk (`standard-rwo`) at `/tmp/uv-cache`,
+  a 200Gi generic ephemeral disk (`standard-rwo`) at `/tmp/uv-cache` (resets on
+  Pod recreation, not in-place container restart; `entrypoint.sh` prunes
+  unreachable cache entries on GKE startup),
   the 1000Gi RWO SSD PVC at `/tmp_sessions`, and GCS Fuse at `/tmp_session_files`
   (requiring `gke-gcsfuse/volumes: "true"`). `evalbench-test.yaml` runs as
   non-root `runAsUser: 65532` with `readOnlyRootFilesystem: true`,
