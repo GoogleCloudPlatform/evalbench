@@ -32,6 +32,12 @@ Every evaluation — agentic or NL2SQL — is driven by a run config that points
 | [NL2SQL dataset format](/docs/configs/dataset-config.md) | Evaluation items for single-turn SQL evaluations: prompts, golden SQL, eval queries. |
 | [Database config](/docs/configs/db-config.md) | Connection details per database and the list of supported dialects. |
 
+## Eval server
+
+| Doc | Contents |
+|---|---|
+| [Eval server](/docs/eval_server.md) | Which callers can use the gRPC eval server: the caller allowlist and the session owner. |
+
 ## Scoring
 
 | Doc | Contents |
