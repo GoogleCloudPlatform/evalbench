@@ -160,7 +160,7 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   `EVALBENCH_SERVER_CONTAINER: evalbench-test-eval` (#761). A change to
   `evalbench.yaml` that skips `evalbench-test.yaml` leaves the test environment
   diverged.
-- **Capacity.** Prod requests equal limits at **20 CPU / 80Gi**. Raising default
+- **Capacity.** Prod requests equal limits at **30 CPU / 112Gi**. Raising default
   `runners:` concurrency, per-scenario memory, or adding an in-memory cache is a
   capacity change against that ceiling — flag it explicitly.
 - **Singleton Deployment & HPA/PVC invariant.** `pvc.yaml` is `ReadWriteOnce`,
@@ -207,7 +207,7 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
 `us-central1-docker.pkg.dev/evalbench-dev/cr-images/eval_server:latest` (also
 updated by `.ci/release.cloudbuild.yaml`).
 
-- **4 CPU / 8Gi**, versus GKE's 20/80Gi. Work sized for the cluster OOMs here.
+- **4 CPU / 8Gi**, versus GKE's 30/112Gi. Work sized for the cluster OOMs here.
 - `--port=3000`, `CLOUD_RUN=True`, `min-instances=1`, `--no-cpu-throttling`,
   internal ingress on `cr-infra-vpc-network`.
 - GCS volume at `/tmp_session_files`; no PVC. The Cloud Run service account
