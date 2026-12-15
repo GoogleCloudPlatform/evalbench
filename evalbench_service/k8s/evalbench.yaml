@@ -63,6 +63,10 @@ spec:
         # changing env restarts the singleton server pod).
         - name: EVALBENCH_WORKER_POOLS
           value: evalbench-worker-pool-1,evalbench-worker-pool-2
+        # Cluster-wide per-pool concurrency cap (150 x 2 pools = 300 concurrent
+        # cases; sized for 2 x 12 n2-standard-16 worker nodes at 4 GiB/case).
+        - name: EVALBENCH_MAX_CONCURRENT_PER_POOL
+          value: "150"
         # Comma-separated modules permitted for `generator_class` and
         # `connector_class` in client configs. Empty blocks all custom classes.
         - name: EVALBENCH_CUSTOM_CLASS_MODULES
