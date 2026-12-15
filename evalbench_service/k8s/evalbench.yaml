@@ -67,6 +67,15 @@ spec:
         # `connector_class` in client configs. Empty blocks all custom classes.
         - name: EVALBENCH_CUSTOM_CLASS_MODULES
           value: ""
+        # Optional Secret for caller policy settings (EVALBENCH_CALLER_CHECK,
+        # EVALBENCH_ALLOWED_CALLERS, EVALBENCH_SCRIPT_ALLOWED_CALLERS). Clusters
+        # without this Secret start in `log` mode. Using a Secret instead of a
+        # ConfigMap prevents the server's service account from editing its own
+        # allowlist.
+        envFrom:
+        - secretRef:
+            name: evalbench-caller-policy
+            optional: true
         imagePullPolicy: Always
         name: evalbench-eval
         resources:

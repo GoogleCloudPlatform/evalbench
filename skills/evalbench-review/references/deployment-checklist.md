@@ -21,7 +21,7 @@ tests will tell you.
 
 | Mode | Detected by | supervisord conf | Processes started |
 |---|---|---|---|
-| GKE | `KUBERNETES_SERVICE_HOST` is set | `supervisord_evalbench.conf` | `evalbench/eval_server.py` only |
+| GKE | `KUBERNETES_SERVICE_HOST` is set | `supervisord_evalbench.conf` | `evalbench/eval_server.py` + `exit_on_fatal` eventlistener (stops PID 1 on `PROCESS_STATE_FATAL`) |
 | Cloud Run | `CLOUD_RUN == "True"` | `supervisord_cloudrun.conf` | viewer frontend + `viewer/run_precompute.py` — **no gRPC eval server** |
 | Local / container | neither | `supervisord_combined.conf` | frontend + eval server + precompute, `PRECOMPUTE_INTERVAL=30` |
 

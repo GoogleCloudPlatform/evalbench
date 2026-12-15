@@ -15,6 +15,8 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 
 Start with `log` to find the service accounts of your callers. Then add them to the list and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
 
+In Kubernetes (`evalbench_service/k8s/evalbench.yaml`), the server Deployment loads these variables from an optional Secret named `evalbench-caller-policy` (`envFrom.secretRef` with `optional: true`). Clusters without that Secret start in `log` mode. If the server fails startup repeatedly (`FATAL`), `supervisord` exits PID 1 so Kubernetes enters `CrashLoopBackOff` right away.
+
 With `enforce`:
 
 - The server does not start if the list is empty.
