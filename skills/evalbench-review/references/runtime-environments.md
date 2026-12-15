@@ -50,6 +50,15 @@ local Docker/Podman containers, and standard Cloud Build containers.
   complete. Keep HTTP `/healthz` and `/readyz` on port `8000` (`util/health.py`)
   for Kubernetes probes and TCP health checks on port `50051` for DirectPath.
   Flag any PR that replaces HTTP `:8000` probes with gRPC probes on `:50051`.
+- **Caller allowlist and session owner.** On the ALTS server,
+  `SessionManagerInterceptor` checks the ALTS identity of the caller against
+  `EVALBENCH_ALLOWED_CALLERS` (`util/callerauth.py`), and then the owner of the
+  session. gRPC gives the identity only to the handler, so the checks run in
+  `_guarded_handler`, before the RPC method and before `create_session()`. Flag
+  any PR that creates a session or runs an RPC method before these checks, that
+  logs a rejection at ERROR (the release gate fails on it), or that adds a
+  streaming RPC method that is not an async generator. `--localhost` has no
+  caller check.
 - **Blocking the gRPC asyncio event loop (#682).** `eval_server.py` runs one
   asyncio loop that drives RPCs and the `/healthz` heartbeat. Long evaluations
   must run on dedicated pools in `util/eval_executor.py` (`get_eval_executor()`

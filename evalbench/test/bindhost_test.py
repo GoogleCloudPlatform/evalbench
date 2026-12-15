@@ -86,7 +86,12 @@ class EvalServerCloudRunIgnoredTest(unittest.TestCase):
         env["PYTHONPATH"] = os.pathsep.join(
             p for p in (_EVALBENCH_DIR, _PROTO_DIR, env.get("PYTHONPATH")) if p
         )
-        env.pop("EVALBENCH_HOST", None)
+        for var in (
+            "EVALBENCH_HOST",
+            "EVALBENCH_CALLER_CHECK",
+            "EVALBENCH_ALLOWED_CALLERS",
+        ):
+            env.pop(var, None)
         env["PORT"] = "50051"
         env.update(extra_env)
         flag = "--probe-localhost" if localhost else "--probe-default"
