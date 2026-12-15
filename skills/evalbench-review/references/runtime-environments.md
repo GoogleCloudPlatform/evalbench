@@ -26,7 +26,7 @@ local Docker/Podman containers, and standard Cloud Build containers.
 
 | Component | Default mode | Insecure / non-ALTS override | Bind / dial behavior |
 |---|---|---|---|
-| `evalbench/eval_server.py` | ALTS (`grpc.alts_server_credentials()`) | `--localhost` flag or `CLOUD_RUN` env var | ALTS and `CLOUD_RUN` bind `[::]:$PORT`. `--localhost` without `CLOUD_RUN` binds `127.0.0.1:$PORT` (`util/bindhost.py`, #722). `EVALBENCH_HOST` overrides both. |
+| `evalbench/eval_server.py` | ALTS (`grpc.alts_server_credentials()`) | `--localhost` flag | ALTS binds `[::]:$PORT`. `--localhost` binds `127.0.0.1:$PORT` (`util/bindhost.py`, #722). `EVALBENCH_HOST` overrides both. |
 | `evalbench/client/eval_client.py` (`--endpoint=local`) | ALTS (`grpc.alts_channel_credentials()`) | `EVALBENCH_INSECURE=true` | Dials `$EVALBENCH_HOST:$PORT` (defaults `localhost:50051`). |
 | `evalbench/client/eval_client.py` (`--endpoint=<host>`) | TLS + Google OIDC ID token | None | Dials `<host>:443` with `composite_channel_credentials` (SSL + `fetch_id_token`). |
 
@@ -154,7 +154,10 @@ GKE runs the gRPC eval server in three distinct pod shapes: production
 Jobs (`evalbench/container/`).
 
 - **Production vs. test securityContext disparity (#761).** `evalbench.yaml`
-  runs as `runAsUser: 0` with `readOnlyRootFilesystem: false`, 20 CPU / 80Gi,
+  runs as `runAsUser: 0` with `readOnlyRootFilesystem: false`, 30 CPU / 112Gi,
+  a 200Gi generic ephemeral disk (`standard-rwo`) at `/tmp/uv-cache` (resets on
+  Pod recreation, not in-place container restart; `entrypoint.sh` prunes
+  unreachable cache entries on GKE startup),
   the 1000Gi RWO SSD PVC at `/tmp_sessions`, and GCS Fuse at `/tmp_session_files`
   (requiring `gke-gcsfuse/volumes: "true"`). `evalbench-test.yaml` runs as
   non-root `runAsUser: 65532` with `readOnlyRootFilesystem: true`,

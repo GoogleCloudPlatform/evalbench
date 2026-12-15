@@ -171,16 +171,19 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertIsNone(out["caller_policy"])
         self.assertEqual(out["ports"], [["insecure", "127.0.0.1:50051"]])
 
-    def test_cloud_run_skips_caller_policy(self):
+    def test_cloud_run_still_uses_alts_and_caller_policy(self):
         out = self._run_probe(extra_env={
             "CLOUD_RUN": "True",
             "EVALBENCH_CALLER_CHECK": "enforce",
-            "EVALBENCH_ALLOWED_CALLERS": "",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
         })
         self.assertIsNone(out["error"])
         self.assertTrue(out["interceptor_called"])
-        self.assertIsNone(out["caller_policy"])
-        self.assertEqual(out["ports"], [["insecure", "[::]:50051"]])
+        self.assertEqual(
+            out["caller_policy"],
+            {"enforce": True, "allowed_callers": ["a@example.com"]},
+        )
+        self.assertEqual(out["ports"], [["secure", "[::]:50051"]])
 
 
 if __name__ == "__main__":
