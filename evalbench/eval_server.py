@@ -50,6 +50,7 @@ from absl import flags
 import grpc
 import util
 from util import bindhost
+from util import callerauth
 from util import health
 from util.config import disable_yaml_env_expansion
 from eval_service import EvalServicer
@@ -78,12 +79,18 @@ async def _serve():
     logging.info("Starting server")
     disable_yaml_env_expansion()
 
+    # Only ALTS gives the identity of a caller, so only the ALTS server has a
+    # caller policy. Settings that give no usable policy stop the start here.
+    use_alts = not _LOCALHOST.value
+    caller_policy = callerauth.CallerPolicy.from_env() if use_alts else None
+
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
     heartbeat = asyncio.create_task(health.run_heartbeat(health_state))
 
     interceptors = [
-        SessionManagerInterceptor("SessionManagerInterceptor"),
+        SessionManagerInterceptor(
+            "SessionManagerInterceptor", caller_policy=caller_policy),
     ]
 
     server = grpc.aio.server(
@@ -98,7 +105,7 @@ async def _serve():
         localhost=_LOCALHOST.value,
         env_host=os.getenv("EVALBENCH_HOST"),
     )
-    if _LOCALHOST.value:
+    if not use_alts:
         logging.info("Using localhost server insecure credentials per flag")
         if not bindhost.is_loopback(host):
             logging.warning(
@@ -108,6 +115,11 @@ async def _serve():
         bound_port = server.add_insecure_port(f"{host}:{PORT}")
     else:
         logging.info("Using ALTS server credentials")
+        logging.info(
+            "Caller check: %s. Permitted callers: %s",
+            callerauth.ENFORCE if caller_policy.enforce else callerauth.LOG,
+            ", ".join(sorted(caller_policy.allowed_callers)) or "none",
+        )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)
 
