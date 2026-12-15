@@ -204,7 +204,7 @@ The model config defines the Claude Code CLI version, model, auth, environment, 
 | `model` | Yes | Model ID (see [Authentication](#authentication) for valid IDs) |
 | `use_vertex` | Optional | `true` to route through Vertex AI; `false`/omit for direct Anthropic API |
 | `vertex_project_id` | If `use_vertex` | GCP project for Vertex AI |
-| `vertex_region` | If `use_vertex` | Vertex region (e.g., `us-east5`) |
+| `vertex_region` | If `use_vertex` | Vertex region (e.g., `global`, `us-east5`) |
 | `env` | Optional | Environment variables passed to the CLI process |
 | `setup.mcp_servers` | Optional | MCP server configurations (see [MCP Servers](#mcp-servers)) |
 | `allowed_tools` | Optional | List of tool names to allow (e.g., `["Bash", "mcp__cloud-sql"]`) |
@@ -246,12 +246,12 @@ Recommended on GCP — uses Application Default Credentials, no API key needed.
 ```yaml
 use_vertex: true
 vertex_project_id: "astana-evaluation"
-vertex_region: "us-east5"
-model: "claude-opus-4-6"   # Vertex model ID format
+vertex_region: "global"
+model: "claude-opus-5-5"   # Vertex model ID format
 ```
 
 **Vertex model IDs** (no date suffix, or `@YYYYMMDD`):
-- `claude-opus-4-6`
+- `claude-opus-5-5`
 - `claude-sonnet-4@20250514`
 
 **Requirements:**
@@ -366,13 +366,13 @@ Quick reference:
 
 ```yaml
 # datasets/model_configs/claude_code_model.yaml
-claude_code_version: "@anthropic-ai/claude-code@2.1.85"
+claude_code_version: "@anthropic-ai/claude-code@latest"
 generator: claude_code
-model: "claude-opus-4-6"
+model: "claude-opus-5-5"
 
 use_vertex: true
 vertex_project_id: "astana-evaluation"
-vertex_region: "us-east5"
+vertex_region: "global"
 
 env:
   GOOGLE_CLOUD_PROJECT: "astana-evaluation"
@@ -435,7 +435,7 @@ The MCP server config didn't translate correctly. Common causes:
 
 ### `There's an issue with the selected model (...). It may not exist or you may not have access to it.`
 
-- **Vertex AI**: The model isn't enabled in your GCP project. Visit Model Garden in the Cloud Console and enable it for your `vertex_region`. Or pick a different model that's already enabled (`claude-opus-4-6`, `claude-sonnet-4@20250514`).
+- **Vertex AI**: The model isn't enabled in your GCP project. Visit Model Garden in the Cloud Console and enable it for your `vertex_region`. Or pick a different model that's already enabled (`claude-opus-5-5`, `claude-sonnet-4@20250514`).
 - **Direct API**: Your `ANTHROPIC_API_KEY` doesn't have access to the model. Check your console at https://console.anthropic.com.
 
 ### `Not logged in · Please run /login`
