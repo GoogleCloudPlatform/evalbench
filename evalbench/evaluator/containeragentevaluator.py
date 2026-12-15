@@ -864,7 +864,8 @@ class ContainerAgentEvaluator:
 
         One difference: each trial is its own case, so the trials of a
         scenario run at the same time. `AgentEvaluator` runs them one after
-        another.
+        another. `goal_completion` scores all trials on the eval server in one
+        process, so multi-trial scenarios set `shared_sub_goals`.
         """
         trials_of_scenarios = [
             _check_num_trials(
@@ -899,6 +900,10 @@ class ContainerAgentEvaluator:
                 trial["trial_index"] = trial_index
                 trial["id"] = f"{orig_id}_trial_{trial_index}"
                 trial.pop("num_trials", None)
+                if planned > 1:
+                    # Server-side scoring runs in one process for all trials,
+                    # so goal_completion can grade them on the same sub-goals.
+                    trial["shared_sub_goals"] = True
                 expanded.append(trial)
         self.expected_trials = expected
         return expanded
