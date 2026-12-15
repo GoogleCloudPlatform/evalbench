@@ -160,9 +160,11 @@ Jobs (`evalbench/container/`).
   evictions and kills in-flight DirectPath sessions.
 - **Release rollout pod filtering (#629, #656).** `.ci/release.cloudbuild.yaml`
   must ignore `Terminating` and `Evicted` pods when checking serving digests or
-  selecting a pod for `Ping`, and must stop startup log scanning at
-  `"Server started"` so post-startup client errors do not trigger false
-  rollbacks.
+  selecting a pod for the readiness check, and must stop startup log scanning
+  at `"Server started"` so post-startup client errors do not trigger false
+  rollbacks. The readiness check is `.ci/release/wait_for_ready.py`, which
+  reads `/readyz` in the pod. Do not replace it with a gRPC `Ping` from the
+  pod: a server that limits its callers rejects the identity of the pod.
 - **Per-case containerized execution (#734, #752–#781, `docs/containerized_evals.md`).**
   - Remote run configs may set only `containerization: true|false` (or
     `{enabled: true|false}`). `reject_server_owned_settings()` in
