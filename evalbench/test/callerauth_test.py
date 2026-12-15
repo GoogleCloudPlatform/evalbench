@@ -1,0 +1,98 @@
+"""Tests for the caller policy and for the ALTS identity of a caller."""
+
+import unittest
+
+from util import callerauth
+from util.callerauth import CallerPolicy
+
+_CALLER = "caller-a@example.iam.gserviceaccount.com"
+_OTHER = "caller-b@example.iam.gserviceaccount.com"
+
+
+def _alts(*accounts: bytes) -> dict:
+    return {
+        "transport_security_type": [b"alts"],
+        "service_account": list(accounts),
+    }
+
+
+class TestAltsIdentity(unittest.TestCase):
+
+    def test_returns_the_service_account_of_an_alts_connection(self):
+        self.assertEqual(
+            callerauth.alts_identity(_alts(_CALLER.encode())), _CALLER)
+
+    def test_returns_none_for_a_connection_without_alts(self):
+        # A server without ALTS reports this context for each caller.
+        self.assertIsNone(callerauth.alts_identity({
+            "transport_security_type": [b"insecure"],
+            "security_level": [b"TSI_SECURITY_NONE"],
+        }))
+        self.assertIsNone(callerauth.alts_identity({}))
+        # A different transport cannot give an ALTS identity.
+        self.assertIsNone(callerauth.alts_identity({
+            "transport_security_type": [b"ssl"],
+            "service_account": [_CALLER.encode()],
+        }))
+
+    def test_returns_none_without_exactly_one_readable_account(self):
+        for accounts in (
+            (),
+            (b"",),
+            (_CALLER.encode(), _OTHER.encode()),
+            (b"\xff",),
+        ):
+            with self.subTest(accounts=accounts):
+                self.assertIsNone(callerauth.alts_identity(_alts(*accounts)))
+
+
+class TestCallerPolicy(unittest.TestCase):
+
+    def test_default_logs_and_permits_no_caller(self):
+        policy = CallerPolicy.from_env({})
+        self.assertFalse(policy.enforce)
+        self.assertEqual(policy.allowed_callers, frozenset())
+        self.assertFalse(policy.permits(_CALLER))
+
+    def test_reads_the_mode_and_the_callers(self):
+        policy = CallerPolicy.from_env({
+            callerauth.CALLER_CHECK_SETTING: " Enforce ",
+            callerauth.ALLOWED_CALLERS_SETTING: f" {_CALLER} ,, {_OTHER},",
+        })
+        self.assertTrue(policy.enforce)
+        self.assertEqual(policy.allowed_callers, {_CALLER, _OTHER})
+
+    def test_permits_only_the_listed_callers(self):
+        policy = CallerPolicy(enforce=True, allowed_callers=frozenset({_CALLER}))
+        self.assertTrue(policy.permits(_CALLER))
+        self.assertFalse(policy.permits(_OTHER))
+        self.assertFalse(policy.permits(_CALLER.upper()))
+        self.assertFalse(policy.permits(None))
+
+    def test_rejects_a_mode_that_is_not_log_or_enforce(self):
+        for mode in ("enforced", "on", "true"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, repr(mode)):
+                    CallerPolicy.from_env({
+                        callerauth.CALLER_CHECK_SETTING: mode,
+                        callerauth.ALLOWED_CALLERS_SETTING: _CALLER,
+                    })
+
+    def test_rejects_enforce_without_a_permitted_caller(self):
+        for callers in ("", " , "):
+            with self.subTest(callers=callers):
+                with self.assertRaisesRegex(
+                        ValueError, callerauth.ALLOWED_CALLERS_SETTING):
+                    CallerPolicy.from_env({
+                        callerauth.CALLER_CHECK_SETTING: "enforce",
+                        callerauth.ALLOWED_CALLERS_SETTING: callers,
+                    })
+
+    def test_log_without_a_permitted_caller_is_valid(self):
+        policy = CallerPolicy.from_env(
+            {callerauth.CALLER_CHECK_SETTING: "log"})
+        self.assertFalse(policy.enforce)
+
+
+if __name__ == "__main__":
+    unittest.main()
