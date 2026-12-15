@@ -330,7 +330,7 @@ steps:
       - name: 'release-state'
         path: '/release'
     waitFor: ['capture-rollback-target']
-    # 2 rollouts (600 s), confirm (60 s), and Ping (120 s).
+    # 2 rollouts (600 s), confirm (60 s), and the readiness check (120 s).
     timeout: '900s'
     entrypoint: 'bash'
     args:
@@ -399,16 +399,18 @@ steps:
           rollback "The pods do not serve the release digest."
         fi
 
-        # The Deployment has no readiness probe, so Ready means only that the
-        # process started. Ping is the real health check.
+        # Ask the server on /readyz: it answers 200 when the gRPC server
+        # serves and its event loop runs. A gRPC Ping from the pod is not a
+        # usable check. It has the identity of the pod, and a server that
+        # limits its callers rejects it.
         # items[0] can be an Evicted pod, so pick a serving pod.
         POD=$$(serving_pods "$$NAMESPACE" "$$SELECTOR" "$$CONTAINER" \
           | head -1 | cut -d' ' -f1)
-        echo "===== gRPC health check on $$POD ====="
+        echo "===== readiness check on $$POD ====="
         if ! kubectl exec -n "$$NAMESPACE" "$$POD" -c "$$CONTAINER" -- \
-          python /evalbench/.ci/release/wait_for_grpc.py --timeout 120; then
+          python /evalbench/.ci/release/wait_for_ready.py --timeout 120; then
           kubectl logs -n "$$NAMESPACE" "$$POD" -c "$$CONTAINER" --tail=150
-          rollback "The new pod $$POD did not answer Ping."
+          rollback "The new pod $$POD did not become ready."
         fi
 
         echo "===== scan the new pod startup log ====="

@@ -185,7 +185,14 @@ class SessionManager:
                     os.rmdir(dir_path)
         os.rmdir(path)
 
-    def create_session(self, session_id):
+    def create_session(self, session_id, owner=None):
+        """Returns the session. Creates it for `owner` if it does not exist.
+
+        `owner` is the identity of the caller, or None if the server does not
+        identify callers. An existing session keeps its owner, and a session
+        that load_sessions_from_disk restored has none. The caller of this
+        method compares the owner with its own identity.
+        """
         validate_session_id(session_id)
         self.lock.acquire_write()
         try:
@@ -194,7 +201,10 @@ class SessionManager:
                 return self.sessions[session_id]
             logging.info(f"Create session {session_id}.")
             self.sessions[session_id] = {
-                "create_ts": time.time(), "session_id": session_id}
+                "create_ts": time.time(),
+                "session_id": session_id,
+                "owner": owner,
+            }
             return self.sessions[session_id]
         finally:
             self.lock.release_write()
