@@ -10,12 +10,18 @@ import os
 from typing import Iterable, Mapping, Optional
 
 ALLOWED_CALLERS_SETTING = "EVALBENCH_ALLOWED_CALLERS"
+SCRIPT_ALLOWED_CALLERS_SETTING = "EVALBENCH_SCRIPT_ALLOWED_CALLERS"
 CALLER_CHECK_SETTING = "EVALBENCH_CALLER_CHECK"
 
 # The server logs the callers that are not permitted, and rejects no caller.
 LOG = "log"
 # The server rejects the callers that are not permitted.
 ENFORCE = "enforce"
+
+
+def _parse_callers(raw: str) -> frozenset[str]:
+    """Parses a comma-separated list of caller identities."""
+    return frozenset(name.strip() for name in raw.split(",") if name.strip())
 
 
 def alts_identity(auth_context: Mapping[str, Iterable[bytes]]) -> Optional[str]:
@@ -41,6 +47,7 @@ class CallerPolicy:
 
     enforce: bool
     allowed_callers: frozenset[str]
+    script_allowed_callers: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(
@@ -52,6 +59,10 @@ class CallerPolicy:
         mode is `enforce` and no caller is permitted. The server must not
         start with such settings: a misspelled mode does not become `log`,
         and `enforce` with an empty list rejects every caller.
+
+        An empty `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is valid in both modes:
+        in `enforce` mode it rejects script execution for every caller while
+        still allowing evaluations without scripts.
         """
         environ = os.environ if environ is None else environ
         mode = environ.get(CALLER_CHECK_SETTING, "").strip().lower() or LOG
@@ -59,17 +70,26 @@ class CallerPolicy:
             raise ValueError(
                 f"{CALLER_CHECK_SETTING} must be '{LOG}' or '{ENFORCE}', "
                 f"got {environ.get(CALLER_CHECK_SETTING)!r}.")
-        allowed_callers = frozenset(
-            name.strip()
-            for name in environ.get(ALLOWED_CALLERS_SETTING, "").split(",")
-            if name.strip()
+        allowed_callers = _parse_callers(
+            environ.get(ALLOWED_CALLERS_SETTING, "")
+        )
+        script_allowed_callers = _parse_callers(
+            environ.get(SCRIPT_ALLOWED_CALLERS_SETTING, "")
         )
         if mode == ENFORCE and not allowed_callers:
             raise ValueError(
                 f"{CALLER_CHECK_SETTING}={ENFORCE} needs at least one caller "
                 f"in {ALLOWED_CALLERS_SETTING}.")
-        return cls(enforce=mode == ENFORCE, allowed_callers=allowed_callers)
+        return cls(
+            enforce=mode == ENFORCE,
+            allowed_callers=allowed_callers,
+            script_allowed_callers=script_allowed_callers,
+        )
 
     def permits(self, caller: Optional[str]) -> bool:
         """Returns True if the caller is in the list of permitted callers."""
         return caller is not None and caller in self.allowed_callers
+
+    def permits_scripts(self, caller: Optional[str]) -> bool:
+        """Returns True if the caller is permitted to run setup/teardown scripts."""
+        return caller is not None and caller in self.script_allowed_callers

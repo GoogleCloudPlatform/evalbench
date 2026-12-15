@@ -99,7 +99,7 @@ async def _serve():
             ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
         ],
     )
-    servicer = EvalServicer()
+    servicer = EvalServicer(caller_policy=caller_policy)
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,
@@ -116,9 +116,11 @@ async def _serve():
     else:
         logging.info("Using ALTS server credentials")
         logging.info(
-            "Caller check: %s. Permitted callers: %s",
+            "Caller check: %s. Permitted callers: %s. "
+            "Permitted script callers: %s",
             callerauth.ENFORCE if caller_policy.enforce else callerauth.LOG,
             ", ".join(sorted(caller_policy.allowed_callers)) or "none",
+            ", ".join(sorted(caller_policy.script_allowed_callers)) or "none",
         )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)

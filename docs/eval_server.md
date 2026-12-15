@@ -11,16 +11,22 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 | **Setting** | **Description** |
 | ----------- | --------------- |
 | `EVALBENCH_ALLOWED_CALLERS` | The service accounts that can call the server, separated by commas. |
+| `EVALBENCH_SCRIPT_ALLOWED_CALLERS` | The service accounts that can run `set_up_script` and `tear_down_script`, separated by commas. Empty by default. |
 | `EVALBENCH_CALLER_CHECK` | `log` (default): the server rejects no caller. It logs each caller, and a warning for a caller that is not in the list. <br> `enforce`: a caller that is not in the list gets `PERMISSION_DENIED`. |
 
 Start with `log` to find the service accounts of your callers. Then add them to the list and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
 
 With `enforce`:
 
-- The server does not start if the list is empty.
-- The check applies to every gRPC method, including `Ping`. For health checks without a caller identity, use `GET /readyz` on `EVALBENCH_HEALTH_PORT` (default `8000`).
+- The server does not start if `EVALBENCH_ALLOWED_CALLERS` is empty. An empty `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is valid and denies `set_up_script` and `tear_down_script` for all callers.
+- The caller check applies to every gRPC method, including `Ping`. For health checks without a caller identity, use `GET /readyz` on `EVALBENCH_HEALTH_PORT` (default `8000`).
+- `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is checked on both `EvalConfig` and `Eval`. Callers not on that list receive `PERMISSION_DENIED` when a run config sets `set_up_script` or `tear_down_script`.
 - A session belongs to the caller that created it. A different caller gets `PERMISSION_DENIED` on that session.
 - After a restart of the server, an RPC on an earlier session gets `FAILED_PRECONDITION` (`Session not configured`). The client must start a new session.
+
+## Script path rules
+
+In server mode (both ALTS and `--localhost`), `set_up_script` and `tear_down_script` paths are checked on both `EvalConfig` and `Eval`. Each path must resolve inside the session directory with no symlinks or `..` traversal, or the RPC fails with `INVALID_ARGUMENT`.
 
 ## Local server
 

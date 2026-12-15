@@ -1,15 +1,19 @@
 """Tests for the caller check and the session owner check of the eval server."""
 
+import os
+import shutil
+import tempfile
 import time
 import unittest
 import uuid
 from unittest.mock import patch
 
 import grpc
+import yaml
 
 import eval_service
-from evalproto import eval_request_pb2, eval_service_pb2_grpc
-from util import callerauth, get_SessionManager
+from evalproto import eval_config_pb2, eval_request_pb2, eval_service_pb2_grpc
+from util import callerauth, config as config_util, get_SessionManager, sessionmgr
 from util.callerauth import CallerPolicy
 
 _CALLER = "caller-a@example.iam.gserviceaccount.com"
@@ -131,7 +135,7 @@ class _ServerTestCase(unittest.IsolatedAsyncioTestCase):
             eval_service.SessionManagerInterceptor(
                 "SessionManagerInterceptor", caller_policy=self.policy)])
         eval_service_pb2_grpc.add_EvalServiceServicer_to_server(
-            eval_service.EvalServicer(), self.server)
+            eval_service.EvalServicer(caller_policy=self.policy), self.server)
         port = self.server.add_insecure_port("127.0.0.1:0")
         await self.server.start()
         self.channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
@@ -297,6 +301,303 @@ class TestWithoutPolicy(_ServerTestCase):
         self.assertEqual(await call.code(), grpc.StatusCode.OK)
         alts_identity.assert_not_called()
         self.assertIsNone(self._session()["owner"])
+
+
+class _ScriptServerTestCase(_ServerTestCase):
+    """Server test case with an isolated temporary session directory root."""
+
+    async def asyncSetUp(self):
+        self.tmp_sessions = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp_sessions, ignore_errors=True)
+        for target in (
+            (eval_service, "SESSION_RESOURCES_PATH"),
+            (sessionmgr, "SESSION_RESOURCES_PATH"),
+            (config_util, "SESSION_RESOURCES_PATH"),
+        ):
+            patcher = patch.object(target[0], target[1], self.tmp_sessions)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        await super().asyncSetUp()
+
+    async def _eval_config(self, cfg, resources=(), session_id=None):
+        req = eval_config_pb2.EvalConfigRequest(
+            yaml_config=yaml.safe_dump(cfg).encode("utf-8"),
+            resources=[
+                eval_config_pb2.Google3Resources(address=addr, content=data)
+                for addr, data in resources
+            ],
+        )
+        call = self.stub.EvalConfig(
+            req,
+            metadata=[("client-rpc-id", session_id or self.session_id)],
+        )
+        await call.code()
+        return call
+
+    async def _eval(self, session_id=None):
+        async def _empty_stream():
+            if False:
+                yield eval_request_pb2.EvalInputRequest()
+
+        call = self.stub.Eval(
+            _empty_stream(),
+            metadata=[("client-rpc-id", session_id or self.session_id)],
+        )
+        await call.code()
+        return call
+
+
+class TestScriptAllowlistEnforce(_ScriptServerTestCase):
+
+    policy = CallerPolicy(
+        enforce=True,
+        allowed_callers=_PERMITTED,
+        script_allowed_callers=frozenset({_CALLER}),
+    )
+
+    async def test_rejects_unapproved_script_caller_on_eval_config(self):
+        self._call_as(_OTHER)
+        for key in ("set_up_script", "tear_down_script"):
+            with self.subTest(key=key):
+                sid = self._new_session_id()
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    call = await self._eval_config(
+                        {key: "script.sh"},
+                        resources=[("script.sh", b"#!/bin/bash\n")],
+                        session_id=sid,
+                    )
+                self.assertEqual(
+                    await call.code(), grpc.StatusCode.PERMISSION_DENIED
+                )
+                self.assertIn(_OTHER, "\n".join(logs.output))
+                self.assertNotIn("ERROR", "\n".join(logs.output))
+                # Rejected EvalConfig writes no resource files to disk.
+                self.assertFalse(
+                    os.path.exists(os.path.join(self.tmp_sessions, sid))
+                )
+
+    async def test_unapproved_script_caller_can_still_configure_without_scripts(
+        self,
+    ):
+        self._call_as(_OTHER)
+        call = await self._eval_config({"experiment_name": "no-scripts"})
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+
+    async def test_rejects_unapproved_script_caller_on_eval_even_without_eval_config(
+        self,
+    ):
+        self._call_as(_OTHER)
+        for key in ("set_up_script", "tear_down_script"):
+            with self.subTest(key=key):
+                sid = self._new_session_id()
+                session_dir = os.path.join(self.tmp_sessions, sid)
+                os.makedirs(session_dir, exist_ok=True)
+                script_path = os.path.join(session_dir, "script.sh")
+                with open(script_path, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/bash\n")
+                await self._ping(session_id=sid)
+                self._session(sid)["config"] = {key: script_path}
+
+                with (
+                    patch.object(eval_service, "run_script") as run_script_mock,
+                    self.assertLogs("absl", level="WARNING") as logs,
+                ):
+                    call = await self._eval(session_id=sid)
+                self.assertEqual(
+                    await call.code(), grpc.StatusCode.PERMISSION_DENIED
+                )
+                run_script_mock.assert_not_called()
+                self.assertIn(_OTHER, "\n".join(logs.output))
+                self.assertNotIn("ERROR", "\n".join(logs.output))
+
+    async def test_rejects_unapproved_caller_before_script_path_check(self):
+        self._call_as(_OTHER)
+        call = await self._eval_config({"set_up_script": "/etc/passwd"})
+        self.assertEqual(await call.code(), grpc.StatusCode.PERMISSION_DENIED)
+
+    async def test_approved_script_caller_can_configure_valid_scripts(self):
+        self._call_as(_CALLER)
+        call = await self._eval_config(
+            {
+                "set_up_script": "scripts/setup.sh",
+                "tear_down_script": "scripts/teardown.sh",
+            },
+            resources=[
+                ("scripts/setup.sh", b"#!/bin/bash\n"),
+                ("scripts/teardown.sh", b"#!/bin/bash\n"),
+            ],
+        )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+
+    async def test_approved_script_caller_runs_setup_script_in_eval(self):
+        self._call_as(_CALLER)
+        call = await self._eval_config(
+            {"set_up_script": "scripts/setup.sh"},
+            resources=[("scripts/setup.sh", b"#!/bin/bash\n")],
+        )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        expected_path = os.path.realpath(
+            os.path.join(
+                self.tmp_sessions, self.session_id, "scripts", "setup.sh"
+            )
+        )
+        with (
+            patch.object(eval_service, "run_script") as run_script_mock,
+            patch.object(
+                eval_service, "get_orchestrator",
+                side_effect=eval_service.EmptyEvalResultError("no rows"),
+            ),
+        ):
+            eval_call = await self._eval()
+        self.assertEqual(
+            await eval_call.code(), grpc.StatusCode.FAILED_PRECONDITION
+        )
+        run_script_mock.assert_called_once_with(
+            expected_path,
+            os.path.join(self.tmp_sessions, self.session_id),
+            "setup",
+        )
+
+
+class TestScriptAllowlistLogEmpty(_ScriptServerTestCase):
+
+    policy = CallerPolicy(
+        enforce=False,
+        allowed_callers=_PERMITTED,
+        script_allowed_callers=frozenset(),
+    )
+
+    async def test_warns_on_script_when_script_allowlist_is_empty(self):
+        self._call_as(_CALLER)
+        with self.assertLogs("absl", level="WARNING") as logs:
+            call = await self._eval_config(
+                {"tear_down_script": "teardown.sh"},
+                resources=[("teardown.sh", b"#!/bin/bash\n")],
+            )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        self.assertIn(_CALLER, "\n".join(logs.output))
+        self.assertNotIn("ERROR", "\n".join(logs.output))
+
+
+class TestScriptAllowlistLog(_ScriptServerTestCase):
+
+    policy = CallerPolicy(
+        enforce=False,
+        allowed_callers=_PERMITTED,
+        script_allowed_callers=frozenset({_CALLER}),
+    )
+
+    async def test_warns_and_allows_unapproved_script_caller_in_log_mode(self):
+        self._call_as(_OTHER)
+        with self.assertLogs("absl", level="WARNING") as logs:
+            call = await self._eval_config(
+                {"set_up_script": "setup.sh"},
+                resources=[("setup.sh", b"#!/bin/bash\n")],
+            )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        self.assertIn(_OTHER, "\n".join(logs.output))
+        self.assertNotIn("ERROR", "\n".join(logs.output))
+
+    async def test_approved_script_caller_emits_no_warning(self):
+        self._call_as(_CALLER)
+        with self.assertNoLogs("absl", level="WARNING"):
+            call = await self._eval_config(
+                {"set_up_script": "setup.sh"},
+                resources=[("setup.sh", b"#!/bin/bash\n")],
+            )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+
+
+class TestScriptPathConfinement(_ScriptServerTestCase):
+
+    # policy=None mirrors --localhost mode: path confinement still applies.
+    policy = None
+
+    async def test_eval_config_allows_valid_scripts_without_policy(self):
+        with patch.object(callerauth, "alts_identity") as alts_identity:
+            call = await self._eval_config(
+                {"set_up_script": "setup.sh"},
+                resources=[("setup.sh", b"#!/bin/bash\n")],
+            )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        alts_identity.assert_not_called()
+
+    async def test_eval_config_rejects_paths_outside_session_dir(self):
+        for key in ("set_up_script", "tear_down_script"):
+            for bad_path in (
+                "/etc/passwd",
+                "not_uploaded.sh",
+                "google3/../../etc/passwd",
+                "../escape.sh",
+                123,
+            ):
+                with self.subTest(key=key, bad_path=bad_path):
+                    sid = self._new_session_id()
+                    call = await self._eval_config(
+                        {key: bad_path},
+                        resources=[("ok.txt", b"data")],
+                        session_id=sid,
+                    )
+                    self.assertEqual(
+                        await call.code(), grpc.StatusCode.INVALID_ARGUMENT
+                    )
+                    self.assertFalse(
+                        os.path.exists(os.path.join(self.tmp_sessions, sid))
+                    )
+
+    async def test_eval_config_rejects_symlink_in_session_dir(self):
+        outside = os.path.join(self.tmp_sessions, "outside.sh")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\n")
+        session_dir = os.path.join(self.tmp_sessions, self.session_id)
+        os.makedirs(session_dir, exist_ok=True)
+        link_path = os.path.join(session_dir, "link.sh")
+        os.symlink(outside, link_path)
+
+        call = await self._eval_config({"set_up_script": link_path})
+        self.assertEqual(await call.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    async def test_eval_rejects_symlink_swapped_after_eval_config(self):
+        call = await self._eval_config(
+            {"set_up_script": "setup.sh"},
+            resources=[("setup.sh", b"#!/bin/bash\n")],
+        )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+
+        outside = os.path.join(self.tmp_sessions, "outside.sh")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\n")
+        script_path = os.path.join(
+            self.tmp_sessions, self.session_id, "setup.sh"
+        )
+        os.remove(script_path)
+        os.symlink(outside, script_path)
+
+        with patch.object(eval_service, "run_script") as run_script_mock:
+            eval_call = await self._eval()
+        self.assertEqual(
+            await eval_call.code(), grpc.StatusCode.INVALID_ARGUMENT
+        )
+        run_script_mock.assert_not_called()
+
+    async def test_run_tear_down_script_refuses_symlink_swap(self):
+        outside = os.path.join(self.tmp_sessions, "outside.sh")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\n")
+        session_dir = os.path.join(self.tmp_sessions, self.session_id)
+        os.makedirs(session_dir, exist_ok=True)
+        link_path = os.path.join(session_dir, "teardown.sh")
+        os.symlink(outside, link_path)
+
+        with (
+            patch.object(eval_service, "run_script") as run_script_mock,
+            self.assertLogs("absl", level="WARNING") as logs,
+        ):
+            eval_service._run_tear_down_script(
+                {"tear_down_script": link_path}, session_dir
+            )
+        run_script_mock.assert_not_called()
+        self.assertIn("Refusing to run tear_down_script", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

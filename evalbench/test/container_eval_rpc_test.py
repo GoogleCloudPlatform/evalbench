@@ -211,6 +211,15 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
         return patched
 
+    def _write_session_script(self, session_id, filename, marker):
+        session_dir = os.path.join(self.tmp, session_id)
+        os.makedirs(session_dir, exist_ok=True)
+        script_path = os.path.join(session_dir, filename)
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/bash\ntouch {marker}\n")
+        os.chmod(script_path, 0o755)
+        return script_path
+
     def _report(
         self,
         reporters,
@@ -456,10 +465,9 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
         cluster = self._cluster()
         marker = os.path.join(self.tmp, "setup_ran")
-        setup_script = os.path.join(self.tmp, "setup.sh")
-        with open(setup_script, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/bash\ntouch {marker}\n")
-        os.chmod(setup_script, 0o755)
+        setup_script = self._write_session_script(
+            self.session_id, "setup.sh", marker
+        )
         cfg = {**self.config, "set_up_script": setup_script}
 
         # Point SESSION_RESOURCES_PATH at a writable dir so a regression in
@@ -586,18 +594,15 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
         setup_marker = os.path.join(self.tmp, "setup_ran")
         teardown_marker = os.path.join(self.tmp, "teardown_ran")
-        setup_script = os.path.join(self.tmp, "setup.sh")
-        teardown_script = os.path.join(self.tmp, "teardown.sh")
-        with open(setup_script, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/bash\ntouch {setup_marker}\n")
-        with open(teardown_script, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/bash\ntouch {teardown_marker}\n")
-        os.chmod(setup_script, 0o755)
-        os.chmod(teardown_script, 0o755)
-
         second_session = uuid.uuid4().hex
         second_metadata = [("client-rpc-id", second_session)]
         self.addCleanup(get_SessionManager().delete_session, second_session)
+        setup_script = self._write_session_script(
+            second_session, "setup.sh", setup_marker
+        )
+        teardown_script = self._write_session_script(
+            second_session, "teardown.sh", teardown_marker
+        )
         cfg_with_scripts = {
             **self.config,
             "set_up_script": setup_script,
@@ -676,14 +681,12 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         )
 
         teardown_marker = os.path.join(self.tmp, "teardown_should_not_run")
-        teardown_script = os.path.join(self.tmp, "teardown_only.sh")
-        with open(teardown_script, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/bash\ntouch {teardown_marker}\n")
-        os.chmod(teardown_script, 0o755)
-
         second_session = uuid.uuid4().hex
         second_metadata = [("client-rpc-id", second_session)]
         self.addCleanup(get_SessionManager().delete_session, second_session)
+        teardown_script = self._write_session_script(
+            second_session, "teardown_only.sh", teardown_marker
+        )
         await self.stub.EvalConfig(
             eval_config_pb2.EvalConfigRequest(
                 yaml_config=yaml.safe_dump(
@@ -773,10 +776,9 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             "eval_service.run_script", wraps=run_script
         )
         setup_marker = os.path.join(self.tmp, "bad_env_setup_ran")
-        setup_script = os.path.join(self.tmp, "bad_env_setup.sh")
-        with open(setup_script, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/bash\ntouch {setup_marker}\n")
-        os.chmod(setup_script, 0o755)
+        setup_script = self._write_session_script(
+            self.session_id, "bad_env_setup.sh", setup_marker
+        )
 
         class _FakeInProcessEvaluator:
             def __init__(self, config):

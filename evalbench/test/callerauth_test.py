@@ -52,22 +52,45 @@ class TestCallerPolicy(unittest.TestCase):
         policy = CallerPolicy.from_env({})
         self.assertFalse(policy.enforce)
         self.assertEqual(policy.allowed_callers, frozenset())
+        self.assertEqual(policy.script_allowed_callers, frozenset())
         self.assertFalse(policy.permits(_CALLER))
+        self.assertFalse(policy.permits_scripts(_CALLER))
 
     def test_reads_the_mode_and_the_callers(self):
         policy = CallerPolicy.from_env({
             callerauth.CALLER_CHECK_SETTING: " Enforce ",
             callerauth.ALLOWED_CALLERS_SETTING: f" {_CALLER} ,, {_OTHER},",
+            callerauth.SCRIPT_ALLOWED_CALLERS_SETTING: f" , {_CALLER} , ",
         })
         self.assertTrue(policy.enforce)
         self.assertEqual(policy.allowed_callers, {_CALLER, _OTHER})
+        self.assertEqual(policy.script_allowed_callers, {_CALLER})
 
     def test_permits_only_the_listed_callers(self):
-        policy = CallerPolicy(enforce=True, allowed_callers=frozenset({_CALLER}))
+        policy = CallerPolicy(
+            enforce=True,
+            allowed_callers=frozenset({_CALLER, _OTHER}),
+            script_allowed_callers=frozenset({_CALLER}),
+        )
         self.assertTrue(policy.permits(_CALLER))
-        self.assertFalse(policy.permits(_OTHER))
+        self.assertTrue(policy.permits(_OTHER))
         self.assertFalse(policy.permits(_CALLER.upper()))
         self.assertFalse(policy.permits(None))
+        self.assertTrue(policy.permits_scripts(_CALLER))
+        self.assertFalse(policy.permits_scripts(_OTHER))
+        self.assertFalse(policy.permits_scripts(_CALLER.upper()))
+        self.assertFalse(policy.permits_scripts(None))
+
+    def test_enforce_allows_empty_script_allowed_callers(self):
+        policy = CallerPolicy.from_env({
+            callerauth.CALLER_CHECK_SETTING: "enforce",
+            callerauth.ALLOWED_CALLERS_SETTING: _CALLER,
+            callerauth.SCRIPT_ALLOWED_CALLERS_SETTING: " , ",
+        })
+        self.assertTrue(policy.enforce)
+        self.assertEqual(policy.script_allowed_callers, frozenset())
+        self.assertTrue(policy.permits(_CALLER))
+        self.assertFalse(policy.permits_scripts(_CALLER))
 
     def test_rejects_a_mode_that_is_not_log_or_enforce(self):
         for mode in ("enforced", "on", "true"):
