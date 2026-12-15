@@ -21,7 +21,11 @@ from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from work.agentscorework import AgentScoreWork
 from util.config import load_yaml_config
-from util.dataform_workspace import DataformWorkspaceManager
+from util.dataform_workspace import (
+    DataformWorkspaceManager,
+    is_eval_server_process,
+    validate_eval_workspace_uri,
+)
 
 _WORKSPACE_RE = re.compile(
     r"^projects/[^/]+/locations/[^/]+/repositories/([^/]+)/workspaces/([^/]+)$"
@@ -85,8 +89,19 @@ class DataEngineeringAgentEvaluator:
 
         repo_id = self.config.get("dataform_repository")
         ws_id = self.config.get("dataform_workspace")
-        project_id = self.config.get("gcp_project_id") or self.config.get("project_id")
-        region = self.config.get("gcp_region") or self.config.get("region")
+        archive_config = self.config.get("dataform_workspace_gcs_archive") or {}
+        project_id = (
+            self.config.get("gcp_project_id")
+            or self.config.get("project_id")
+            or archive_config.get("gcp_project_id")
+            or os.environ.get("EVAL_GCP_PROJECT_ID")
+        )
+        region = (
+            self.config.get("gcp_region")
+            or self.config.get("region")
+            or archive_config.get("gcp_region")
+            or os.environ.get("EVAL_GCP_PROJECT_REGION")
+        )
 
         if os.path.exists(state_file):
             with open(state_file, "r", encoding="utf-8") as sf:
@@ -95,20 +110,39 @@ class DataEngineeringAgentEvaluator:
                 "Redirecting DEA evaluation to dynamic workspace: %s",
                 workspace_uri,
             )
-            match = _WORKSPACE_RE.match(workspace_uri)
-            if match:
-                repo_id = match.group(1)
-                ws_id = match.group(2)
-                for item in dataset:
-                    item.gcp_resource_id = workspace_uri
-                    item.dataform_repository = repo_id
-                    item.dataform_workspace = ws_id
-            else:
-                for item in dataset:
-                    item.gcp_resource_id = workspace_uri
+            if not project_id or not region:
+                raise ValueError(
+                    "gcp_project_id and gcp_region are required to validate "
+                    "dynamic Dataform workspace ownership."
+                )
+            repo_id, ws_id = validate_eval_workspace_uri(
+                workspace_uri,
+                project_id=project_id,
+                location=region,
+                job_id=job_id,
+            )
+            for item in dataset:
+                item.gcp_resource_id = workspace_uri
+                item.dataform_repository = repo_id
+                item.dataform_workspace = ws_id
         elif repo_id and ws_id and project_id and region:
+            if is_eval_server_process():
+                raise ValueError(
+                    "Static 'dataform_repository' overrides are not permitted "
+                    "on eval_server.py; use dynamic sandbox setup scripts."
+                )
+            workspace_uri = (
+                f"projects/{project_id}/locations/{region}/"
+                f"repositories/{repo_id}/workspaces/{ws_id}"
+            )
+            validate_eval_workspace_uri(
+                workspace_uri,
+                project_id=project_id,
+                location=region,
+                job_id=job_id,
+                allowed_repository_id=repo_id,
+            )
             static_repo_id = repo_id
-            workspace_uri = f"projects/{project_id}/locations/{region}/repositories/{repo_id}/workspaces/{ws_id}"
             logger.info(
                 "Using configured static workspace: %s",
                 workspace_uri,
