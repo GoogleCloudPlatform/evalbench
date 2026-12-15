@@ -18,6 +18,7 @@ Start with `log` to find the service accounts of your callers. Then add them to 
 With `enforce`:
 
 - The server does not start if the list is empty.
+- The check applies to every gRPC method, including `Ping`. For health checks without a caller identity, use `GET /readyz` on `EVALBENCH_HEALTH_PORT` (default `8000`).
 - A session belongs to the caller that created it. A different caller gets `PERMISSION_DENIED` on that session.
 - After a restart of the server, an RPC on an earlier session gets `FAILED_PRECONDITION` (`Session not configured`). The client must start a new session.
 

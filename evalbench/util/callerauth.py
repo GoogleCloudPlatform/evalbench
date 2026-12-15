@@ -22,7 +22,7 @@ def alts_identity(auth_context: Mapping[str, Iterable[bytes]]) -> Optional[str]:
     """Returns the service account that ALTS verified for the caller.
 
     Returns None if the connection does not use ALTS, or if it does not have
-    exactly one service account.
+    one non-empty service account.
     """
     if list(auth_context.get("transport_security_type", ())) != [b"alts"]:
         return None
@@ -30,7 +30,7 @@ def alts_identity(auth_context: Mapping[str, Iterable[bytes]]) -> Optional[str]:
     if len(accounts) != 1:
         return None
     try:
-        return accounts[0].decode("utf-8")
+        return accounts[0].decode("utf-8") or None
     except UnicodeDecodeError:
         return None
 

@@ -36,7 +36,12 @@ class TestAltsIdentity(unittest.TestCase):
         }))
 
     def test_returns_none_without_exactly_one_readable_account(self):
-        for accounts in ((), (_CALLER.encode(), _OTHER.encode()), (b"\xff",)):
+        for accounts in (
+            (),
+            (b"",),
+            (_CALLER.encode(), _OTHER.encode()),
+            (b"\xff",),
+        ):
             with self.subTest(accounts=accounts):
                 self.assertIsNone(callerauth.alts_identity(_alts(*accounts)))
 

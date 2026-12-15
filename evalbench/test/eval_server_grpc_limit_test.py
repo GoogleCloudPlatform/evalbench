@@ -35,7 +35,7 @@ def _install_stub_eval_service() -> None:
     from evalproto import eval_service_pb2_grpc
 
     class _PassThroughInterceptor(grpc.aio.ServerInterceptor):
-        def __init__(self, tag: str) -> None:
+        def __init__(self, tag: str, caller_policy=None) -> None:
             pass
 
         async def intercept_service(self, continuation, handler_call_details):
