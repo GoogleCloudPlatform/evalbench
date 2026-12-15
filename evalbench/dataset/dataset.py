@@ -189,36 +189,76 @@ def load_dea_json(json_file_path, config):
     return all_items
 
 
+def _normalize_scenario_filters(config: dict) -> tuple[set[str], list[str]]:
+    """Normalizes optional `scenarios` and `scenario_pattern` filters from config."""
+    raw_scenarios = config.get("scenarios")
+    allowed: set[str] = set()
+    if raw_scenarios is not None and not isinstance(raw_scenarios, bool):
+        if isinstance(raw_scenarios, str):
+            allowed = {s.strip() for s in raw_scenarios.split(",") if s.strip()}
+        elif isinstance(raw_scenarios, (list, tuple, set)):
+            allowed = {
+                str(s).strip()
+                for s in raw_scenarios
+                if s is not None and not isinstance(s, bool) and str(s).strip()
+            }
+        else:
+            token = str(raw_scenarios).strip()
+            if token:
+                allowed = {token}
+
+    raw_pattern = config.get("scenario_pattern")
+    patterns: list[str] = []
+    if raw_pattern is not None and not isinstance(raw_pattern, bool):
+        if isinstance(raw_pattern, str):
+            pat = raw_pattern.strip()
+            if pat:
+                patterns = [pat]
+        elif isinstance(raw_pattern, (list, tuple, set)):
+            patterns = [
+                str(p).strip()
+                for p in raw_pattern
+                if p is not None and not isinstance(p, bool) and str(p).strip()
+            ]
+        else:
+            pat = str(raw_pattern).strip()
+            if pat:
+                patterns = [pat]
+
+    return allowed, patterns
+
+
+def _matches_scenario_filters(
+    raw_id: Any, allowed: set[str], patterns: list[str]
+) -> bool:
+    """Returns True if an item ID satisfies the normalized scenario filters."""
+    if not allowed and not patterns:
+        return True
+    if raw_id is None or isinstance(raw_id, bool):
+        return False
+    item_id = str(raw_id).strip()
+    if not item_id:
+        return False
+    if allowed and item_id not in allowed:
+        return False
+    if patterns and not any(fnmatch.fnmatchcase(item_id, pat) for pat in patterns):
+        return False
+    return True
+
+
 def _filter_scenarios(scenarios: list[dict], config: dict) -> list[dict]:
     """Filters a list of scenarios based on explicit IDs or glob pattern in config."""
-    scenarios_to_run = config.get("scenarios", [])
-    if isinstance(scenarios_to_run, str):
-        scenarios_to_run = [s.strip() for s in scenarios_to_run.split(",") if s.strip()]
-
-    scenario_pattern = config.get("scenario_pattern", None)
+    allowed, patterns = _normalize_scenario_filters(config)
 
     # If no filters are specified, return the original list (run all)
-    if not scenarios_to_run and not scenario_pattern:
+    if not allowed and not patterns:
         return scenarios
 
-    filtered_scenarios = []
-    for scenario in scenarios:
-        scenario_id = scenario.get("id")
-        if not scenario_id:
-            continue
-
-        # Match explicit list of IDs
-        if scenarios_to_run and scenario_id not in scenarios_to_run:
-            continue
-
-        # Match glob pattern
-        if scenario_pattern:
-            if not fnmatch.fnmatch(scenario_id, scenario_pattern):
-                continue
-
-        filtered_scenarios.append(scenario)
-
-    return filtered_scenarios
+    return [
+        scenario
+        for scenario in scenarios
+        if _matches_scenario_filters(scenario.get("id"), allowed, patterns)
+    ]
 
 
 def load_cortado_json(json_file_path, config):
@@ -465,41 +505,9 @@ def _union_dialects(item_dialects: list[str], config_dialects: list[str]):
 
 
 def _item_meets_config_filters(item: dict, config: dict):
-    scenarios = config.get("scenarios")
-    scenario_pattern = config.get("scenario_pattern")
-    if scenarios or scenario_pattern:
-        raw_id = item.get("id")
-        item_id = "" if raw_id is None else str(raw_id).strip()
-        if not item_id:
-            return False
-        if scenarios:
-            if isinstance(scenarios, str):
-                allowed = {s.strip() for s in scenarios.split(",") if s.strip()}
-            elif isinstance(scenarios, (list, tuple, set)):
-                allowed = {
-                    str(s).strip()
-                    for s in scenarios
-                    if s is not None and str(s).strip()
-                }
-            else:
-                allowed = {str(scenarios).strip()}
-            if allowed and item_id not in allowed:
-                return False
-        if scenario_pattern:
-            if isinstance(scenario_pattern, str):
-                patterns = [scenario_pattern]
-            elif isinstance(scenario_pattern, (list, tuple, set)):
-                patterns = [
-                    str(p)
-                    for p in scenario_pattern
-                    if p is not None and str(p)
-                ]
-            else:
-                patterns = [str(scenario_pattern)]
-            if patterns and not any(
-                fnmatch.fnmatchcase(item_id, pat) for pat in patterns
-            ):
-                return False
+    allowed, patterns = _normalize_scenario_filters(config)
+    if not _matches_scenario_filters(item.get("id"), allowed, patterns):
+        return False
 
     if item["query_type"].lower() not in config.get(
         "query_types", ["dql", "dml", "ddl"]

@@ -274,7 +274,7 @@ class TestDatasetFilter(unittest.TestCase):
         self.assertEqual(result_none["dql"], [])
 
     def test_none_id_and_int_id_edge_cases(self):
-        from dataset.dataset import _item_meets_config_filters
+        from dataset.dataset import _filter_scenarios, _item_meets_config_filters
 
         item_none = {
             "id": None,
@@ -285,13 +285,31 @@ class TestDatasetFilter(unittest.TestCase):
         self.assertFalse(
             _item_meets_config_filters(item_none, {"scenario_pattern": "*"})
         )
+        # Empty/whitespace-only filters normalize to no-op and must not reject id=None
+        for noop_cfg in (
+            {"scenarios": " , "},
+            {"scenarios": [None]},
+            {"scenarios": []},
+            {"scenario_pattern": "   "},
+            {"scenario_pattern": [None, ""]},
+        ):
+            self.assertTrue(_item_meets_config_filters(item_none, noop_cfg))
 
+        # Scalar integer 0 must actively filter for id 0 rather than disabling filtering
+        item_zero = {
+            "id": 0,
+            "database": "db1",
+            "query_type": "dql",
+            "dialects": ["spanner"],
+        }
         item_int = {
             "id": 7,
             "database": "db1",
             "query_type": "dql",
             "dialects": ["spanner"],
         }
+        self.assertTrue(_item_meets_config_filters(item_zero, {"scenarios": 0}))
+        self.assertFalse(_item_meets_config_filters(item_int, {"scenarios": 0}))
         self.assertTrue(_item_meets_config_filters(item_int, {"scenarios": [7]}))
         self.assertTrue(_item_meets_config_filters(item_int, {"scenarios": 7}))
         self.assertTrue(_item_meets_config_filters(item_int, {"scenarios": []}))
@@ -300,6 +318,15 @@ class TestDatasetFilter(unittest.TestCase):
                 item_int, {"scenario_pattern": ["no_*", "7"]}
             )
         )
+
+        # Shared helper consistency across agentic _filter_scenarios
+        scenarios = [{"id": 0}, {"id": "7"}, {"id": "other"}]
+        self.assertEqual(_filter_scenarios(scenarios, {"scenarios": 0}), [{"id": 0}])
+        self.assertEqual(
+            _filter_scenarios(scenarios, {"scenario_pattern": ["no_*", "7"]}),
+            [{"id": "7"}],
+        )
+        self.assertEqual(_filter_scenarios(scenarios, {"scenarios": " , "}), scenarios)
 
 
 if __name__ == "__main__":
