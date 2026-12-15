@@ -26,6 +26,8 @@ from container.backend import (
     CaseHandle,
     CaseResult,
     ContainerBackend,
+    RESULT_BEGIN,
+    RESULT_END,
     extract_result_payload,
     validate_result_payload,
 )
@@ -291,18 +293,64 @@ def _job_state(job) -> str:
     status = job.status
     if status is None:
         return "running"
-    if status.succeeded:
-        return "succeeded"
+    # Fail closed: check failure counters and conditions before success so a
+    # Job that reported any failure is never treated as succeeded.
     if status.failed:
         return "failed"
+    saw_complete = False
+    saw_failure_target = False
     for condition in status.conditions or []:
         if condition.status != "True":
             continue
         if condition.type == "Failed":
             return "failed"
+        if condition.type == "FailureTarget":
+            saw_failure_target = True
         if condition.type == "Complete":
-            return "succeeded"
+            saw_complete = True
+    if saw_failure_target:
+        # Job controller decided to fail the Job; wait for terminal `Failed`
+        # rather than ever reporting `"succeeded"`.
+        return "running"
+    if status.succeeded or saw_complete:
+        return "succeeded"
     return "running"
+
+
+def _last_non_sentinel_log_line(logs: str, max_chars: int = 300) -> str:
+    """Returns the last non-empty log line outside RESULT_BEGIN..RESULT_END."""
+    if not logs:
+        return ""
+    in_sentinel = False
+    last_line = ""
+    for raw_line in logs.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped == RESULT_BEGIN:
+            in_sentinel = True
+            continue
+        if stripped == RESULT_END:
+            in_sentinel = False
+            continue
+        if in_sentinel or RESULT_BEGIN in stripped or RESULT_END in stripped:
+            continue
+        last_line = stripped
+    return last_line[:max_chars]
+
+
+def _nonzero_container_exit(pod) -> Optional[int]:
+    """Returns the case container's non-zero exit code if terminated, else None."""
+    status = getattr(pod, "status", None)
+    for cs in getattr(status, "container_statuses", None) or []:
+        if getattr(cs, "name", None) and cs.name != _CONTAINER_NAME:
+            continue
+        state = getattr(cs, "state", None)
+        terminated = getattr(state, "terminated", None) if state else None
+        exit_code = getattr(terminated, "exit_code", None) if terminated else None
+        if exit_code is not None and exit_code != 0:
+            return int(exit_code)
+    return None
 
 
 class KubernetesJobBackend(ContainerBackend):
@@ -986,44 +1034,108 @@ class KubernetesJobBackend(ContainerBackend):
             failure_category=failure_category,
         )
 
+    def _failed_case_result(
+        self,
+        handle: CaseHandle,
+        pod,
+        job,
+        logs: str,
+        *,
+        pods: Optional[list] = None,
+        exit_code: Optional[int] = None,
+        no_payload: bool = False,
+    ) -> CaseResult:
+        condition = _job_failure_condition(job)
+        why = ""
+        if condition is not None:
+            why = f"Job condition {condition.type} ({condition.reason}"
+            if condition.message:
+                why += f": {condition.message}"
+            why += "). "
+        deadline_hit = (
+            condition is not None
+            and condition.reason == "DeadlineExceeded"
+        )
+        resolved_pod = pod if pod is not None else (
+            pods[0] if pods else None
+        )
+        if deadline_hit and resolved_pod is None:
+            # The Job controller deletes the pod when the deadline fires,
+            # so its absence does not mean the case was never scheduled.
+            detail = ""
+        else:
+            detail = self._scheduling_detail(
+                handle.name, resolved_pod, pods=pods
+            )
+        # A Job killed by activeDeadlineSeconds is a timeout, and should
+        # be reported as one rather than as a crash.
+        timed_out = deadline_hit or "DeadlineExceeded" in detail
+        if no_payload:
+            prefix = (
+                "Case container produced no result payload "
+                "(job reported success)."
+            )
+        elif exit_code is not None:
+            prefix = (
+                f"Case container exited with code {exit_code} "
+                f"(result payload ignored)."
+            )
+        else:
+            prefix = "Case job failed (result payload ignored)."
+        tail = ""
+        if not timed_out and not no_payload:
+            last_line = _last_non_sentinel_log_line(logs)
+            if last_line and not last_line.startswith("<"):
+                tail = f" Last log: {last_line}"
+        result = self._error_result(
+            handle,
+            f"{prefix} {why}{detail}{tail}".strip(),
+            logs=logs,
+            failure_category="timeout" if timed_out else "infrastructure",
+        )
+        result.timed_out = timed_out
+        return result
+
     def _collect(
         self, handle: CaseHandle, pod, failed: bool, job=None
     ) -> CaseResult:
-        logs = self._pod_logs(handle.name, pod)
-        payload = extract_result_payload(logs)
+        pods: Optional[list] = [pod] if pod is not None else None
+        pods_lookup_error: Optional[str] = None
+        if pods is None:
+            try:
+                pods = self._pods_for_job(handle.name)
+            except _transient_api_errors() as e:
+                pods_lookup_error = _format_api_error(e)
 
-        if payload is None:
-            condition = _job_failure_condition(job)
-            why = ""
-            if condition is not None:
-                why = f"Job condition {condition.type} ({condition.reason}"
-                if condition.message:
-                    why += f": {condition.message}"
-                why += "). "
-            deadline_hit = (
-                condition is not None
-                and condition.reason == "DeadlineExceeded")
-            if deadline_hit and pod is None:
-                # The Job controller deletes the pod when the deadline fires,
-                # so its absence does not mean the case was never scheduled.
-                detail = ""
-            else:
-                detail = self._scheduling_detail(handle.name, pod)
-            # A Job killed by activeDeadlineSeconds is a timeout, and should
-            # be reported as one rather than as a crash.
-            timed_out = deadline_hit or "DeadlineExceeded" in detail
-            result = self._error_result(
-                handle,
-                (
-                    "Case container produced no result payload "
-                    f"({'job failed' if failed else 'job reported success'}). "
-                    f"{why}{detail}"
-                ).strip(),
-                logs=logs,
-                failure_category="timeout" if timed_out else "infrastructure",
+        if pods_lookup_error is not None:
+            logs = (
+                f"<failed to list pods for job {handle.name}: "
+                f"{pods_lookup_error}>"
             )
-            result.timed_out = timed_out
-            return result
+        else:
+            logs = self._pod_logs(handle.name, pods=pods)
+
+        exit_code = None
+        for p in pods or []:
+            code = _nonzero_container_exit(p)
+            if code is not None:
+                exit_code = code
+                break
+
+        # Never trust sentinel payloads from a failed Job or a container that
+        # exited non-zero: an untrusted agent could print RESULT_BEGIN before
+        # crashing or hitting its deadline to forge a passing case or mask a
+        # timeout.
+        if failed or exit_code is not None:
+            return self._failed_case_result(
+                handle, pod, job, logs, pods=pods, exit_code=exit_code
+            )
+
+        payload = extract_result_payload(logs)
+        if payload is None:
+            return self._failed_case_result(
+                handle, pod, job, logs, pods=pods, no_payload=True
+            )
 
         shape_error = validate_result_payload(payload, handle.case_id)
         if shape_error is not None:
@@ -1070,19 +1182,23 @@ class KubernetesJobBackend(ContainerBackend):
         )
         return response.data.decode("utf-8", errors="replace")
 
-    def _pod_logs(self, name: str, pod=None) -> str:
-        if pod is not None:
-            pods = [pod]
+    def _pod_logs(
+        self, name: str, pod=None, *, pods: Optional[list] = None
+    ) -> str:
+        if pods is not None:
+            resolved_pods = pods
+        elif pod is not None:
+            resolved_pods = [pod]
         else:
             try:
-                pods = self._pods_for_job(name)
+                resolved_pods = self._pods_for_job(name)
             except _transient_api_errors() as e:
                 return (
                     f"<failed to list pods for job {name}: "
                     f"{_format_api_error(e)}>")
 
         chunks = []
-        for p in pods:
+        for p in resolved_pods:
             try:
                 chunks.append(self._read_pod_log(p.metadata.name))
             except _transient_api_errors() as e:
@@ -1093,25 +1209,29 @@ class KubernetesJobBackend(ContainerBackend):
                     f"{_format_api_error(e)}>")
         return "\n".join(chunks)
 
-    def _scheduling_detail(self, name: str, pod=None) -> str:
+    def _scheduling_detail(
+        self, name: str, pod=None, *, pods: Optional[list] = None
+    ) -> str:
         """A short human-readable reason for why a case has no result."""
-        if pod is not None:
-            pods = [pod]
+        if pods is not None:
+            resolved_pods = pods
+        elif pod is not None:
+            resolved_pods = [pod]
         else:
             try:
-                pods = self._pods_for_job(name)
+                resolved_pods = self._pods_for_job(name)
             except _transient_api_errors() as e:
                 return (
                     f"Could not inspect pods for job {name}: "
                     f"{_format_api_error(e)}")
-        if not pods:
+        if not resolved_pods:
             return (
                 f"Job {name} has no pods -- it was most likely never scheduled "
                 f"onto its worker pool."
             )
 
         details = []
-        for p in pods:
+        for p in resolved_pods:
             status = p.status
             parts = [f"pod {p.metadata.name} phase={status.phase}"]
             if getattr(status, "reason", None):
