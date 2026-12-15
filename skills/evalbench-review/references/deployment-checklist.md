@@ -42,9 +42,9 @@ Consequences to check:
   A container that publishes port `50051` and starts the server with
   `--localhost` must set `EVALBENCH_HOST=0.0.0.0`, and matching local/CI
   clients must set `EVALBENCH_INSECURE=true` (`#336`, `#629`).
-  `supervisord_combined.conf` starts `eval_server.py` without `--localhost` and
-  ignores `-e OPTION=--localhost`, so insecure local clients fail with ALTS
-  handshake errors (`Input frame length is out of range` or `Socket closed`).
+  `supervisord_combined.conf` starts `eval_server.py --localhost`, so the local
+  container serves gRPC without ALTS on `127.0.0.1`. `-e OPTION=--localhost`
+  has no effect.
 
 ## Does the image still build?
 
@@ -274,8 +274,9 @@ docker build -f evalbench_service/Dockerfile -t evalbench-review .
 kubectl apply --dry-run=client -f evalbench_service/k8s/<changed>.yaml   # client-side only
 ```
 
-Optional smoke test of the built image: `make container` (binds 3000/50051 and
-mounts `~/.config/gcloud`), or `make shell` for an interactive poke.
+Optional smoke test of the built image: `make container` (serves the UI on
+`3000` and gRPC without ALTS on `127.0.0.1:50051`, and mounts
+`~/.config/gcloud`), or `make shell` for an interactive poke.
 
 **Never run during a review:** `make deploy`, `deploy-test`, `deploy-corprun`,
 `push`, `push-test`, `push-corprun`, `undeploy*`, `redeploy*`, `run-*-job`, or
