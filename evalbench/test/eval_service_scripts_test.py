@@ -184,6 +184,57 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(eval_service._InvalidEvalConfigError):
                     eval_service._apply_eval_config(req, _SESSION_ID)
 
+    async def test_containerized_eval_runs_scripts_on_container_executor(self):
+        from container.pool_router import SlotWaitTimedOut
+        from util.eval_executor import EvalExecutor
+
+        self.orchestrator.incomplete_reason = None
+        self.config["orchestrator"] = "agent"
+        self.config["containerization"] = True
+        self.config["set_up_script"] = self._script(
+            "setup.sh", 'touch "$1/setup_ran"\n')
+        self.config["tear_down_script"] = self._script(
+            "teardown.sh", 'touch "$1/teardown_ran"\n')
+
+        container_pool = EvalExecutor("test-container-scripts", max_workers=2)
+        self.addCleanup(container_pool.shutdown)
+        in_process_pool = MagicMock()
+        in_process_pool.run.side_effect = AssertionError(
+            "Containerized eval must not queue scripts on get_eval_executor()"
+        )
+
+        with (
+            patch.object(
+                eval_service, "is_containerization_allowed", return_value=True
+            ),
+            patch.object(
+                eval_service, "max_slot_wait_from_env", return_value=None
+            ),
+            patch.object(
+                eval_service, "get_container_eval_executor",
+                return_value=container_pool,
+            ),
+            patch.object(
+                eval_service, "get_eval_executor",
+                return_value=in_process_pool,
+            ),
+        ):
+            response = await self._eval()
+            self.assertEqual(response.response, "job1")
+            self.assertTrue(self._ran("setup_ran"))
+            self.assertTrue(self._ran("teardown_ran"))
+
+            # SlotWaitTimedOut teardown also uses the container executor.
+            os.remove(os.path.join(self.session_dir, "teardown_ran"))
+            self.orchestrator.evaluate.side_effect = SlotWaitTimedOut("full")
+            self.context.reset_mock()
+            response = await self._eval()
+            self.context.set_code.assert_called_once_with(
+                grpc.StatusCode.RESOURCE_EXHAUSTED
+            )
+            self.assertTrue(self._ran("teardown_ran"))
+            in_process_pool.run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

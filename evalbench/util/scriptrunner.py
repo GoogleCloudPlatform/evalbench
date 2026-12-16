@@ -33,15 +33,67 @@ def _signal_script(process: subprocess.Popen, force: bool) -> bool:
 
 def _kill_on_timeout(
     process: subprocess.Popen,
+    state_lock: threading.Lock,
+    state: dict,
     finished: threading.Event,
-    timed_out: threading.Event,
 ) -> None:
     """Stops a script that used all of its timeout. Runs on a timer thread."""
-    if finished.is_set() or not _signal_script(process, force=False):
-        return
-    timed_out.set()
+    with state_lock:
+        if state["finished"]:
+            return
+        state["timed_out"] = True
+        if not _signal_script(process, force=False):
+            state["timed_out"] = False
+            return
     if not finished.wait(_KILL_GRACE_SECONDS):
-        _signal_script(process, force=True)
+        with state_lock:
+            if not state["finished"]:
+                _signal_script(process, force=True)
+
+
+def _wait_without_reaping(process: subprocess.Popen) -> None:
+    """Waits for `process` to exit without reaping its PID when supported.
+
+    Keeping the zombie un-reaped until `state["finished"]` is set prevents the
+    OS from recycling `process.pid` before `_kill_on_timeout` stops signaling.
+    """
+    if (
+        isinstance(process.pid, int)
+        and hasattr(os, "waitid")
+        and hasattr(os, "P_PID")
+        and hasattr(os, "WNOWAIT")
+    ):
+        try:
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            return
+        except ChildProcessError:
+            return
+    process.wait()
+
+
+def _terminate_and_reap(process: subprocess.Popen, own_group: bool) -> None:
+    """Stops a still-running script (escalating to SIGKILL) and reaps it."""
+    if process.poll() is None:
+        if own_group:
+            _signal_script(process, force=False)
+        else:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=_KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            if own_group:
+                _signal_script(process, force=True)
+            else:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            process.wait()
+    elif process.returncode is None:
+        process.wait()
 
 
 def run_script(
@@ -102,18 +154,21 @@ def run_script(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 bufsize=1,  # line buffered
                 start_new_session=own_group,
             )
 
+            state_lock = threading.Lock()
+            state = {"finished": False, "timed_out": False}
             finished = threading.Event()
-            timed_out = threading.Event()
             timer = None
             if own_group:
                 timer = threading.Timer(
                     timeout_seconds, _kill_on_timeout,
-                    args=(process, finished, timed_out))
+                    args=(process, state_lock, state, finished))
                 timer.daemon = True
                 timer.start()
 
@@ -129,17 +184,25 @@ def run_script(
                         log_file.write(line)
                         log_file.flush()
 
-                process.wait()
+                if own_group:
+                    _wait_without_reaping(process)
+                else:
+                    process.wait()
             finally:
-                finished.set()
+                if process.stdout:
+                    try:
+                        process.stdout.close()
+                    except OSError:
+                        pass
+                with state_lock:
+                    state["finished"] = True
+                    finished.set()
                 if timer:
                     timer.cancel()
-                if own_group and process.poll() is None:
-                    # An interrupt of the caller (for example Ctrl-C) does not
-                    # reach the group of the script, so stop the script here.
-                    _signal_script(process, force=False)
+                    timer.join()
+                _terminate_and_reap(process, own_group)
 
-            if timed_out.is_set():
+            if state["timed_out"]:
                 final_msg = f"\n--- {label} script timed out after {timeout_seconds:g}s and was killed ---\n"
                 sys.stdout.write(final_msg)
                 sys.stdout.flush()

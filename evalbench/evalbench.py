@@ -140,12 +140,15 @@ def eval(experiment_config: str):
         if containerization_requested(config):
             is_containerization_allowed()
 
+        # Validate script_timeout before assigning session_dir so an invalid
+        # value fails before finally can run tear_down_script.
+        script_timeout = get_script_timeout(config)
+
         # Resolve session directory for local standalone logs
         reporting_config = config.get("reporting") or {}
         csv_config = reporting_config.get("csv") or {}
         base_output_dir = csv_config.get("output_directory", "results")
         session_dir = os.path.abspath(os.path.join(base_output_dir, evaluator.job_id))
-        script_timeout = get_script_timeout(config)
 
         set_up_script = config.get("set_up_script")
         if set_up_script:

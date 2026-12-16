@@ -128,7 +128,11 @@ class SetUpScriptError(Exception):
 
 
 async def _run_script_off_loop(
-    script_path: str, session_dir: str, label: str, timeout_seconds: float
+    script_path: str,
+    session_dir: str,
+    label: str,
+    timeout_seconds: float,
+    executor=None,
 ) -> int:
     """Runs a set-up or tear-down script on the evaluation thread pool.
 
@@ -138,8 +142,9 @@ async def _run_script_off_loop(
     If the RPC is cancelled, the script continues in its thread. The timeout
     is the limit of that time.
     """
+    pool = get_eval_executor() if executor is None else executor
     ctx = contextvars.copy_context()
-    return await get_eval_executor().run(ctx.run, functools.partial(
+    return await pool.run(ctx.run, functools.partial(
         run_script, script_path, session_dir, label,
         timeout_seconds=timeout_seconds))
 
@@ -400,14 +405,15 @@ async def _run_tear_down_script_off_loop(
     config: Optional[dict],
     session_dir: Optional[str],
     timeout_seconds: float,
+    executor=None,
 ) -> None:
-    """Runs tear_down_script on the evaluation thread pool."""
-    # A run without the script has no work for the pool. A containerized run
-    # then uses no thread of the in-process pool.
+    """Runs tear_down_script on the chosen evaluation thread pool."""
+    # A run without the script has no work for the pool.
     if not config or not config.get("tear_down_script"):
         return
+    pool = get_eval_executor() if executor is None else executor
     ctx = contextvars.copy_context()
-    await get_eval_executor().run(ctx.run, functools.partial(
+    await pool.run(ctx.run, functools.partial(
         _run_tear_down_script, config, session_dir,
         timeout_seconds=timeout_seconds))
 
@@ -615,6 +621,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         config = None
         session_dir = None
         set_up_ran = False
+        executor = None
         script_timeout = DEFAULT_SCRIPT_TIMEOUT_SECONDS
         try:
             session = SESSIONMANAGER.get_session(session_id)
@@ -687,7 +694,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         f"Eval: Executing set_up_script '{set_up_script}'")
                     set_up_ran = True
                     return_code = await _run_script_off_loop(
-                        set_up_script, session_dir, "setup", script_timeout)
+                        set_up_script, session_dir, "setup", script_timeout,
+                        executor=executor)
                     if return_code != 0:
                         raise SetUpScriptError(
                             set_up_script, return_code, script_timeout)
@@ -758,7 +766,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 response = f"{job_id}"
 
             await _run_tear_down_script_off_loop(
-                config, session_dir, script_timeout)
+                config, session_dir, script_timeout, executor=executor)
 
             # A containerized case that produced no result has a row in the
             # results but no scores, so the summary does not show it. The
@@ -806,7 +814,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         except SlotWaitTimedOut as e:
             if set_up_ran:
                 await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout)
+                    config, session_dir, script_timeout, executor=executor)
             details = str(e) or "Timed out waiting for a worker-pool slot."
             logging.warning(
                 "Eval RPC for session %s timed out waiting for capacity: %s",

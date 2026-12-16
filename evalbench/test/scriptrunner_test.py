@@ -1,7 +1,10 @@
 """Tests for run_script: the exit code, and the timeout that kills the script."""
 
 import os
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -97,6 +100,70 @@ class TestRunScript(unittest.TestCase):
             code = run_script(script, self.dir, "setup", timeout_seconds=1)
         self.assertEqual(code, TIMEOUT_RETURN_CODE)
         self.assertLess(time.monotonic() - start, 30)
+
+    def test_timeout_reports_timeout_when_script_traps_sigterm_and_exits_zero(
+        self,
+    ):
+        # A script that traps SIGTERM and exits 0 immediately must still report
+        # TIMEOUT_RETURN_CODE (never 0) because timed_out is set before SIGTERM.
+        script = self._script("trap 'exit 0' TERM\nsleep 300 &\nwait\n")
+        code = run_script(script, self.dir, "setup", timeout_seconds=0.5)
+        self.assertEqual(code, TIMEOUT_RETURN_CODE)
+        self.assertIn("timed out", self._log("setup"))
+
+    def test_kill_on_timeout_skips_signaling_after_finished(self):
+        state_lock = threading.Lock()
+        state = {"finished": True, "timed_out": False}
+        finished = threading.Event()
+        finished.set()
+        fake_process = unittest.mock.MagicMock()
+
+        with patch.object(scriptrunner, "_signal_script") as signal_mock:
+            scriptrunner._kill_on_timeout(
+                fake_process, state_lock, state, finished
+            )
+
+        signal_mock.assert_not_called()
+        self.assertFalse(state["timed_out"])
+
+    def test_non_utf8_output_is_replaced_without_failing(self):
+        script = self._script("printf '\\xff\\xfehello\\n'\n")
+        code = run_script(script, self.dir, "setup", timeout_seconds=10)
+        self.assertEqual(code, 0)
+        log_text = self._log("setup")
+        self.assertIn("hello", log_text)
+        self.assertIn("\ufffd", log_text)
+
+    def test_stdout_exception_escalates_to_sigkill_reaps_and_closes_pipe(self):
+        # A script that ignores SIGTERM and emits one line triggers an
+        # exception in the stdout loop; cleanup must escalate to SIGKILL,
+        # reap the process, and close process.stdout.
+        script = self._script("trap '' TERM\necho first\nsleep 300\n")
+        captured = []
+        real_popen = subprocess.Popen
+
+        def spy_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            captured.append(proc)
+            return proc
+
+        def fail_on_first(data):
+            if "first" in data:
+                raise RuntimeError("boom")
+            return len(data)
+
+        with (
+            patch.object(scriptrunner, "_KILL_GRACE_SECONDS", 0.3),
+            patch.object(scriptrunner.subprocess, "Popen", side_effect=spy_popen),
+            patch.object(sys.stdout, "write", side_effect=fail_on_first),
+        ):
+            code = run_script(script, self.dir, "setup", timeout_seconds=30)
+
+        self.assertEqual(code, -1)
+        self.assertEqual(len(captured), 1)
+        proc = captured[0]
+        self.assertIsNotNone(proc.returncode)
+        self.assertTrue(proc.stdout.closed)
 
 
 if __name__ == "__main__":
