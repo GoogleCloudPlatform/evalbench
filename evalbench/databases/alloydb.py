@@ -48,6 +48,7 @@ class AlloyDB(PGDB):
         self.nl_config = db_config.get("nl_config") or ""
         super().__init__(db_config)
 
+        self.api_endpoint = db_config.get("api_endpoint") or ""
         if "api_endpoint" in db_config:
             get_connector()._alloydb_api_endpoint = db_config["api_endpoint"]
 
@@ -76,4 +77,10 @@ class AlloyDB(PGDB):
 
         self.engine = sqlalchemy.create_engine(
             "postgresql+pg8000://", **get_engine_args_alloydb()
+        )
+
+    def _cache_scope(self) -> tuple[str, ...]:
+        return (
+            *super()._cache_scope(),
+            str(getattr(self, "api_endpoint", "") or ""),
         )
