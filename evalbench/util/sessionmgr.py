@@ -10,14 +10,19 @@ import uuid
 SESSION_RESOURCES_PATH = "/tmp_sessions/"
 
 # Session IDs come from client metadata and are used as directory names.
-_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# Production callers send 25-32 character IDs (32-char hex or UUID).
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_.-]{16,128}")
+
+
+class SessionActiveError(RuntimeError):
+    """Raised when a session is already executing or applying configuration."""
 
 
 def validate_session_id(session_id) -> str:
-    """Returns session_id. Raises ValueError if it is unsafe as a dir name."""
+    """Returns session_id. Raises ValueError if it is unsafe or too short."""
     if (
         not isinstance(session_id, str)
-        or session_id in (".", "..")
+        or session_id in (".", "..", "default")
         or not _SESSION_ID_RE.fullmatch(session_id)
     ):
         raise ValueError(f"Invalid session_id: {session_id!r}")
@@ -171,12 +176,6 @@ class SessionManager:
             if not os.path.exists(SESSION_RESOURCES_PATH):
                 return
             for sid in os.listdir(SESSION_RESOURCES_PATH):
-                try:
-                    validate_session_id(sid)
-                except ValueError:
-                    logging.warning(
-                        f"Skipping invalid session directory {sid!r} on disk.")
-                    continue
                 dir_path = os.path.join(SESSION_RESOURCES_PATH, sid)
                 if os.path.islink(dir_path):
                     # The server never creates a link here. A link routes
@@ -190,13 +189,26 @@ class SessionManager:
                             f"Could not remove symlinked session entry "
                             f"{sid!r}: {e}")
                     continue
-                if os.path.isdir(dir_path):
-                    mtime = os.path.getmtime(dir_path)
-                    logging.info(f"Loading session {sid} from disk with mtime {mtime}.")
-                    self.sessions[sid] = {
-                        "create_ts": mtime,
-                        "session_id": sid,
-                    }
+                if not os.path.isdir(dir_path):
+                    # Leave top-level regular files (for example
+                    # /tmp_sessions/impersonated_adc.json) untouched.
+                    continue
+                try:
+                    validate_session_id(sid)
+                except ValueError:
+                    logging.warning(
+                        f"Skipping invalid session directory {sid!r} on disk.")
+                    continue
+                mtime = os.path.getmtime(dir_path)
+                logging.info(
+                    f"Loading session {sid} from disk as tombstone with "
+                    f"mtime {mtime}."
+                )
+                self.sessions[sid] = {
+                    "create_ts": mtime,
+                    "session_id": sid,
+                    "tombstone": True,
+                }
         except Exception as e:
             logging.error(f"Error loading sessions from disk: {e}")
 
@@ -270,6 +282,68 @@ class SessionManager:
                 "owner": owner,
             }
             return self.sessions[session_id]
+        finally:
+            self.lock.release_write()
+
+    def acquire_execution_lock(self, session_id):
+        """Marks a live session as active for execution.
+
+        Returns the session dict if acquired, or None if the session is absent
+        or a pre-restart tombstone. Raises SessionActiveError if execution or
+        configuration is already active on this session.
+        """
+        self.lock.acquire_write()
+        try:
+            session = self.sessions.get(session_id)
+            if session is None or session.get("tombstone"):
+                return None
+            if session.get("active") or session.get("configuring"):
+                raise SessionActiveError(
+                    f"Session {session_id} is already active."
+                )
+            session["active"] = True
+            return session
+        finally:
+            self.lock.release_write()
+
+    def release_execution_lock(self, session_id):
+        """Clears the active execution flag if the session still exists."""
+        self.lock.acquire_write()
+        try:
+            session = self.sessions.get(session_id)
+            if session is not None:
+                session["active"] = False
+        finally:
+            self.lock.release_write()
+
+    def acquire_config_lock(self, session_id):
+        """Marks a live session as applying configuration.
+
+        Returns the session dict if acquired, or None if the session is absent
+        or a pre-restart tombstone. Raises SessionActiveError if execution or
+        another configuration update is currently active on this session.
+        """
+        self.lock.acquire_write()
+        try:
+            session = self.sessions.get(session_id)
+            if session is None or session.get("tombstone"):
+                return None
+            if session.get("active") or session.get("configuring"):
+                raise SessionActiveError(
+                    f"Session {session_id} is currently active."
+                )
+            session["configuring"] = True
+            return session
+        finally:
+            self.lock.release_write()
+
+    def release_config_lock(self, session_id):
+        """Clears the configuration lock if the session still exists."""
+        self.lock.acquire_write()
+        try:
+            session = self.sessions.get(session_id)
+            if session is not None:
+                session["configuring"] = False
         finally:
             self.lock.release_write()
 

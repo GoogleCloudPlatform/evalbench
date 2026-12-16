@@ -41,33 +41,38 @@ def _resource(address, content=b"data"):
     return SimpleNamespace(address=address, content=content)
 
 
+_SID = "session_id_0123456789abcdef01234"
+
+
 @pytest.mark.parametrize(
-    "session_id", [None, "", "a" * 129, "..", "../etc", "abc\n"])
+    "session_id",
+    [None, "", "a" * 15, "default", "a" * 129, "..", "../etc", "abc\n"],
+)
 def test_rejects_unsafe_session_id(session_id):
     with pytest.raises(ValueError):
         validate_session_id(session_id)
 
 
 def test_writes_inside_session_dir(session_root, manager):
-    manager.write_resource_files("sid", [_resource("sub/file.yaml", b"ok")])
-    assert (session_root / "sid" / "sub" / "file.yaml").read_bytes() == b"ok"
+    manager.write_resource_files(_SID, [_resource("sub/file.yaml", b"ok")])
+    assert (session_root / _SID / "sub" / "file.yaml").read_bytes() == b"ok"
 
 
 @pytest.mark.parametrize("address", ["", "../x", "/etc/cron.d/x"])
 def test_rejects_escaping_address(session_root, manager, address):
     with pytest.raises(ValueError):
         manager.write_resource_files(
-            "sid", [_resource("ok.yaml"), _resource(address)])
+            _SID, [_resource("ok.yaml"), _resource(address)])
     # No partial write, not even the valid resource.
-    assert not (session_root / "sid").exists()
+    assert not (session_root / _SID).exists()
 
 
 @pytest.mark.parametrize("addresses", [["a/b", "a"], ["a", "a/b/c"]])
 def test_rejects_conflicting_addresses(session_root, manager, addresses):
     with pytest.raises(ValueError):
         manager.write_resource_files(
-            "sid", [_resource(address) for address in addresses])
-    assert not (session_root / "sid").exists()
+            _SID, [_resource(address) for address in addresses])
+    assert not (session_root / _SID).exists()
 
 
 @pytest.mark.parametrize(
@@ -76,19 +81,19 @@ def test_rejects_conflicting_addresses(session_root, manager, addresses):
 )
 def test_rejects_conflict_with_existing_files(
         session_root, manager, existing_dir, existing_file, address):
-    (session_root / "sid" / existing_dir).mkdir(parents=True, exist_ok=True)
-    (session_root / "sid" / existing_file).write_bytes(b"old")
+    (session_root / _SID / existing_dir).mkdir(parents=True, exist_ok=True)
+    (session_root / _SID / existing_file).write_bytes(b"old")
     with pytest.raises(ValueError):
         manager.write_resource_files(
-            "sid", [_resource("ok.yaml"), _resource(address)])
-    assert not (session_root / "sid" / "ok.yaml").exists()
+            _SID, [_resource("ok.yaml"), _resource(address)])
+    assert not (session_root / _SID / "ok.yaml").exists()
 
 
 def test_rejects_symlink_escape(session_root, manager, tmp_path):
-    (session_root / "sid").mkdir()
-    os.symlink(tmp_path, session_root / "sid" / "link")
+    (session_root / _SID).mkdir()
+    os.symlink(tmp_path, session_root / _SID / "link")
     with pytest.raises(ValueError):
-        manager.write_resource_files("sid", [_resource("link/x")])
+        manager.write_resource_files(_SID, [_resource("link/x")])
     assert not (tmp_path / "x").exists()
 
 
@@ -221,29 +226,34 @@ def test_safe_script_path_rejects_fifo(session_root):
 
 def test_prune_removes_symlink_but_keeps_target(session_root, manager):
     """A session entry that is a symlink is unlinked, not walked."""
-    target = session_root / "aaaa"
+    target_sid = "session_aaaa_0123456789abcdef012"
+    link_sid = "session_bbbb_0123456789abcdef012"
+    target = session_root / target_sid
     target.mkdir()
     (target / "keep.txt").write_text("x")
-    os.symlink(target, session_root / "bbbb")
+    os.symlink(target, session_root / link_sid)
 
-    manager.prune_resource_files("bbbb")
+    manager.prune_resource_files(link_sid)
 
-    assert not os.path.lexists(session_root / "bbbb")
+    assert not os.path.lexists(session_root / link_sid)
     assert (target / "keep.txt").exists()
 
 
 def test_load_sessions_removes_symlinked_entries(session_root, manager):
     """A symlink is unlinked at load. Its target is untouched."""
-    target = session_root / "aaaa"
+    target_sid = "session_aaaa_0123456789abcdef012"
+    link_sid = "session_bbbb_0123456789abcdef012"
+    target = session_root / target_sid
     target.mkdir()
     (target / "keep.txt").write_text("x")
-    os.symlink(target, session_root / "bbbb")
+    os.symlink(target, session_root / link_sid)
     manager.sessions = {}
 
     manager.load_sessions_from_disk()
 
-    assert set(manager.sessions) == {"aaaa"}
-    assert not os.path.lexists(session_root / "bbbb")
+    assert set(manager.sessions) == {target_sid}
+    assert manager.sessions[target_sid].get("tombstone") is True
+    assert not os.path.lexists(session_root / link_sid)
     assert (target / "keep.txt").exists()
 
 
@@ -251,15 +261,17 @@ def test_reap_expired_retries_failed_prune(session_root, manager):
     """A failed prune does not stop the pass. The session stays registered
     and the next pass retries it."""
     # The manager fixture skips __init__, so set what reap_expired reads.
+    bad_sid = "session_bad_0123456789abcdef0123"
+    good_sid = "session_good_0123456789abcdef012"
     manager.ttl = 1
     manager.lock = sessionmgr.RWLock()
     manager.sessions = {
-        "bad": {"create_ts": 0.0, "session_id": "bad"},
-        "good": {"create_ts": 0.0, "session_id": "good"},
+        bad_sid: {"create_ts": 0.0, "session_id": bad_sid},
+        good_sid: {"create_ts": 0.0, "session_id": good_sid},
     }
-    (session_root / "good").mkdir()
+    (session_root / good_sid).mkdir()
 
-    failing = {"bad"}
+    failing = {bad_sid}
     real_prune = manager.prune_resource_files
 
     def flaky_prune(sid):
@@ -269,13 +281,13 @@ def test_reap_expired_retries_failed_prune(session_root, manager):
 
     manager.prune_resource_files = flaky_prune
 
-    assert manager.reap_expired() == ["good"]
-    assert set(manager.sessions) == {"bad"}
-    assert not (session_root / "good").exists()
+    assert manager.reap_expired() == [good_sid]
+    assert set(manager.sessions) == {bad_sid}
+    assert not (session_root / good_sid).exists()
 
     # Once the cause is gone, the next pass prunes the session.
     failing.clear()
-    assert manager.reap_expired() == ["bad"]
+    assert manager.reap_expired() == [bad_sid]
     assert manager.sessions == {}
 
 
@@ -308,11 +320,12 @@ def test_prune_rejects_traversal_session_id(session_root, manager, tmp_path):
 
 
 def test_load_sessions_skips_invalid_directory_names(session_root, manager):
+    valid_sid = "valid_session_id_0123456789abcde"
     manager.sessions = {}
-    (session_root / "valid_sid").mkdir()
+    (session_root / valid_sid).mkdir()
     (session_root / "lost+found").mkdir()
     manager.load_sessions_from_disk()
-    assert set(manager.sessions) == {"valid_sid"}
+    assert set(manager.sessions) == {valid_sid}
 
 
 def _fail_makedirs(*args, **kwargs):
@@ -404,8 +417,12 @@ class TestGrpcRejectsBadInput(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(grpc.aio.AioRpcError) as e:
                 await self.stub.EvalConfig(
-                    request, metadata=[("client-rpc-id", "traversaltest")])
+                    request,
+                    metadata=[("client-rpc-id", "traversaltest_0123456789abcdef")],
+                )
             self.assertEqual(
                 e.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         finally:
-            get_SessionManager().delete_session("traversaltest")
+            get_SessionManager().delete_session(
+                "traversaltest_0123456789abcdef"
+            )

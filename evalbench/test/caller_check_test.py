@@ -179,7 +179,10 @@ class _ServerTestCase(unittest.IsolatedAsyncioTestCase):
     def _restore_session_from_disk(self) -> None:
         # The session that load_sessions_from_disk makes after a restart.
         get_SessionManager().sessions[self.session_id] = {
-            "create_ts": time.time(), "session_id": self.session_id}
+            "create_ts": time.time(),
+            "session_id": self.session_id,
+            "tombstone": True,
+        }
 
     async def _ping(self, session_id=None) -> grpc.aio.Call:
         call = self.stub.Ping(
@@ -273,21 +276,24 @@ class TestLog(_ServerTestCase):
         self.assertEqual(await call.code(), grpc.StatusCode.OK)
         self.assertIn(_STRANGER, "\n".join(logs.output))
 
-    async def test_warns_about_a_caller_on_the_session_of_another(self):
+    async def test_rejects_a_caller_on_the_session_of_another_in_log_mode(self):
         self._call_as(_CALLER)
         await self._ping()
         self._call_as(_OTHER)
         with self.assertLogs("absl", level="WARNING") as logs:
             call = await self._ping()
-        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        self.assertEqual(await call.code(), grpc.StatusCode.PERMISSION_DENIED)
         self.assertIn(self.session_id, "\n".join(logs.output))
+        self.assertFalse(_has_error_log(logs), logs.output)
         self.assertEqual(self._session()["owner"], _CALLER)
 
-    async def test_permits_a_session_from_disk(self):
+    async def test_rejects_a_session_from_disk_in_log_mode(self):
         self._restore_session_from_disk()
         self._call_as(_CALLER)
         call = await self._ping()
-        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        self.assertEqual(
+            await call.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(await call.details(), "Session not configured")
 
     async def test_permitted_caller_causes_no_warning(self):
         self._call_as(_CALLER)

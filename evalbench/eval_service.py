@@ -42,6 +42,7 @@ from util.scriptrunner import run_script, TIMEOUT_RETURN_CODE
 import sys
 from util.sessionmgr import (
     SESSION_RESOURCES_PATH,
+    SessionActiveError,
     safe_script_path,
     validate_session_id,
 )
@@ -216,6 +217,18 @@ def _guarded_handler(
         unary_response(handler.unary_unary), **kwargs)
 
 
+_SESSION_CREATING_METHODS = frozenset({
+    "Ping",
+    "Connect",
+    "EvalConfig",
+})
+
+
+def _rpc_method_name(method: str) -> str:
+    """Returns the bare RPC method name from a full gRPC method path."""
+    return method.rsplit("/", 1)[-1]
+
+
 class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
     def __init__(
         self,
@@ -294,6 +307,12 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
             await context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
                 "The caller is not permitted to use this server.")
+        elif caller is None:
+            logging.warning(
+                "Rejecting RPC %s: missing ALTS caller identity.", method)
+            await context.abort(
+                grpc.StatusCode.UNAUTHENTICATED,
+                "Missing authenticated ALTS caller identity.")
         elif policy.allowed_callers:
             logging.warning(
                 "RPC %s: caller %r is not in %s. %s=%s rejects this caller.",
@@ -310,33 +329,44 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         caller: Optional[str],
         context: grpc.aio.ServicerContext,
     ) -> None:
-        """Creates the session for the caller, or checks that the caller owns it.
+        """Opens or validates the session for `method` and `caller`.
 
-        Aborts the RPC if the policy rejects a caller that is not the owner.
+        Only Ping, Connect, and EvalConfig create a new session. Execution and
+        input-listing RPCs require an existing live session. On all ALTS
+        servers (including log mode), only the session owner may use it.
+        Pre-restart disk tombstones are rejected in all modes.
         """
-        session = SESSIONMANAGER.create_session(session_id, owner=caller)
+        can_create = _rpc_method_name(method) in _SESSION_CREATING_METHODS
+        if can_create:
+            session = SESSIONMANAGER.create_session(session_id, owner=caller)
+        else:
+            session = SESSIONMANAGER.get_session(session_id)
+            if session is None:
+                logging.warning(
+                    "Rejecting RPC %s: session %s does not exist.",
+                    method, session_id)
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Session not configured",
+                )
+
         policy = self.caller_policy
         owner = session.get("owner")
-        if policy is None or owner == caller:
-            return
-        if not policy.enforce:
+        if session.get("tombstone") or (policy is not None and owner is None):
+            # The server restarted and restored this directory from disk as a
+            # reaper-only tombstone without its config or owner. Return the
+            # same status and details as an unconfigured session so that a
+            # client recovers by starting a new session.
             logging.warning(
-                "RPC %s: caller %r uses session %s of owner %r. %s=%s "
-                "rejects this RPC.",
-                method, caller, session_id, owner,
-                callerauth.CALLER_CHECK_SETTING, callerauth.ENFORCE)
-            return
-        logging.warning(
-            "Rejecting RPC %s: caller %r uses session %s of owner %r.",
-            method, caller, session_id, owner)
-        if owner is None:
-            # The server restarted, and restored this session from disk
-            # without its config and its owner. This is the status of an RPC
-            # on a session without a config, with the same details, so that
-            # a client recovers in the same way: it starts a new session.
+                "Rejecting RPC %s: session %s is a pre-restart tombstone.",
+                method, session_id)
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION, "Session not configured")
-        else:
+
+        if policy is not None and owner != caller:
+            logging.warning(
+                "Rejecting RPC %s: caller %r uses session %s of owner %r.",
+                method, caller, session_id, owner)
             await context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
                 "The session belongs to a different caller.")
@@ -658,10 +688,26 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         context,
     ) -> eval_response_pb2.EvalResponse:
         session_id = rpc_id_var.get()
-        session = SESSIONMANAGER.get_session(session_id)
-        if session is not None:
+        try:
+            session = SESSIONMANAGER.acquire_config_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting Connect RPC for session %s: session is active.",
+                session_id,
+            )
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Session is currently active",
+            )
+        if session is None:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
+            )
+        try:
             session["streaming_eval"] = request.streaming_eval
             session["bidirectional_stream"] = request.bidirectional_stream
+        finally:
+            SESSIONMANAGER.release_config_lock(session_id)
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
     async def EvalConfig(
@@ -676,6 +722,21 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             else None
         )
         try:
+            session = SESSIONMANAGER.acquire_config_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting EvalConfig RPC for session %s: session is active.",
+                session_id,
+            )
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Session is currently active",
+            )
+        if session is None:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
+            )
+        try:
             await asyncio.get_running_loop().run_in_executor(
                 _EVAL_CONFIG_EXECUTOR,
                 contextvars.copy_context().run,
@@ -689,6 +750,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(e))
         except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        finally:
+            SESSIONMANAGER.release_config_lock(session_id)
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
     async def ListEvalInputs(
@@ -696,8 +759,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         request,
         context,
     ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
-        session = SESSIONMANAGER.get_session(rpc_id_var.get())
-        logging.info("Retrieving Evals for: %s.", rpc_id_var.get())
+        session_id = rpc_id_var.get()
+        session = SESSIONMANAGER.get_session(session_id)
+        if session is None or session.get("tombstone") or "config" not in session:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
+            )
+        logging.info("Retrieving Evals for: %s.", session_id)
         experiment_config = session["config"]
         # dataset_config is optional: some orchestrators drive their work from
         # the run config itself, in which case load_dataset_from_json returns {}.
@@ -724,7 +792,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = None
         script_timeout = DEFAULT_SCRIPT_TIMEOUT_SECONDS
         try:
-            session = SESSIONMANAGER.get_session(session_id)
+            session = SESSIONMANAGER.acquire_execution_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting Eval RPC for session %s: session is already active.",
+                session_id,
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session is already active")
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+        if session is None:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session not configured")
+            return eval_response_pb2.EvalResponse()
+        try:
             config, db_configs, model_config, setup_config = load_session_configs(
                 session)
             if config is None:
@@ -979,6 +1060,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             logging.exception(
                 f"gRPC Eval failed for config/dataset '{display_config}': {e}")
             raise
+        finally:
+            SESSIONMANAGER.release_execution_lock(session_id)
 
     async def Interact(
         self,
@@ -986,9 +1069,39 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         context: grpc.ServicerContext,
     ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
         """Bidirectional stream linking Google3 Agents to Evalbench Orchestrators."""
-
         session_id = rpc_id_var.get()
-        session = SESSIONMANAGER.get_session(session_id)
+        try:
+            session = SESSIONMANAGER.acquire_execution_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting Interact RPC for session %s: session is already active.",
+                session_id,
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session is already active")
+            return
+        if session is None:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session not configured")
+            return
+        try:
+            async with contextlib.aclosing(
+                self._interact_locked(
+                    session_id, session, request_iterator, context
+                )
+            ) as responses:
+                async for response in responses:
+                    yield response
+        finally:
+            SESSIONMANAGER.release_execution_lock(session_id)
+
+    async def _interact_locked(
+        self,
+        session_id: str,
+        session: dict,
+        request_iterator: AsyncIterator[eval_request_pb2.EvalInputRequest],
+        context: grpc.ServicerContext,
+    ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
         config, db_configs, model_config, setup_config = load_session_configs(
             session)
 
@@ -1048,11 +1161,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = get_eval_executor()
         ctx = contextvars.copy_context()
 
+        queue_entry = (in_queue, out_queue)
         try:
-            PROXY_QUEUES[session_id] = (in_queue, out_queue)
+            PROXY_QUEUES[session_id] = queue_entry
 
             def _cleanup_on_drop(ctx):
-                if session_id in PROXY_QUEUES:
+                if PROXY_QUEUES.get(session_id) is queue_entry:
                     PROXY_QUEUES.pop(session_id, None)
                     logging.info(
                         f"Cleaned up proxy queues for session {session_id} via disconnect callback")
@@ -1172,8 +1286,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         finally:
             # Clean up the global registry to prevent memory leaks.
-            PROXY_QUEUES.pop(session_id, None)
-            logging.info(f"Cleaned up proxy queues for session {session_id}")
+            if PROXY_QUEUES.get(session_id) is queue_entry:
+                PROXY_QUEUES.pop(session_id, None)
+                logging.info(f"Cleaned up proxy queues for session {session_id}")
 
     async def AgentInteract(
         self,
@@ -1184,7 +1299,38 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         AgentEvaluator.
         """
         session_id = rpc_id_var.get()
-        session = SESSIONMANAGER.get_session(session_id)
+        try:
+            session = SESSIONMANAGER.acquire_execution_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting AgentInteract RPC for session %s: session is already active.",
+                session_id,
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session is already active")
+            return
+        if session is None:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session not configured")
+            return
+        try:
+            async with contextlib.aclosing(
+                self._agent_interact_locked(
+                    session_id, session, request_iterator, context
+                )
+            ) as responses:
+                async for response in responses:
+                    yield response
+        finally:
+            SESSIONMANAGER.release_execution_lock(session_id)
+
+    async def _agent_interact_locked(
+        self,
+        session_id: str,
+        session: dict,
+        request_iterator: AsyncIterator[eval_agent_pb2.AgentStreamMessage],
+        context: grpc.ServicerContext,
+    ) -> AsyncGenerator[eval_agent_pb2.AgentStreamMessage, None]:
         config, db_configs, model_config, setup_config = load_session_configs(
             session
         )
@@ -1228,7 +1374,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         config["agent_inboxes"] = inboxes
         config["agent_out_queue"] = out_queue
-        AGENT_GRPC_PROXY_QUEUES[session_id] = (inboxes, out_queue)
+        queue_entry = (inboxes, out_queue)
 
         # Load dataset and instantiate orchestrator
         dataset_config_json = config.get("dataset_config")
@@ -1250,8 +1396,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         read_task = None
         try:
+            AGENT_GRPC_PROXY_QUEUES[session_id] = queue_entry
+
             def _cleanup_on_drop(ctx):
-                if session_id in AGENT_GRPC_PROXY_QUEUES:
+                if AGENT_GRPC_PROXY_QUEUES.get(session_id) is queue_entry:
                     AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
                     logging.info(
                         "Cleaned up agent proxy queues for session %s",
@@ -1410,11 +1558,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         finally:
             if read_task is not None and not read_task.done():
                 read_task.cancel()
-            AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
-            logging.info(
-                "Cleaned up agent proxy queues for session %s",
-                session_id,
-            )
+            if AGENT_GRPC_PROXY_QUEUES.get(session_id) is queue_entry:
+                AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
+                logging.info(
+                    "Cleaned up agent proxy queues for session %s",
+                    session_id,
+                )
 
 
 def _summary_count(value) -> float | int:
