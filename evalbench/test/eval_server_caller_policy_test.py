@@ -116,11 +116,47 @@ def _probe_startup(localhost: bool) -> dict:
     return captured
 
 
+def _probe_fail_fast_before_eval_service_import() -> dict:
+    """Verifies bad CallerPolicy fails before importing eval_service."""
+    captured = {
+        "eval_service_import_attempted": False,
+        "eval_service_loaded": False,
+        "error": None,
+    }
+
+    class _BlockEvalServiceFinder:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "eval_service" or fullname.startswith(
+                "eval_service."
+            ):
+                captured["eval_service_import_attempted"] = True
+                raise AssertionError(
+                    "eval_service imported before CallerPolicy validation"
+                )
+            return None
+
+    sys.modules.pop("eval_service", None)
+    sys.meta_path.insert(0, _BlockEvalServiceFinder())
+
+    import eval_server
+
+    eval_server.flags.FLAGS(["eval_server.py"])
+    try:
+        eval_server.main(["eval_server.py"])
+    except Exception as e:
+        captured["error"] = f"{type(e).__name__}: {e}"
+    captured["eval_service_loaded"] = "eval_service" in sys.modules
+    return captured
+
+
 class EvalServerCallerPolicyStartupTest(unittest.TestCase):
     """Covers eval_server._serve() policy loading, fail-fast, and wiring."""
 
     def _run_probe(
-        self, localhost: bool = False, extra_env: dict[str, str] | None = None
+        self,
+        localhost: bool = False,
+        extra_env: dict[str, str] | None = None,
+        flag: str | None = None,
     ) -> dict:
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(
@@ -138,9 +174,11 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
 
-        flag = "--probe-localhost" if localhost else "--probe-default"
+        probe_flag = flag or (
+            "--probe-localhost" if localhost else "--probe-default"
+        )
         result = subprocess.run(
-            [sys.executable, os.path.abspath(__file__), flag],
+            [sys.executable, os.path.abspath(__file__), probe_flag],
             env=env, capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(
@@ -267,6 +305,19 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertIsNone(out["servicer_caller_policy"])
         self.assertEqual(out["ports"], [["insecure", "127.0.0.1:50051"]])
 
+    def test_alts_invalid_policy_fails_before_importing_eval_service(self):
+        out = self._run_probe(
+            extra_env={
+                "EVALBENCH_CALLER_CHECK": "enforce",
+                "EVALBENCH_ALLOWED_CALLERS": "",
+            },
+            flag="--probe-no-eval-service-import",
+        )
+        self.assertIsNotNone(out["error"])
+        self.assertTrue(out["error"].startswith("ValueError:"), out["error"])
+        self.assertFalse(out["eval_service_import_attempted"])
+        self.assertFalse(out["eval_service_loaded"])
+
     def test_cloud_run_still_uses_alts_and_caller_policy(self):
         out = self._run_probe(extra_env={
             "CLOUD_RUN": "True",
@@ -294,5 +345,7 @@ if __name__ == "__main__":
         print(json.dumps(_probe_startup(localhost=False)))
     elif "--probe-localhost" in sys.argv:
         print(json.dumps(_probe_startup(localhost=True)))
+    elif "--probe-no-eval-service-import" in sys.argv:
+        print(json.dumps(_probe_fail_fast_before_eval_service_import()))
     else:
         unittest.main()

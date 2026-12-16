@@ -576,7 +576,9 @@ class TestScriptAllowlistEnforce(_ScriptServerTestCase):
             os.path.join(session_dir, "scripts", "teardown.sh")
         )
         with (
-            patch.object(eval_service, "run_script") as run_script_mock,
+            patch.object(
+                eval_service, "run_script", return_value=0
+            ) as run_script_mock,
             patch.object(
                 eval_service,
                 "get_orchestrator",
@@ -589,8 +591,12 @@ class TestScriptAllowlistEnforce(_ScriptServerTestCase):
         self.assertEqual(
             run_script_mock.call_args_list,
             [
-                mock_call(expected_setup, session_dir, "setup"),
-                mock_call(expected_teardown, session_dir, "teardown"),
+                mock_call(
+                    expected_setup, session_dir, "setup",
+                    timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS),
+                mock_call(
+                    expected_teardown, session_dir, "teardown",
+                    timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS),
             ],
         )
 
@@ -657,7 +663,9 @@ class TestScriptAllowlistLogEmpty(_ScriptServerTestCase):
             os.path.join(self.tmp_sessions, self.session_id, "teardown.sh")
         )
         with (
-            patch.object(eval_service, "run_script") as run_script_mock,
+            patch.object(
+                eval_service, "run_script", return_value=0
+            ) as run_script_mock,
             patch.object(
                 eval_service,
                 "get_orchestrator",
@@ -674,6 +682,7 @@ class TestScriptAllowlistLogEmpty(_ScriptServerTestCase):
             expected_path,
             os.path.join(self.tmp_sessions, self.session_id),
             "teardown",
+            timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
         )
 
 
@@ -700,7 +709,9 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
             os.path.join(self.tmp_sessions, self.session_id, "setup.sh")
         )
         with (
-            patch.object(eval_service, "run_script") as run_script_mock,
+            patch.object(
+                eval_service, "run_script", return_value=0
+            ) as run_script_mock,
             patch.object(
                 eval_service,
                 "get_orchestrator",
@@ -717,6 +728,7 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
             expected_path,
             os.path.join(self.tmp_sessions, self.session_id),
             "setup",
+            timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
         )
 
     async def test_approved_script_caller_emits_no_warning(self):
@@ -732,7 +744,9 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
             os.path.join(self.tmp_sessions, self.session_id, "setup.sh")
         )
         with (
-            patch.object(eval_service, "run_script") as run_script_mock,
+            patch.object(
+                eval_service, "run_script", return_value=0
+            ) as run_script_mock,
             patch.object(
                 eval_service,
                 "get_orchestrator",
@@ -747,6 +761,7 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
             expected_path,
             os.path.join(self.tmp_sessions, self.session_id),
             "setup",
+            timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
         )
 
 
