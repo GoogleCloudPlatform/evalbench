@@ -225,12 +225,13 @@ updated by `.ci/release.cloudbuild.yaml`).
 
 ## Cloud Build pipelines (`.ci/*.cloudbuild.yaml`)
 
-Five Cloud Build pipelines gate and ship EvalBench:
+Six Cloud Build pipelines gate and ship EvalBench:
 
 | Pipeline | Role | What breaks it |
 |---|---|---|
 | `.ci/build.cloudbuild.yaml` | Main build & integration gate (push to `main`): `uv sync` + proto + full `pytest evalbench/test` (only CI job running `bigtable_test.py` and `spanner_test.py`), builds `:COMMIT_SHA` with `:build-cache`, runs a real eval with `datasets/bat/example_run_config.yaml`, verifies via `.ci/verify_build.py`. | Breaking `datasets/bat/example_run_config.yaml`, renaming/removing scorer keys it uses, or breaking `.ci/verify_build.py`. |
 | `.ci/harness.cloudbuild.yaml` | Agent harness smoke tests (`agy_cli`, `claude_code`, etc.) against `.ci/run_config.yaml` / `.ci/skills_run_config.yaml`, graded by `.ci/verify_harness.py`. | Breaking CLI invocation, skill install, or trajectory/output format expected by `.ci/verify_harness.py`. |
+| `.ci/harness-cache.cloudbuild.yaml` | Post-merge harness cache builder (push to `main`): builds `evalbench_service/Dockerfile` with `--cache-from` and pushes `evalbench-harness-ci:cache`. | Breaking `evalbench_service/Dockerfile` or changing the `:cache` tag path pulled by `.ci/harness.cloudbuild.yaml` and `.ci/nl2sql.cloudbuild.yaml`. |
 | `.ci/nl2sql.cloudbuild.yaml` | NL2SQL presubmit smoke eval (`QueryData` against `.ci/nl2sql_run_config.yaml`), graded by `.ci/verify_nl2sql.py`. | Breaking QueryData or NL2SQL orchestrator/scorer output format. |
 | `.ci/release.cloudbuild.yaml` | Automated weekly release pipeline (#629, #656): resolves `:COMMIT_SHA` built by the Build trigger, smoke-tests over gRPC with `--localhost` + `EVALBENCH_INSECURE=true`, tags `vYYYY.MM.DD.<sha>`, deploys to GKE with automatic rollback (ignoring `Terminating`/`Evicted` pods and scanning startup logs up to `"Server started"`), moves `:latest`, and deploys to Cloud Run. (Manual `make build && make push && make redeploy` still exists for ad-hoc pushes.) | Breaking ALTS vs. `--localhost` smoke tests, health probes (`/healthz`, `/readyz`), rollout readiness, or Cloud Run boot. |
 | `.ci/pypi.cloudbuild.yaml` | Triggered on `vX.Y.Z` tags from `release-please`: verifies tag matches `pyproject.toml` version, stages wheel/sdist to OSS Exit Gate Artifact Registry for PyPI publishing. | Version/tag mismatch, broken wheel/sdist metadata, or unpinned build tooling. |
@@ -252,9 +253,11 @@ Five Cloud Build pipelines gate and ship EvalBench:
   load `lib.sh` from `/release/ci` (which sets `HOME` inside `/release`), store
   `image_repo.txt` / `image_digest.txt` / `release_tag.txt` in `/release`, and
   never read `/workspace` again after `resolve-release`.
-- **Gate cache pushes and bound verification scripts (#634, #643).** Push
-  `:build-cache` or `:cache` tags only after verification steps pass, and add
-  explicit timeouts to verification scripts so hung checks fail cleanly.
+- **Isolate cache pushes and bound verification scripts (#634, #643, #806).**
+  Push `evalbench-harness-ci:cache` only from post-merge `main` builds
+  (`.ci/harness-cache.cloudbuild.yaml`) under a dedicated writer identity, keep
+  PR presubmits read-only on Artifact Registry, and add explicit timeouts to
+  verification scripts so hung checks fail cleanly.
 - **Downstream Cloud Build entrypoint contract.** External CI pipelines invoke
   the published image with `entrypoint: bash`, `cd /evalbench`, and
   `python3 evalbench/evalbench.py --experiment_config=/workspace/...`. Preserve

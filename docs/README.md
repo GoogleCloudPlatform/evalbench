@@ -36,7 +36,7 @@ Every evaluation — agentic or NL2SQL — is driven by a run config that points
 
 | Doc | Contents |
 |---|---|
-| [Eval server](/docs/eval_server.md) | Which callers can use the gRPC eval server: the caller allowlist and the session owner. |
+| [Eval server](/docs/eval_server.md) | Which callers can use the gRPC eval server: caller allowlists, script path rules, and session ownership. |
 
 ## Scoring
 
