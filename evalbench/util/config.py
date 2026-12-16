@@ -2,6 +2,7 @@ import contextvars
 import json
 import datetime
 import logging
+import math
 import os
 import csv
 import random
@@ -271,6 +272,26 @@ def with_agent_version(model_config: dict, orchestrator) -> dict:
     return {**(model_config or {}), "agent_version": version}
 
 
+def with_containerization_override(
+    experiment_config: dict, orchestrator
+) -> dict:
+    """Returns experiment_config reflecting a server kill-switch fallback.
+
+    When `EVALBENCH_CONTAINERIZATION_ENABLED` forces a run that requested
+    containerization to execute in-process, returns a shallow copy with
+    `containerization: False` and `containerization_disabled_by_env: True`
+    so reported configs distinguish fallback runs from containerized runs
+    without mutating the caller's session config.
+    """
+    if getattr(orchestrator, "containerization_disabled_by_env", False) is not True:
+        return experiment_config
+    return {
+        **(experiment_config or {}),
+        "containerization": False,
+        "containerization_disabled_by_env": True,
+    }
+
+
 def update_google3_relative_paths(
     experiment_config: dict, session_id: str, resource_map: dict
 ):
@@ -449,3 +470,34 @@ def get_eval_case_timeout(config: dict) -> Optional[float]:
 
     val = config.get("eval_case_timeout")
     return parse_timeout_seconds(val) if val is not None else None
+
+
+def get_script_timeout(
+    config: dict,
+    default: Optional[float] = None,
+    max_seconds: Optional[float] = None,
+) -> Optional[float]:
+    """Returns the `script_timeout` of the run config in seconds, or `default`.
+
+    The limit applies to each run of set_up_script and of tear_down_script.
+    If `max_seconds` is set, the returned timeout never exceeds it.
+    Raises ValueError if the value is not a finite number greater than 0.
+    """
+    try:
+        val = parse_timeout_seconds((config or {}).get("script_timeout"))
+    except TypeError as e:
+        raise ValueError(str(e)) from e
+    if val is None:
+        return default
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(
+            "script_timeout must be a finite duration greater than 0."
+        )
+    if max_seconds is not None and val > max_seconds:
+        logging.warning(
+            "Clamping script_timeout %gs to server limit %gs.",
+            val,
+            max_seconds,
+        )
+        return max_seconds
+    return val

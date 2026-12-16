@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -16,11 +17,17 @@ from container.backend import (
     CaseResult,
     ContainerBackend,
 )
-from container.config import ContainerizationConfig, WorkerPool
+from container.config import (
+    MAX_SLOT_WAIT_ENV,
+    ContainerizationConfig,
+    WorkerPool,
+)
 from container.pool_router import (
     SlotWaitCancelled,
+    SlotWaitTimedOut,
     WorkerPoolRouter,
     reset_shared_slots,
+    shared_slots,
 )
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.containeragentevaluator import (
@@ -77,8 +84,15 @@ class FakeBackend(ContainerBackend):
             handle.case_id,
             CaseResult(
                 case_id=handle.case_id,
-                agent_results=[{"eval_id": handle.case_id}],
-                scoring_results=[{"id": handle.case_id, "score": 1}],
+                agent_results=[{
+                    "eval_id": handle.case_id,
+                    "conversation_history": json.dumps(
+                        [{"user": f"do {handle.case_id}", "agent": "done"}]
+                    ),
+                    "accumulated_tools": [],
+                    "accumulated_skills": [],
+                }],
+                scoring_results=[],
                 pool=handle.pool,
                 container_ref=handle.name,
             ),
@@ -159,6 +173,7 @@ class _EvaluatorTestBase(unittest.TestCase):
             "orchestrator": "agent",
             "model_config": self.model_path,
             "eval_case_timeout": 60,
+            "scorers": {"turn_count": {}},
         }
 
     def _evaluator(self, backend=None, config=None, containerization=None):
@@ -616,6 +631,316 @@ class TestEvaluate(_EvaluatorTestBase):
         self.assertIn("api down", failure["stderr"])
         self.assertEqual([s["id"] for s in scores], ["a"])
 
+    def test_strips_answer_keys_from_pod_spec_and_scores_on_server(self):
+        payload = {
+            "scenarios": [{
+                "id": "s1",
+                "starting_prompt": "list instances",
+                "max_turns": 1,
+                "conversation_plan": "secret single-turn plan",
+                "expected_trajectory": ["cloud-sql__list_instances"],
+                "expected_skills": ["sql-admin"],
+                "binary_rubric": ["must list instances"],
+            }]
+        }
+        config = {
+            **self.config,
+            "scorers": {
+                "trajectory_matcher": {},
+                "skills_trajectory": {},
+            },
+        }
+        results = {
+            "s1": CaseResult(
+                case_id="s1",
+                agent_results=[{
+                    "eval_id": "spoofed_id",
+                    "job_id": "spoofed_job",
+                    "scenario": {"expected_trajectory": []},
+                    "prompt": "spoofed prompt",
+                    "generated_sql": "SELECT 'forged'",
+                    "failure_category": "capacity",
+                    "worker_pool": "spoofed-pool",
+                    "container_ref": "spoofed-pod",
+                    "conversation_history": json.dumps(
+                        [{"user": "list instances", "agent": "done"}]
+                    ),
+                    "accumulated_tools": ["cloud-sql__list_instances"],
+                    "accumulated_skills": ["sql-admin"],
+                }],
+                # Forged score from the pod must be ignored.
+                scoring_results=[{
+                    "id": "s1",
+                    "comparator": "trajectory_matcher",
+                    "score": 0.0,
+                }],
+            )
+        }
+        evaluator, backend = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            outputs, scores = evaluator.evaluate(
+                [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))],
+                "job-1",
+                _now(),
+            )
+
+        spec = backend.submissions[0][0]
+        self.assertEqual(spec.config["scorers"], {})
+        for forbidden in (
+            "conversation_plan",
+            "expected_trajectory",
+            "expected_skills",
+            "binary_rubric",
+        ):
+            self.assertNotIn(forbidden, spec.scenario)
+
+        # Output row has server-trusted identity and full scenario restored,
+        # and server-owned infra/failure fields stripped.
+        self.assertEqual(outputs[0]["eval_id"], "s1")
+        self.assertEqual(outputs[0]["job_id"], "job-1")
+        self.assertEqual(outputs[0]["prompt"], "list instances")
+        self.assertEqual(outputs[0]["generated_sql"], "skipped")
+        for stripped in ("failure_category", "worker_pool", "container_ref"):
+            self.assertNotIn(stripped, outputs[0])
+        self.assertEqual(
+            outputs[0]["scenario"]["expected_trajectory"],
+            ["cloud-sql__list_instances"],
+        )
+
+        # Server computed real 100.0 scores and dropped the forged pod score.
+        by_comp = {s["comparator"]: s["score"] for s in scores}
+        self.assertEqual(
+            by_comp,
+            {"trajectory_matcher": 100.0, "skills_trajectory": 100.0},
+        )
+        self.assertIn("unexpected pod score row", "\n".join(logs.output))
+
+    def test_accepts_only_configured_pod_scorers_and_drops_forged_or_duplicates(
+        self,
+    ):
+        config = {
+            **self.config,
+            "dialects": ["postgres"],
+            "database": "testdb",
+            "scorers": {
+                "dbt_compile": {},
+                "my_df": {"type": "dataform_compile", "scorer_name": "df_ok"},
+                "turn_count": {},
+            },
+        }
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{
+                    "eval_id": "a",
+                    "conversation_history": json.dumps(
+                        [{"user": "do a", "agent": "ok"}]
+                    ),
+                }],
+                scoring_results=[
+                    {
+                        "id": "spoofed",
+                        "job_id": "spoofed-job",
+                        "comparator": "dbt_compile",
+                        "score": 100.0,
+                        "generated_sql": None,
+                        "injected_col": "evil",
+                    },
+                    # Duplicate pod score for dbt_compile must be dropped.
+                    {
+                        "id": "a",
+                        "comparator": "dbt_compile",
+                        "score": 0.0,
+                    },
+                    # Unhashable comparator values must not crash evaluation.
+                    {
+                        "id": "a",
+                        "comparator": ["dbt_compile"],
+                        "score": 100.0,
+                    },
+                    {
+                        "id": "a",
+                        "comparator": {"name": "dbt_compile"},
+                        "score": 100.0,
+                    },
+                    # Named pod scorer using custom scorer_name is allowed.
+                    {
+                        "id": "spoofed",
+                        "comparator": "df_ok",
+                        "score": 100.0,
+                    },
+                    # Server-side scorer forged by pod must be dropped.
+                    {
+                        "id": "a",
+                        "comparator": "turn_count",
+                        "score": 999.0,
+                    },
+                    # Non-dict entry must be dropped.
+                    "bad-row",
+                ],
+            )
+        }
+        evaluator, backend = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            _, scores = evaluator.evaluate(
+                self._dataset(["a"]), "job-1", _now())
+
+        spec = backend.submissions[0][0]
+        self.assertEqual(set(spec.config["scorers"]), {"dbt_compile", "my_df"})
+        by_comp = [s["comparator"] for s in scores]
+        self.assertEqual(by_comp, ["dbt_compile", "df_ok", "turn_count"])
+        dbt_row = next(s for s in scores if s["comparator"] == "dbt_compile")
+        self.assertEqual(dbt_row["id"], "a")
+        self.assertEqual(dbt_row["job_id"], "job-1")
+        self.assertEqual(dbt_row["dialects"], ["postgres"])
+        self.assertEqual(dbt_row["database"], "testdb")
+        self.assertEqual(dbt_row["generated_sql"], "skipped")
+        self.assertNotIn("injected_col", dbt_row)
+        self.assertEqual(dbt_row["score"], 100.0)
+        turn_row = next(s for s in scores if s["comparator"] == "turn_count")
+        self.assertEqual(turn_row["score"], 1)
+        log_text = "\n".join(logs.output)
+        self.assertIn("duplicate pod score row", log_text)
+        self.assertIn("untrusted pod score comparator 'turn_count'", log_text)
+
+    def test_pod_scores_with_invalid_score_values_are_rejected(self):
+        config = {**self.config, "scorers": {"dbt_compile": {}}}
+        for bad_score in (
+            "not-a-number",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            -1.0,
+            100.1,
+            [100],
+        ):
+            with self.subTest(bad_score=bad_score):
+                results = {
+                    "a": CaseResult(
+                        case_id="a",
+                        agent_results=[{"eval_id": "a"}],
+                        scoring_results=[{
+                            "comparator": "dbt_compile",
+                            "score": bad_score,
+                        }],
+                    )
+                }
+                evaluator, _ = self._evaluator(
+                    FakeBackend(self.containerization, results=results),
+                    config=config,
+                )
+                with self.assertLogs(level="WARNING"):
+                    _, scores = evaluator.evaluate(
+                        self._dataset(["a"]), "job-1", _now())
+                self.assertEqual(scores, [])
+
+    def test_cancellation_during_server_scoring_marks_case_cancelled(self):
+        from container.cancellation import cancel_session
+        from work.agentscorework import AgentScoreWork
+
+        config = {**self.config, "session_id": "rpc-score-cancel"}
+
+        class CancelAfterWaitBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                res = super().wait(handle, timeout_seconds, cancel_event)
+                # Simulate RPC cancellation arriving right before scoring.
+                cancel_session("rpc-score-cancel")
+                return res
+
+        evaluator, _ = self._evaluator(
+            CancelAfterWaitBackend(self.containerization),
+            config=config,
+        )
+        with unittest.mock.patch.object(
+            AgentScoreWork, "run"
+        ) as score_run:
+            outputs, scores = evaluator.evaluate(
+                self._dataset(["a"]), "job-1", _now())
+
+        score_run.assert_not_called()
+        self.assertEqual(scores, [])
+        self.assertEqual(outputs[0]["failure_category"], "cancelled")
+        self.assertIn("Cancelled", outputs[0]["stderr"])
+        self.assertIn("cancelled: 1", evaluator.incomplete_reason)
+
+    def test_multi_row_or_non_dict_agent_results_are_rejected(self):
+        results = {
+            "a": CaseResult(
+                case_id="a",
+                agent_results=[{"eval_id": "a"}, {"eval_id": "a"}],
+            ),
+            "b": CaseResult(
+                case_id="b",
+                agent_results=["not-a-dict"],
+            ),
+        }
+        backend = FakeBackend(self.containerization, results=results)
+        evaluator, _ = self._evaluator(backend)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b"]), "job-1", _now())
+
+        self.assertEqual(scores, [])
+        self.assertEqual(len(outputs), 2)
+        for row in outputs:
+            self.assertEqual(row["returncode"], 1)
+            self.assertEqual(row["failure_category"], "infrastructure")
+            self.assertIn("invalid result rows", row["stderr"])
+        self.assertEqual(
+            sorted(backend.cleanups), [("job-a", False), ("job-b", False)])
+
+    def test_server_scoring_error_fails_only_affected_case(self):
+        from work.agentscorework import AgentScoreWork
+
+        orig_run = AgentScoreWork.run
+
+        def flaky_score(work_self, *args, **kwargs):
+            if work_self.eval_output.get("eval_id") == "b":
+                raise RuntimeError("judge exploded")
+            return orig_run(work_self, *args, **kwargs)
+
+        evaluator, _ = self._evaluator()
+        with unittest.mock.patch.object(
+            AgentScoreWork, "run", flaky_score
+        ):
+            outputs, scores = evaluator.evaluate(
+                self._dataset(["a", "b"]), "job-1", _now())
+
+        self.assertEqual([s["id"] for s in scores], ["a"])
+        by_id = {o["eval_id"]: o for o in outputs}
+        self.assertIn("judge exploded", by_id["b"]["stderr"])
+        self.assertEqual(by_id["b"]["failure_category"], "infrastructure")
+        self.assertIn("1 of 2 eval case(s)", evaluator.incomplete_reason)
+
+    def test_server_scoring_preserves_rpc_id_contextvar_across_threads(self):
+        from util.context import rpc_id_var
+        from work.agentscorework import AgentScoreWork
+
+        seen_rpc_ids = []
+
+        def capture_rpc_id(work_self, *args, **kwargs):
+            seen_rpc_ids.append(rpc_id_var.get())
+            return work_self.eval_output
+
+        evaluator, _ = self._evaluator()
+        token = rpc_id_var.set("sess-ctx-42")
+        try:
+            with unittest.mock.patch.object(
+                AgentScoreWork, "run", capture_rpc_id
+            ):
+                evaluator.evaluate(
+                    self._dataset(["a", "b", "c"]), "job-1", _now())
+        finally:
+            rpc_id_var.reset(token)
+
+        self.assertEqual(seen_rpc_ids, ["sess-ctx-42"] * 3)
+
 
 class TestMultiTrial(_EvaluatorTestBase):
 
@@ -649,6 +974,8 @@ class TestMultiTrial(_EvaluatorTestBase):
             self.assertNotIn("num_trials", spec.scenario)
             self.assertIn("prompt_id", spec.scenario)
             self.assertIn("trial_index", spec.scenario)
+            # `shared_sub_goals` stays on the server and is stripped from pods.
+            self.assertNotIn("shared_sub_goals", spec.scenario)
 
     def test_failed_trial_row_carries_prompt_id_and_trial_index(self):
         config = {**self.config, "num_trials": 2}
@@ -660,6 +987,131 @@ class TestMultiTrial(_EvaluatorTestBase):
         failed = next(o for o in outputs if o["eval_id"] == "a_trial_1")
         self.assertEqual(failed["prompt_id"], "a")
         self.assertEqual(failed["trial_index"], 1)
+
+    def test_multi_trial_scores_carry_server_trusted_prompt_id_and_trial_index(
+        self,
+    ):
+        config = {
+            **self.config,
+            "num_trials": 2,
+            "scorers": {"dbt_compile": {}, "turn_count": {}},
+        }
+        results = {
+            f"a_trial_{idx}": CaseResult(
+                case_id=f"a_trial_{idx}",
+                agent_results=[{
+                    "eval_id": "spoofed",
+                    "prompt_id": "spoofed",
+                    "trial_index": 99,
+                    "conversation_history": json.dumps(
+                        [{"user": "do a", "agent": "ok"}]
+                    ),
+                }],
+                scoring_results=[{
+                    "id": "spoofed",
+                    "prompt_id": "spoofed",
+                    "trial_index": 99,
+                    "comparator": "dbt_compile",
+                    "score": 100.0,
+                }],
+            )
+            for idx in (0, 1)
+        }
+        evaluator, _ = self._evaluator(
+            FakeBackend(self.containerization, results=results),
+            config=config,
+        )
+        _, scores = evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+
+        self.assertEqual(len(scores), 4)
+        for idx in (0, 1):
+            for comp in ("dbt_compile", "turn_count"):
+                row = next(
+                    s for s in scores
+                    if s["id"] == f"a_trial_{idx}" and s["comparator"] == comp
+                )
+                self.assertEqual(row["prompt_id"], "a")
+                self.assertEqual(row["trial_index"], idx)
+
+    def test_multi_trial_goal_completion_shares_sub_goals_on_server(self):
+        from scorers import goalcompletionrate
+
+        config = {
+            **self.config,
+            "num_trials": 3,
+            "scorers": {"goal_completion": {"model_config": "judge.yaml"}},
+        }
+        payload = {
+            "scenarios": [
+                {"id": "s1", "starting_prompt": "p1",
+                 "conversation_plan": "Plan A."},
+                {"id": "once", "starting_prompt": "p2",
+                 "conversation_plan": "Plan B.", "num_trials": 1},
+            ]
+        }
+        lock = threading.Lock()
+        prompts_by_plan = {"Plan A.": [], "Plan B.": []}
+        sub_goal_counter = [0]
+
+        def fake_generate(prompt):
+            with lock:
+                for plan in prompts_by_plan:
+                    if plan in prompt:
+                        prompts_by_plan[plan].append(prompt)
+                if "Conversation History" not in prompt:
+                    sub_goal_counter[0] += 1
+                    goal = f"Shared goal {sub_goal_counter[0]}."
+                    return json.dumps({"sub_goals": [{"goal": goal}]})
+            if "**Success Criteria:**" in prompt:
+                return json.dumps({
+                    "success_criteria": [
+                        {"index": 1, "met": True, "reasoning": "ok"}
+                    ]
+                })
+            return json.dumps({
+                "sub_goals": [
+                    {"goal": "Single-trial goal.", "met": True,
+                     "reasoning": "ok"}
+                ]
+            })
+
+        judge = unittest.mock.MagicMock(spec=["generate"])
+        judge.generate.side_effect = fake_generate
+        evaluator, backend = self._evaluator(config=config)
+
+        with unittest.mock.patch.dict(
+            goalcompletionrate._PLAN_SUB_GOALS, clear=True
+        ), unittest.mock.patch(
+            "scorers.goalcompletionrate.get_generator", return_value=judge
+        ):
+            _, scores = evaluator.evaluate(
+                [EvalGeminiCliRequest(id="0", payload=json.dumps(payload))],
+                "job-1", _now())
+            stored = dict(goalcompletionrate._PLAN_SUB_GOALS)
+
+        # Pod specs never receive `shared_sub_goals`.
+        for spec, _, _ in backend.submissions:
+            self.assertNotIn("shared_sub_goals", spec.scenario)
+
+        # `s1` makes one list call and shares it across all 3 server trials.
+        key = ("job-1", "judge.yaml", "Plan A.")
+        self.assertEqual(sub_goal_counter[0], 1)
+        self.assertEqual(len(prompts_by_plan["Plan A."]), 4)
+        self.assertEqual(list(stored.keys()), [key])
+        winning_goal = stored[key][0]
+        s1_rows = [
+            s for s in scores
+            if s["comparator"] == "goal_completion"
+            and s.get("prompt_id") == "s1"
+        ]
+        self.assertEqual(len(s1_rows), 3)
+        for row in s1_rows:
+            self.assertEqual(row["score"], 100.0)
+            self.assertIn(f"[MET] {winning_goal}", row["comparison_logs"])
+
+        # `once` runs one trial, so it makes one judge call and stores nothing.
+        self.assertEqual(len(prompts_by_plan["Plan B."]), 1)
+        self.assertIn("Conversation History", prompts_by_plan["Plan B."][0])
 
     def test_validates_num_trials_in_run_config_and_scenarios(self):
         with self.assertRaisesRegex(ValueError, "num_trials"):
@@ -861,12 +1313,16 @@ class TestProductionBehaviour(_EvaluatorTestBase):
 
         orig_acquire = WorkerPoolRouter.acquire_slot
 
-        def tracking_acquire(router_self, cancel_event=None):
+        def tracking_acquire(
+            router_self, cancel_event=None, timeout_seconds=None
+        ):
             with lock:
                 seen_routers.add(id(router_self))
                 if len(seen_routers) == 6:
                     all_six_entered.set()
-            return orig_acquire(router_self, cancel_event)
+            return orig_acquire(
+                router_self, cancel_event, timeout_seconds=timeout_seconds
+            )
 
         backend = GatedBackend(cfg)
         start = threading.Barrier(6, timeout=10)
@@ -904,12 +1360,12 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 )
                 # While all 6 RPCs are active and both cluster slots are
                 # saturated, only 2 tasks have entered the shared executor;
-                # measuring before releasing slots avoids ThreadPoolExecutor's
-                # brief handoff race between release_slot() and worker
-                # _idle_semaphore.release().
-                threads_while_saturated = len(
-                    _get_dispatch_executor()._threads
-                )
+                # measure before releasing the slots to avoid the worker
+                # handoff race. A worker can enter backend.wait before
+                # submit() registers it, so take the submit lock to count.
+                executor = _get_dispatch_executor()
+                with executor._shutdown_lock:
+                    threads_while_saturated = len(executor._threads)
             finally:
                 release_gate.set()
                 for t in threads:
@@ -956,12 +1412,12 @@ class TestProductionBehaviour(_EvaluatorTestBase):
         real_acquire = evaluator.router.acquire_slot
         calls = 0
 
-        def interrupt_on_third(cancel_event=None):
+        def interrupt_on_third(cancel_event=None, timeout_seconds=None):
             nonlocal calls
             calls += 1
             if calls == 3:
                 raise KeyboardInterrupt()
-            return real_acquire(cancel_event)
+            return real_acquire(cancel_event, timeout_seconds=timeout_seconds)
 
         with unittest.mock.patch.object(
                 evaluator.router, "acquire_slot", side_effect=interrupt_on_third):
@@ -1019,6 +1475,166 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 evaluator._session_dir(), "/custom_sessions/sess-99")
 
 
+class TestSlotWaitTimeout(_EvaluatorTestBase):
+
+    def test_single_case_all_timed_out_raises_and_releases_shared_backend(self):
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            max_concurrent_per_pool=1,
+            slot_wait_timeout_seconds=0.05,
+        )
+        shared = FakeBackend(cfg)
+        evaluator = ContainerAgentEvaluator(self.config, cfg, backend=None)
+        slot_sem = shared_slots(cfg)["pool-a"]
+        self.assertTrue(slot_sem.acquire(blocking=False))
+        try:
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.acquire_shared_backend",
+                return_value=shared,
+            ), unittest.mock.patch(
+                "evaluator.containeragentevaluator.release_shared_backend",
+            ) as release:
+                with self.assertRaises(SlotWaitTimedOut):
+                    evaluator.evaluate(
+                        self._dataset(["a"]), "job-1", _now()
+                    )
+        finally:
+            slot_sem.release()
+
+        self.assertEqual(shared.submissions, [])
+        release.assert_called_once_with(shared)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+        # Slot was not leaked.
+        self.assertTrue(slot_sem.acquire(blocking=False))
+        slot_sem.release()
+
+    def test_multi_case_all_timed_out_raises_and_releases_shared_backend(self):
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a"), WorkerPool(name="pool-b")],
+            max_concurrent_per_pool=1,
+            slot_wait_timeout_seconds=0.05,
+        )
+        shared = FakeBackend(cfg)
+        evaluator = ContainerAgentEvaluator(self.config, cfg, backend=None)
+        slots = shared_slots(cfg)
+        self.assertTrue(slots["pool-a"].acquire(blocking=False))
+        self.assertTrue(slots["pool-b"].acquire(blocking=False))
+        try:
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.acquire_shared_backend",
+                return_value=shared,
+            ), unittest.mock.patch(
+                "evaluator.containeragentevaluator.release_shared_backend",
+            ) as release:
+                with self.assertRaises(SlotWaitTimedOut):
+                    evaluator.evaluate(
+                        self._dataset(["a", "b", "c"]), "job-1", _now()
+                    )
+        finally:
+            slots["pool-a"].release()
+            slots["pool-b"].release()
+
+        self.assertEqual(shared.submissions, [])
+        release.assert_called_once_with(shared)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+        for name in ("pool-a", "pool-b"):
+            self.assertTrue(slots[name].acquire(blocking=False))
+            slots[name].release()
+
+    def test_multi_case_admitted_run_exceeding_capacity_does_not_self_starve(
+        self,
+    ):
+        # Capacity 2 with 4 cases and a 50ms admission timeout: once "a" and
+        # "b" acquire slots and hold them longer than 50ms (150ms), "c" and
+        # "d" must wait for their own siblings rather than self-starving.
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            max_concurrent_per_pool=2,
+            slot_wait_timeout_seconds=0.05,
+        )
+
+        class SlowFirstBatchBackend(FakeBackend):
+            def wait(self, handle, timeout_seconds=None, cancel_event=None):
+                if handle.case_id in ("a", "b"):
+                    time.sleep(0.15)
+                return super().wait(handle, timeout_seconds, cancel_event)
+
+        backend = SlowFirstBatchBackend(cfg)
+        evaluator, _ = self._evaluator(backend=backend, containerization=cfg)
+        outputs, scores = evaluator.evaluate(
+            self._dataset(["a", "b", "c", "d"]), "job-1", _now()
+        )
+
+        self.assertEqual([o["eval_id"] for o in outputs], ["a", "b", "c", "d"])
+        self.assertEqual(
+            sorted(s["id"] for s in scores), ["a", "b", "c", "d"]
+        )
+        self.assertEqual(
+            sorted(s[0].case_id for s in backend.submissions),
+            ["a", "b", "c", "d"],
+        )
+        self.assertIsNone(evaluator.incomplete_reason)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+
+    def test_serial_admitted_run_waits_for_remaining_cases_without_timing_out(
+        self,
+    ):
+        # Capacity 1 (serial path) with 3 cases and a 50ms admission timeout:
+        # once "a" runs, holding the slot externally for 150ms (> 50ms) before
+        # "b" must not fail "b" or "c".
+        cfg = ContainerizationConfig(
+            enabled=True,
+            image="img:latest",
+            worker_pools=[WorkerPool(name="pool-a")],
+            max_concurrent_per_pool=1,
+            slot_wait_timeout_seconds=0.05,
+        )
+        evaluator, backend = self._evaluator(containerization=cfg)
+        slot_sem = shared_slots(cfg)["pool-a"]
+        real_acquire = evaluator.router.acquire_slot
+        calls = 0
+        release_timer = None
+
+        def hold_briefly_before_second(
+            cancel_event=None, timeout_seconds=None
+        ):
+            nonlocal calls, release_timer
+            calls += 1
+            if calls == 2:
+                self.assertIsNone(timeout_seconds)
+                self.assertTrue(slot_sem.acquire(blocking=False))
+                release_timer = threading.Timer(0.15, slot_sem.release)
+                release_timer.start()
+            return real_acquire(cancel_event, timeout_seconds=timeout_seconds)
+
+        try:
+            with unittest.mock.patch.object(
+                evaluator.router,
+                "acquire_slot",
+                side_effect=hold_briefly_before_second,
+            ):
+                outputs, scores = evaluator.evaluate(
+                    self._dataset(["a", "b", "c"]), "job-1", _now()
+                )
+        finally:
+            if release_timer is not None:
+                release_timer.join(timeout=2)
+
+        self.assertEqual([o["eval_id"] for o in outputs], ["a", "b", "c"])
+        self.assertEqual(sorted(s["id"] for s in scores), ["a", "b", "c"])
+        self.assertEqual(
+            [s[0].case_id for s in backend.submissions], ["a", "b", "c"]
+        )
+        self.assertIsNone(evaluator.incomplete_reason)
+        self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
+
+
 class TestOrchestratorSelection(unittest.TestCase):
 
     def test_disabled_containerization_keeps_the_in_process_evaluator(self):
@@ -1028,6 +1644,7 @@ class TestOrchestratorSelection(unittest.TestCase):
         with unittest.mock.patch(
                 "evaluator.agentorchestrator.AgentEvaluator") as in_process:
             self.assertIs(orchestrator._get_evaluator(), in_process.return_value)
+        self.assertFalse(orchestrator.containerization_disabled_by_env)
 
     def test_enabled_containerization_selects_the_container_evaluator(self):
         from evaluator.agentorchestrator import AgentOrchestrator
@@ -1045,6 +1662,9 @@ class TestOrchestratorSelection(unittest.TestCase):
                     ) as container:
                         self.assertIs(
                             orchestrator._get_evaluator(), container.return_value
+                        )
+                        self.assertFalse(
+                            orchestrator.containerization_disabled_by_env
                         )
 
     def test_kill_switch_falls_back_to_in_process_evaluator(self):
@@ -1067,6 +1687,9 @@ class TestOrchestratorSelection(unittest.TestCase):
                         self.assertIs(
                             orchestrator._get_evaluator(),
                             in_process.return_value,
+                        )
+                        self.assertTrue(
+                            orchestrator.containerization_disabled_by_env
                         )
 
             # Unsupported orchestrators still fail validation when disabled.
@@ -1121,6 +1744,14 @@ class TestEvalServiceWiring(unittest.TestCase):
 
     container_eval_rpc_test.py covers the RPC itself on a real server.
     """
+
+    def setUp(self):
+        env_patcher = unittest.mock.patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": ""}
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(MAX_SLOT_WAIT_ENV, None)
 
     def _run_eval_rpc(self, config):
         import eval_service

@@ -124,8 +124,18 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         )
 
     def test_runs_a_case_and_emits_a_parseable_payload(self):
-        case_dir = self._case_dir(
-            {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1})
+        case_dir = self._case_dir({
+            "id": "cuj_01",
+            "starting_prompt": "hello",
+            "max_turns": 1,
+            "expected_trajectory": ["secret__tool"],
+            "binary_rubric": ["secret criterion"],
+        })
+        with open(os.path.join(case_dir, "scenario.json"), encoding="utf-8") as f:
+            mounted_scenario = json.load(f)
+        self.assertNotIn("expected_trajectory", mounted_scenario)
+        self.assertNotIn("binary_rubric", mounted_scenario)
+
         proc = self._run(case_dir)
 
         payload = extract_result_payload(proc.stdout)
@@ -138,7 +148,8 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(payload["case_id"], "cuj_01")
         self.assertEqual(len(payload["agent_results"]), 1)
         self.assertEqual(payload["agent_results"][0]["eval_id"], "cuj_01")
-        self.assertTrue(payload["scoring_results"])
+        # Server-side scorers (`turn_count`, `agent_steps`) stay off the pod.
+        self.assertEqual(payload["scoring_results"], [])
         self.assertIn("agent_version", payload)
 
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
@@ -178,7 +189,7 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
     def test_scorer_failure_preserves_execution_evidence(self):
         # A scorer-construction failure must not discard a completed
         # execution or represent it as a valid scoring verdict.
-        config = dict(self.config, scorers={"goal_completion": {}})
+        config = dict(self.config, scorers={"skills_best_practices": {}})
         case_dir = self._case_dir(
             {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
             config=config)
@@ -198,15 +209,19 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(len(payload["scoring_results"]), 1)
         row = payload["scoring_results"][0]
         self.assertEqual(row["id"], "cuj_01")
-        self.assertEqual(row["comparator"], "goal_completion")
+        self.assertEqual(row["comparator"], "skills_best_practices")
         self.assertEqual(row["score"], 0)
         self.assertIn("model_config is required", row["comparison_error"])
         self.assertIsNone(row["generated_error"])
 
     def test_scorer_failure_preserves_independent_score(self):
         config = dict(self.config, scorers={
-            "goal_completion": {},
-            "turn_count": {},
+            "broken_skills": {
+                "type": "skills_best_practices",
+            },
+            "skills_best_practices": {
+                "model_config": self.user_model,
+            },
         })
         case_dir = self._case_dir(
             {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
@@ -224,12 +239,15 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
             row["comparator"]: row
             for row in payload["scoring_results"]
         }
-        self.assertEqual(set(rows), {"goal_completion", "turn_count"})
-        self.assertEqual(rows["goal_completion"]["score"], 0)
+        self.assertEqual(set(rows), {"broken_skills", "skills_best_practices"})
+        self.assertEqual(rows["broken_skills"]["score"], 0)
         self.assertIn(
             "model_config is required",
-            rows["goal_completion"]["comparison_error"])
-        self.assertIsNone(rows["turn_count"]["comparison_error"])
+            rows["broken_skills"]["comparison_error"])
+        self.assertIsNone(rows["skills_best_practices"]["comparison_error"])
+        self.assertEqual(rows["skills_best_practices"]["score"], 100)
+        self.assertIsNone(rows["broken_skills"]["generated_error"])
+        self.assertIsNone(rows["skills_best_practices"]["generated_error"])
 
     def test_creates_the_scenario_work_dir(self):
         work_dir = os.path.join(self.tmp, "work", "cuj")

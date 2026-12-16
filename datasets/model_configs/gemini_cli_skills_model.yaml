@@ -6,7 +6,7 @@ env:
   GOOGLE_GENAI_USE_VERTEXAI: "true"
   GEMINI_API_MODEL: "gemini-2.5-flash"
   GEMINI_MODEL: "gemini-2.5-flash"
-setup:  
+setup:
   skills:
     - action: link
-      path: "/usr/local/google/home/prernakakkar/senseai/cloud-sql-postgresql/skills/cloudsql-postgres-admin"
+      path: "/path/to/cloud-sql-postgresql/skills/cloudsql-postgres-admin"

@@ -150,9 +150,13 @@ class TestWorkerRbacManifest(unittest.TestCase):
 class TestServerDeploymentManifests(unittest.TestCase):
 
     @staticmethod
-    def _load_container(path: str) -> dict:
+    def _load_manifest(path: str) -> dict:
         with open(path, encoding="utf-8") as f:
-            doc = yaml.safe_load(f)
+            return yaml.safe_load(f)
+
+    @classmethod
+    def _load_container(cls, path: str) -> dict:
+        doc = cls._load_manifest(path)
         return doc["spec"]["template"]["spec"]["containers"][0]
 
     def test_evalbench_test_sets_pod_identity_server_container_and_hardening(self):
@@ -174,6 +178,9 @@ class TestServerDeploymentManifests(unittest.TestCase):
             env["EVALBENCH_WORKER_POOLS"]["value"],
             "evalbench-worker-pool-1,evalbench-worker-pool-2",
         )
+        # Keep the kill switch unset in manifests so redeploys never overwrite
+        # an active `kubectl set env` rollback.
+        self.assertNotIn("EVALBENCH_CONTAINERIZATION_ENABLED", env)
 
         sc = container["securityContext"]
         self.assertEqual(sc["runAsUser"], 65532)
@@ -200,6 +207,44 @@ class TestServerDeploymentManifests(unittest.TestCase):
             env["EVALBENCH_WORKER_POOLS"]["value"],
             "evalbench-worker-pool-1,evalbench-worker-pool-2",
         )
+        # Keep the kill switch unset in manifests so redeploys never overwrite
+        # an active `kubectl set env` rollback.
+        self.assertNotIn("EVALBENCH_CONTAINERIZATION_ENABLED", env)
+
+    def test_evalbench_prod_sets_recreate_resources_and_ephemeral_uv_cache(self):
+        doc = self._load_manifest(_EVALBENCH_YAML)
+        spec = doc["spec"]
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+
+        pod_spec = spec["template"]["spec"]
+        container = pod_spec["containers"][0]
+        env = {item["name"]: item["value"] for item in container["env"] if "value" in item}
+        self.assertEqual(env["UV_CACHE_DIR"], "/tmp/uv-cache")
+
+        expected_resources = {"cpu": "30", "memory": "112Gi"}
+        self.assertEqual(container["resources"]["requests"], expected_resources)
+        self.assertEqual(container["resources"]["limits"], expected_resources)
+
+        mounts = {m["name"]: m for m in container["volumeMounts"]}
+        self.assertEqual(mounts["tmp-volume"]["mountPath"], "/tmp")
+        self.assertEqual(mounts["uv-cache"]["mountPath"], "/tmp/uv-cache")
+        self.assertEqual(mounts["uv-cache"]["subPath"], "uv-cache")
+
+        volumes = {v["name"]: v for v in pod_spec["volumes"]}
+        self.assertEqual(volumes["tmp-volume"], {"name": "tmp-volume", "emptyDir": {}})
+        uv_claim_spec = volumes["uv-cache"]["ephemeral"]["volumeClaimTemplate"]["spec"]
+        self.assertEqual(uv_claim_spec["storageClassName"], "standard-rwo")
+        self.assertEqual(uv_claim_spec["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(uv_claim_spec["resources"]["requests"]["storage"], "200Gi")
+
+    def test_entrypoint_prunes_writable_uv_cache_on_gke_startup(self):
+        entrypoint = os.path.join(_REPO_ROOT, "evalbench_service", "entrypoint.sh")
+        with open(entrypoint, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("UV_CACHE_DIR", content)
+        self.assertIn("uv cache prune --no-progress", content)
+        self.assertIn("timeout 60 uv cache prune", content)
 
 
 class TestExampleContainerizedConfig(unittest.TestCase):

@@ -88,13 +88,13 @@ Then classify the change, because it determines what "working" means:
 | `evalbench/evalproto/*.proto` | Regenerate and commit `*_pb2*.py`/`*.pyi` stubs via `make proto` (`verify-package.yml` builds wheels without running `protoc`), preserve wire compatibility with mirrored downstream clients (no field renumbering, type changes, or unused fields), and keep `EvalService`, `summary_in_response`, and stream-termination contracts intact |
 | `evalbench/eval_server.py`, `evalbench/eval_service.py`, `evalbench/client/`, `evalbench/util/bindhost.py`, `evalbench/util/health.py` | ALTS vs. `--localhost`/`EVALBENCH_INSECURE=true` parity, loopback (`127.0.0.1`) vs. `EVALBENCH_HOST=0.0.0.0`/`[::]` binding, `/healthz` & `/readyz` event-loop heartbeat, `client-rpc-id` validation, session isolation, `"Session not configured"` recovery, `summary_in_response` schema, keepalive & `"Server started"` |
 | `evalbench/scorers/` | Unit test for the scorer + registration in `DEFAULT_SCORERS` (or `multi_trial_score.py`) reachable from a run config + `generate_json` / non-zero-coerced judge errors + multi-trial/cache parity + symlink/FIFO safety when reading sandbox files |
-| `evalbench/generators/models/` | Unit test with the CLI/SDK stubbed; `AgentCliGenerator` contract; Google Managed MCP ADC-only auth (no OAuth DCR), token refresh, `oauth.scopes`, Workload Identity + explicit ADC, reused local `fake_home*` vs. server `/tmp_sessions`; never hit a live model in a test |
+| `evalbench/generators/models/` | Unit test with the CLI/SDK stubbed; `AgentCliGenerator` contract; Google Managed MCP ADC-only auth (no OAuth DCR), token refresh, `oauth.scopes`, Workload Identity + explicit ADC, reused local `fake_home*` vs. server `/tmp_sessions`; validate `project_id`/`location` (`util/gcp.py`) and disable redirects (`allow_redirects=False`) on authenticated REST calls (#772); never hit a live model in a test |
 | `evalbench/evaluator/`, `evalbench/work/`, `evalbench/mp/` | Evaluator/orchestrator tests + concurrency (`util/eval_executor.py`, `mprunner.py`) and multi-trial reset (`trialsnapshot.py`) invariants |
-| `evalbench/container/` | K8s Job backend unit tests + lazy `kubernetes` import, server-owned pool config (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch), RBAC-free `evalbench-case-ksa`, no plaintext secrets, `ownerReferences`, bounded polling, `EVALBENCH_ALLOW_LOCAL_KUBECONFIG` guard |
-| `evalbench/databases/` | The dialect's test (may be skipped under `SKIP_CLOUD_TESTS=true` or without creds — say so explicitly) + DB identity in Redis cache keys |
+| `evalbench/container/` | K8s Job backend unit tests + lazy `kubernetes` import, server-owned pool/slot-wait config (`EVALBENCH_WORKER_POOLS`, `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch, `EVALBENCH_MAX_SLOT_WAIT_SECONDS` pushback), `generator_class` rejection & `allow_yaml_env` propagation, RBAC-free `evalbench-case-ksa`, no plaintext secrets, `ownerReferences`, bounded polling, `EVALBENCH_ALLOW_LOCAL_KUBECONFIG` guard |
+| `evalbench/databases/` | The dialect's test (may be skipped under `SKIP_CLOUD_TESTS=true` or without creds — say so explicitly), least-privilege DQL/DML grants (no system schema grants such as `mysql.*`, #774), `DB` cleanup/path containment (`#732`), and DB identity in Redis cache keys |
 | `evalbench/reporting/` | Round-trip a score through CSV / `run_stats.csv`, check BigQuery streaming schema, column sanitization, and wire caps, surface reporting errors (never silently return `OK`), and verify symlink/hardlink-safe GCS upload |
 | `viewer/` | `.github/workflows/viewer.yml` (`verify_viewer.py` + gunicorn boot), pandas `dtype=str` IDs, GCS FUSE I/O bounds, `NaN`-safe metric parity, Mesop debug off in prod, escaped chart data, trusted paths, no hardcoded team `gcp_project_id` overriding `EVAL_GCP_PROJECT_ID` |
-| `datasets/`, `docs/configs/`, `*.yaml` | Load the config and validate the schema; check server `EVALBENCH_DATASET_ENV_VARS` allowlist vs. local `!ENV`/`${VAR}` behavior; no Python tests will catch config drift |
+| `datasets/`, `docs/configs/`, `*.yaml` | Load the config and validate the schema; check server `!ENV` rejection (#769) and `EVALBENCH_DATASET_ENV_VARS` allowlist (#733) vs. local `!ENV`/`${VAR}` behavior; no Python tests will catch config drift |
 | `pyproject.toml`, `pyinstaller.spec` | Pin has a comment explaining *why*; `uv.lock` regenerated; `verify-package.yml` / `release.yml` and `docs/architecture.md` checked |
 | `evalbench_service/`, `Makefile`, `evalbench/run.sh`, `run_*.sh`, `.ci/*.cloudbuild.yaml`, `.dockerignore` | Phase 3 — build the image, dry-run the manifests, check all 3 `entrypoint.sh` modes, Docker vs. Podman networking, GKE prod/test parity, and local runs |
 | `.github/workflows/`, `.ci/` | Action SHA pinning, least-privilege `permissions:`, fork/`pull_request_target` safety, no script injection |
@@ -196,10 +196,13 @@ The failures that recur most in this repo, checked first:
 - **Escaping the sandbox, leaking credentials, or breaking local runs.** Agent
   generators must stay inside the fake home (`.venv/fake_home*` reused across
   local runs, `/tmp_sessions/<session_id>/fake_home` per session on
-  `eval_server.py`), never copy host ADC files onto shared `/tmp_sessions`
-  (#724), validate paths/session IDs via `util/sessionmgr.py`, keep local `!ENV`
-  / `${VAR}` and ADC flows working while enforcing server allowlists (#733),
-  and never put secrets into plaintext K8s Job `env:`.
+  `eval_server.py`), write credential/config files via `write_owner_only_file`
+  (`0o600`, no symlinks/hardlinks, #779), never copy host ADC or Claude
+  credentials or bake static bearer tokens onto shared `/tmp_sessions` (#724,
+  #779), validate paths/session IDs via `util/sessionmgr.py`, keep local `!ENV`
+  / `${VAR}` and ADC flows working while enforcing server `!ENV` rejection
+  (#769), `EVALBENCH_DATASET_ENV_VARS` (#733), and `EVALBENCH_CUSTOM_CLASS_MODULES`
+  (#734), and never put secrets into plaintext K8s Job `env:`.
 - **Downstream gRPC, proto, and `summary_in_response` breakage.** External
   clients mirror `evalproto/*.proto`, match `FAILED_PRECONDITION` plus
   `"Session not configured"` for pod-restart recovery, retry unhandled
@@ -212,7 +215,7 @@ The failures that recur most in this repo, checked first:
   reporting errors silently for `summary_in_response` callers (#729, #753), and
   never gate security checks on `sys.argv[0].endswith("eval_server.py")` alone
   (enforce explicitly in both `eval_server.py` and `container/case_runner.py`,
-  #733, #734).
+  #733, #734, #769).
 - **Public open-source leaks.** Flag internal GCP project names, internal URLs,
   or internal operational details in public code, CI configs, docs, or PR
   descriptions (#541, #549, #657, #658).
@@ -244,7 +247,7 @@ Then, if the diff touches anything in the table below:
 | A new absolute path | Created in the Dockerfile, mounted in `k8s/evalbench.yaml`, *and* in the Cloud Run `--add-volume-mount` flags? |
 | A new env var | Added to `k8s/evalbench.yaml`, its `-test` twin, and the Cloud Run `--set-env-vars`? Does it have a safe default? |
 | Startup, ports, processes, health probes | Traced through all three `entrypoint.sh` branches, the matching `supervisord_*.conf`, and `/healthz` / `/readyz`? |
-| Concurrency, memory, caching | Fits 20 CPU / 80Gi on GKE *and* 4 CPU / 8Gi on Cloud Run? |
+| Concurrency, memory, caching | Fits 30 CPU / 112Gi on GKE *and* 4 CPU / 8Gi on Cloud Run? |
 | `k8s/*.yaml` | Was the parallel `*-test.yaml` updated too (preserving non-root + `readOnlyRootFilesystem: true` + `EVALBENCH_SERVER_CONTAINER`)? Does `worker_rbac.yaml` keep `evalbench-case-ksa` RBAC-free? `kubectl apply --dry-run=client` clean? |
 | `eval_server.py` / `eval_client.py` / `supervisord_*.conf` | Checked ALTS vs. `--localhost` (`127.0.0.1` vs. `EVALBENCH_HOST=0.0.0.0`) + `EVALBENCH_INSECURE=true`, and HTTP `:8000` health probes? |
 | A new GCP API call | Needs an IAM grant on `evalbench@cloud-db-nl2sql.iam.gserviceaccount.com` — not inferable from the diff, so say it. |
@@ -254,11 +257,15 @@ Then, if the diff touches anything in the table below:
 Standing invariants to guard against regression: `pvc.yaml` is `ReadWriteOnce`,
 so `evalbench.yaml` must keep `replicas: 1` + `strategy: type: Recreate` and
 `hpa.yaml` must stay pinned at `minReplicas: 1, maxReplicas: 1`; keep Downward
-API `POD_NAME`/`POD_UID`/`POD_NAMESPACE`, `EVALBENCH_WORKER_POOLS`, and the
+API `POD_NAME`/`POD_UID`/`POD_NAMESPACE`, `EVALBENCH_WORKER_POOLS`,
+`EVALBENCH_CUSTOM_CLASS_MODULES`, `EVALBENCH_MAX_SLOT_WAIT_SECONDS`, and the
 `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch contract for per-case Jobs;
-keep Docker (`--net=host`) vs. Podman (IPv6 disabled) differences in mind; and
-remember `/tmp_sessions` does not exist on Cloud Run. For full ALTS, Google
-Managed MCP, GKE, Docker, and local-run failure modes, see
+keep `.ci/release.cloudbuild.yaml` helpers, state, and `HOME` isolated in the
+`/release` volume away from the smoke gate (#737); keep Docker (`--net=host`)
+vs. Podman (IPv6 disabled) differences in mind; and remember `/tmp_sessions`
+does not exist on Cloud Run (while `/tmp_session_files` needs read-write GCS
+access for precompute). For full ALTS, Google Managed MCP, GKE, Docker, and
+local-run failure modes, see
 [references/runtime-environments.md](references/runtime-environments.md).
 
 **Never run** `make deploy*`, `push*`, `undeploy*`, `redeploy*`, `run-*-job`, or
@@ -356,6 +363,22 @@ Close with a short verdict: what you executed or inspected, pass/fail deltas
 against baseline (or CI checks relied upon), whether the image built, the
 reviewable size of the diff, what you could not verify, and whether the change
 is ready to merge.
+
+### Do not flag (known false positives)
+
+- Line lengths up to 160 chars or `E402, E501, W503, W504` when `pycodestyle`
+  passes (`.pycodestyle` overrides pyguide's 80-char limit).
+- `unknown format "google-duration" ignored` in stdout (harmless JSON-schema
+  draft warning).
+- Runtime per-session `agy` installation instead of baking `agy` into
+  `evalbench_service/Dockerfile` (deliberate).
+- Untouched legacy `EVAL_DB_PASSWORD` in existing GKE manifests (flag new
+  plaintext credentials, not unrelated legacy lines).
+- License headers, inaccessible internal `b/...` references in existing
+  comments, or untouched legacy module naming conventions.
+- Stubbing cloud SDKs or CLIs with mocks in offline unit tests
+  (`SKIP_CLOUD_TESTS=true`), as long as the test asserts concrete return values
+  and covers failure paths.
 
 ## Boundaries
 

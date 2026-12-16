@@ -37,6 +37,11 @@ build:
 build-test:
 	$(CONTAINER_ENGINE) build -t evalbench-test -f evalbench_service/Dockerfile .
 
+# The server in the local container runs with --localhost, so it has no
+# authentication (evalbench_service/supervisord_combined.conf).
+# - Docker uses the host network. The server binds 127.0.0.1 of the host.
+# - Podman publishes the port. The server must bind all interfaces of the
+#   container, and the host publishes the port on 127.0.0.1 only.
 container:
 	$(CONTAINER_ENGINE) rm -f evalbench_server 2>/dev/null || true; \
 	retries=60; \
@@ -46,14 +51,14 @@ container:
 		if [ $$retries -le 0 ]; then echo "Timeout waiting for evalbench_server removal" >&2; exit 1; fi; \
 	done
 	$(CONTAINER_ENGINE) run --rm --name=evalbench_server \
-		$(if $(filter podman,$(CONTAINER_ENGINE)),--sysctl net.ipv6.conf.all.disable_ipv6=1) \
+		$(if $(filter podman,$(CONTAINER_ENGINE)),--sysctl net.ipv6.conf.all.disable_ipv6=1 -e EVALBENCH_HOST=0.0.0.0) \
 		$(if $(filter docker,$(CONTAINER_ENGINE)),--net=host) \
 		-v ~/.config/gcloud:/root/.config/gcloud \
 		-v ~/.gemini/antigravity-cli:/root/.gemini/antigravity-cli:ro \
 		-e GOOGLE_CLOUD_PROJECT=cloud-db-nl2sql \
 		--cap-add=SYS_PTRACE \
 		-p 3000:3000 \
-		-p 50051:50051 \
+		-p 127.0.0.1:50051:50051 \
 		-e TYPE=$(TYPE) evalbench:latest
 
 shell:

@@ -1,4 +1,5 @@
 generator: gcp_vertex_gemini
-vertex_model: gemini-3.0-pro-preview
+vertex_model: gemini-4-neon
+gcp_region: global
 base_prompt: ""
 execs_per_minute: 5
