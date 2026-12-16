@@ -15,7 +15,16 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 
 Start with `log` to find the service accounts of your callers. Then add them to the list and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
 
-In Kubernetes (`evalbench_service/k8s/evalbench.yaml`), the server Deployment loads these variables from an optional Secret named `evalbench-caller-policy` (`envFrom.secretRef` with `optional: true`). Clusters without that Secret start in `log` mode. If the server fails startup repeatedly (`FATAL`), `supervisord` exits PID 1 so Kubernetes enters `CrashLoopBackOff` right away.
+In Kubernetes (`evalbench_service/k8s/evalbench.yaml` and `evalbench_service/k8s/evalbench-test.yaml`), the server Deployment loads these variables from an optional Secret named `evalbench-caller-policy` (`envFrom.secretRef` with `optional: true`). Clusters without that Secret start in `log` mode.
+
+When updating an existing cluster:
+
+- `.ci/release.cloudbuild.yaml` deploys with `kubectl set image` and does not run `kubectl apply`. Attach `evalbench-caller-policy` to existing Deployments with a targeted `kubectl patch` on `envFrom` instead of `kubectl apply` (the manifests reference mutable tags such as `:latest`, so `kubectl apply` can overwrite the pinned image or out-of-band `env` entries).
+- Explicit `env` entries override `envFrom`. Remove any `EVALBENCH_CALLER_CHECK` or `EVALBENCH_ALLOWED_CALLERS` entry from `env`.
+- Kubernetes reads `envFrom` at container start, so restart the pod after creating or updating the Secret.
+- Verify `Caller check: enforce` in the server startup logs after restart.
+
+If the server fails startup repeatedly (`FATAL`), `supervisord` stops PID 1 with `SIGTERM` so Kubernetes restarts the pod and enters `CrashLoopBackOff`. Because `supervisord` exits cleanly on `SIGTERM`, Kubernetes reports `Reason: Completed` with exit code `0`. Alerts that check only non-zero exit codes will miss this restart.
 
 With `enforce`:
 

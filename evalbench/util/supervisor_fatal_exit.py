@@ -5,6 +5,12 @@ policy settings), supervisord marks it FATAL and stays alive as PID 1. Without
 probes—or while waiting on a long startupProbe—Kubernetes keeps the container
 running with a dead server. This listener signals SIGTERM to supervisord (the
 parent process) so the container exits and enters CrashLoopBackOff immediately.
+
+Note: SIGTERM triggers a graceful supervisord shutdown that exits with code 0
+(Linux PID 1 ignores unhandled SIGKILL). Under restartPolicy: Always,
+Kubernetes still restarts the pod and enters CrashLoopBackOff, but reports
+Reason: Completed with exit code 0, so alerts checking only non-zero exit codes
+miss this restart.
 """
 
 import os
