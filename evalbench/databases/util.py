@@ -178,6 +178,11 @@ _ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
     "ANALYZE",
     "OPTIMIZE",
     "REPAIR",
+    "CACHE",
+    "CHECK",
+    "IMPORT",
+    "INSTALL",
+    "UNINSTALL",
     "FLUSH",
     "RESET",
     "EXPORT",
@@ -187,7 +192,23 @@ _ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
 _ROLLBACK_DISALLOWED_SET_TARGETS = frozenset({
     "AUTOCOMMIT",
     "IMPLICIT_TRANSACTIONS",
+    "PASSWORD",
     "TRANSACTION",
+})
+
+_ROLLBACK_STATEMENT_STARTERS = frozenset({
+    "SELECT",
+    "WITH",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "REPLACE",
+    "SHOW",
+    "EXPLAIN",
+    "DESCRIBE",
+    "DESC",
+    "VALUES",
 })
 
 
@@ -196,36 +217,76 @@ def validate_rollback_query(query: Optional[str]) -> Optional[str]:
     if not query or not query.strip():
         return None
     for statement in sqlparse.parse(query):
-        all_tokens = list(statement.flatten())
-        for tok in all_tokens:
-            if (
-                tok.ttype in sqlparse_tokens.Comment
-                and tok.value.lstrip().startswith("/*!")
-            ):
-                return "Executable comments ('/*!') are not allowed when rollback=True."
-        tokens = [
-            tok for tok in all_tokens
-            if not tok.is_whitespace and tok.ttype not in sqlparse_tokens.Comment
-        ]
-        idx = 0
-        while idx < len(tokens) and tokens[idx].value in ("(", ";"):
-            idx += 1
-        if idx >= len(tokens):
-            continue
-        first_kw = tokens[idx].value.upper()
-        if first_kw in _ROLLBACK_DISALLOWED_KEYWORDS:
-            return (
-                f"Statement '{first_kw}' is not allowed when rollback=True."
-            )
-        if first_kw == "SET":
-            for tok in tokens[idx + 1:]:
-                if tok.ttype in sqlparse_tokens.Literal:
+        at_stmt_start = True
+        in_set = False
+        pending_update = False
+        case_depth = 0
+        prev_dot = False
+        for tok in statement.flatten():
+            if tok.ttype in sqlparse_tokens.Comment:
+                if tok.value.lstrip().startswith("/*!"):
+                    return "Executable comments ('/*!') are not allowed when rollback=True."
+                if "\n" in tok.value or "\r" in tok.value:
+                    at_stmt_start = True
+                continue
+            if tok.is_whitespace:
+                if "\n" in tok.value or "\r" in tok.value:
+                    at_stmt_start = True
+                continue
+            if tok.value == ";":
+                at_stmt_start = True
+                in_set = False
+                pending_update = False
+                prev_dot = False
+                continue
+            if at_stmt_start and tok.value == "(":
+                continue
+
+            is_literal = tok.ttype in sqlparse_tokens.Literal
+            kw = tok.value.upper()
+            if not is_literal and not prev_dot:
+                if kw == "CASE":
+                    case_depth += 1
+                    at_stmt_start = False
+                    prev_dot = False
                     continue
-                ident = tok.value.upper().strip("`\"[]@")
+                if kw == "END" and case_depth > 0:
+                    case_depth -= 1
+                    at_stmt_start = False
+                    prev_dot = False
+                    continue
+                if kw == "UPDATE":
+                    pending_update = True
+
+            if at_stmt_start:
+                if not is_literal and kw in _ROLLBACK_DISALLOWED_KEYWORDS:
+                    return (
+                        f"Statement '{kw}' is not allowed when rollback=True."
+                    )
+                if not is_literal and kw == "SET":
+                    if pending_update:
+                        pending_update = False
+                        in_set = False
+                    else:
+                        in_set = True
+                elif not is_literal and kw in _ROLLBACK_STATEMENT_STARTERS:
+                    in_set = False
+                elif in_set and not is_literal:
+                    ident = kw.strip("`\"[]@")
+                    if ident in _ROLLBACK_DISALLOWED_SET_TARGETS:
+                        return (
+                            f"SET '{ident}' is not allowed when rollback=True."
+                        )
+                at_stmt_start = False
+            elif not is_literal and kw == "SET" and pending_update:
+                pending_update = False
+            elif in_set and not is_literal:
+                ident = kw.strip("`\"[]@")
                 if ident in _ROLLBACK_DISALLOWED_SET_TARGETS:
                     return (
                         f"SET '{ident}' is not allowed when rollback=True."
                     )
+            prev_dot = (tok.value == ".")
     return None
 
 

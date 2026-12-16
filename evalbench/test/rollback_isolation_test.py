@@ -72,10 +72,21 @@ class RollbackIsolationTest(unittest.TestCase):
         allowed = [
             "SELECT id, commit_id, end_time FROM orders;",
             "SELECT CASE WHEN status = 'ok' THEN 1 ELSE 0 END FROM orders;",
+            (
+                "SELECT id,\n"
+                "  CASE\n"
+                "    WHEN status = 'ok' THEN 1\n"
+                "    ELSE 0\n"
+                "  END\n"
+                "FROM orders;"
+            ),
+            "SELECT 'hello\nCOMMIT' AS msg;",
             "SELECT IF(id > 0, 1, 0), abort_flag, use_count, exec_id FROM orders;",
             "WITH cte AS (SELECT id FROM orders) SELECT * FROM cte;",
             "DELETE FROM customers WHERE id = 1;",
-            "UPDATE customers SET name = 'bob' WHERE id = 1;",
+            "UPDATE customers SET name = 'bob', password = 'secret' WHERE id = 1;",
+            "UPDATE customers\nSET name = 'bob', password = 'secret'\nWHERE id = 1;",
+            "SET search_path TO public\nSELECT password FROM customers;",
             "INSERT INTO customers (id, name) VALUES (3, 'carol');",
             "SET search_path TO public;",
         ]
@@ -86,6 +97,12 @@ class RollbackIsolationTest(unittest.TestCase):
     def test_validate_rollback_query_rejects_escapes_and_ddl(self):
         disallowed = [
             "DELETE FROM customers WHERE id = 1; COMMIT; BEGIN;",
+            "DELETE FROM customers WHERE id = 1\nCOMMIT TRANSACTION",
+            "SELECT 1\nEXEC('COMMIT')",
+            "SELECT 1-- comment\nCOMMIT",
+            "SELECT 1 /*\n*/COMMIT",
+            "SELECT CASE WHEN 1=1 THEN 1 END\nCOMMIT TRANSACTION",
+            "SELECT 'CASE', 1;\nEND;",
             "DELETE FROM customers WHERE id = 1; ABORT; INSERT INTO customers VALUES (2, 'x');",
             "/* comment */ COMMIT;",
             "/*! COMMIT */;",
@@ -101,6 +118,17 @@ class RollbackIsolationTest(unittest.TestCase):
             "SET autocommit = 0;",
             "SET @@SESSION.autocommit = 0;",
             "SET TRANSACTION READ WRITE;",
+            "SET PASSWORD = 'pwn';",
+            "SET\nautocommit = 0;",
+            "SET\n@@SESSION.autocommit = 0;",
+            "SET\nPASSWORD = 'pwn';",
+            "SET\nTRANSACTION READ WRITE;",
+            "SET PASSWORD FOR 'root'@'localhost' = 'pwn';",
+            "CHECK TABLE customers;",
+            "CACHE INDEX customers IN default;",
+            "IMPORT TABLE FROM '/tmp/customers.sdi';",
+            "INSTALL PLUGIN evil SONAME 'evil.so';",
+            "UNINSTALL PLUGIN evil;",
             "CREATE TABLE evil (id INT);",
             "ALTER TABLE customers ADD COLUMN x INT;",
             "TRUNCATE TABLE customers;",
@@ -146,6 +174,22 @@ class RollbackIsolationTest(unittest.TestCase):
         )
         self.assertIsNone(error)
         self.assertEqual(rows, [{"v": 1}])
+
+    def test_with_cache_execute_fails_closed_before_cache_or_execution(self):
+        cache = MagicMock()
+        exec_fn = MagicMock()
+        rows, _, error = with_cache_execute(
+            "DELETE FROM t\nCOMMIT TRANSACTION",
+            "scope",
+            exec_fn,
+            cache,
+            rollback=True,
+        )
+        self.assertEqual(rows, [])
+        self.assertIn("COMMIT", error)
+        cache.get.assert_not_called()
+        cache.set.assert_not_called()
+        exec_fn.assert_not_called()
 
     def test_sqlite_dql_cache_miss_rolls_back_and_blocks_stacked_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,6 +370,14 @@ class RollbackIsolationTest(unittest.TestCase):
                 self.assertIsNotNone(err)
                 _, _, err_exec = db._execute("EXEC('DROP TABLE t');", rollback=True)
                 self.assertIsNotNone(err_exec)
+                _, _, err_newline = db._execute(
+                    "DELETE FROM t\nCOMMIT TRANSACTION", rollback=True
+                )
+                self.assertIsNotNone(err_newline)
+                _, _, err_check = db._execute("CHECK TABLE customers;", rollback=True)
+                self.assertIsNotNone(err_check)
+                _, _, err_pwd = db._execute("SET PASSWORD = 'pwn';", rollback=True)
+                self.assertIsNotNone(err_pwd)
                 _, _, err_eval = db._execute(
                     "SELECT 1;", eval_query="ABORT;", rollback=True
                 )
