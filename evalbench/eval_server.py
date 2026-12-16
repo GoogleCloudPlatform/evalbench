@@ -53,8 +53,6 @@ from util import bindhost
 from util import callerauth
 from util import health
 from util.config import disable_yaml_env_expansion
-from eval_service import EvalServicer
-from eval_service import SessionManagerInterceptor
 from evalproto import eval_service_pb2_grpc
 
 _LOCALHOST = flags.DEFINE_bool(
@@ -84,6 +82,11 @@ async def _serve():
     use_alts = not _LOCALHOST.value
     caller_policy = callerauth.CallerPolicy.from_env() if use_alts else None
 
+    # Import eval_service after caller policy validation so invalid settings
+    # exit before loading heavy dependencies and reach supervisord FATAL.
+    from eval_service import EvalServicer
+    from eval_service import SessionManagerInterceptor
+
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
     heartbeat = asyncio.create_task(health.run_heartbeat(health_state))
@@ -99,7 +102,7 @@ async def _serve():
             ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
         ],
     )
-    servicer = EvalServicer()
+    servicer = EvalServicer(caller_policy=caller_policy)
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,
@@ -116,10 +119,24 @@ async def _serve():
     else:
         logging.info("Using ALTS server credentials")
         logging.info(
-            "Caller check: %s. Permitted callers: %s",
+            "Caller check: %s. Permitted callers: %s. "
+            "Permitted script callers: %s",
             callerauth.ENFORCE if caller_policy.enforce else callerauth.LOG,
             ", ".join(sorted(caller_policy.allowed_callers)) or "none",
+            ", ".join(sorted(caller_policy.script_allowed_callers)) or "none",
         )
+        if caller_policy.allowed_callers:
+            unlisted_script_callers = sorted(
+                caller_policy.script_allowed_callers
+                - caller_policy.allowed_callers
+            )
+            if unlisted_script_callers:
+                logging.warning(
+                    "%s includes callers not in %s: %s",
+                    callerauth.SCRIPT_ALLOWED_CALLERS_SETTING,
+                    callerauth.ALLOWED_CALLERS_SETTING,
+                    ", ".join(unlisted_script_callers),
+                )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)
 
