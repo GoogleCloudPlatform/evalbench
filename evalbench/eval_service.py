@@ -74,6 +74,7 @@ from util.service import (
     load_session_configs,
     get_dataset_from_request,
 )
+from generators.models import gcp_data_engineering_agent
 from generators.models.grpc_proxy import PROXY_QUEUES
 from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 
@@ -592,6 +593,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     def __init__(
         self,
         caller_policy: Optional[callerauth.CallerPolicy] = None,
+        allow_local_dea_env: bool = False,
     ) -> None:
         super().__init__()
         self.caller_policy = caller_policy
@@ -600,6 +602,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         server_script_timeout_seconds()
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
+        # Client-supplied configs must not target local HTTP ports on the
+        # server unless the operator explicitly opted in at startup.
+        gcp_data_engineering_agent.configure_server_local_model_env(
+            allow_local=allow_local_dea_env
+        )
         try:
             containerization_allowed = is_containerization_allowed()
         except ValueError as e:
@@ -927,6 +934,27 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         except class_loader.CustomClassNotPermittedError as e:
             logging.warning(f"Eval rejected a custom class: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except gcp_data_engineering_agent.LocalModelEnvNotPermittedError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning(f"Eval rejected DEA local model_env: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except (
+            gcp_data_engineering_agent.InvalidDeaConfigError,
+            gcp_data_engineering_agent.InvalidDeaConfigTypeError,
+        ) as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning(f"Eval rejected invalid DEA config: {e}")
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
