@@ -79,8 +79,12 @@ def _terminate_and_reap(process: subprocess.Popen, own_group: bool) -> None:
         else:
             try:
                 process.terminate()
-            except OSError:
-                pass
+            except OSError as terminate_err:
+                # Best-effort cleanup if the process already exited.
+                logging.debug(
+                    "Ignoring terminate error during cleanup: %s",
+                    terminate_err,
+                )
         try:
             process.wait(timeout=_KILL_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
@@ -89,8 +93,11 @@ def _terminate_and_reap(process: subprocess.Popen, own_group: bool) -> None:
             else:
                 try:
                     process.kill()
-                except OSError:
-                    pass
+                except OSError as kill_err:
+                    # Best-effort cleanup if the process already exited.
+                    logging.debug(
+                        "Ignoring kill error during cleanup: %s", kill_err
+                    )
             process.wait()
     elif process.returncode is None:
         process.wait()
@@ -192,8 +199,12 @@ def run_script(
                 if process.stdout:
                     try:
                         process.stdout.close()
-                    except OSError:
-                        pass
+                    except OSError as close_err:
+                        # Best-effort cleanup if the pipe already closed.
+                        logging.debug(
+                            "Ignoring stdout close error during cleanup: %s",
+                            close_err,
+                        )
                 with state_lock:
                     state["finished"] = True
                     finished.set()

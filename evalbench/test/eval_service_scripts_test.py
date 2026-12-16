@@ -228,7 +228,7 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
             os.remove(os.path.join(self.session_dir, "teardown_ran"))
             self.orchestrator.evaluate.side_effect = SlotWaitTimedOut("full")
             self.context.reset_mock()
-            response = await self._eval()
+            await self._eval()
             self.context.set_code.assert_called_once_with(
                 grpc.StatusCode.RESOURCE_EXHAUSTED
             )
