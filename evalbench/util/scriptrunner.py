@@ -6,15 +6,23 @@ from absl import logging
 
 SCRIPT_ENV_VARS_SETTING = "EVALBENCH_SCRIPT_ENV_VARS"
 
-# Safe base environment variables forwarded to setup and teardown scripts in
-# server mode. Extra names can be added with EVALBENCH_SCRIPT_ENV_VARS.
+# Base environment variables forwarded to setup and teardown scripts in server
+# mode. Extra names can be added with EVALBENCH_SCRIPT_ENV_VARS.
+#
+# This allowlist reduces accidental leaks (such as `env` or `set -x` output in
+# logs). It does not isolate untrusted scripts: scripts run with the same UID
+# and PID namespace as the server and can still read `/proc/$PPID/environ` or
+# `/proc/1/environ`.
 DEFAULT_SERVER_SCRIPT_ENV_VARS: frozenset[str] = frozenset({
     "PATH",
     "HOME",
     "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION",
     "CLOUDSDK_CONFIG",
     "GCLOUD_CONFIG",
     "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
     "EVAL_GCP_PROJECT_ID",
     "EVAL_GCP_PROJECT_REGION",
     "UV_CACHE_DIR",
@@ -37,6 +45,10 @@ def server_script_env_names(
 
     Starts from `DEFAULT_SERVER_SCRIPT_ENV_VARS` and adds any comma-separated
     names configured in `EVALBENCH_SCRIPT_ENV_VARS`.
+
+    Filtering the subprocess environment prevents accidental exposure in logs
+    (for example `env` or `set -x`). It is not a security boundary against
+    untrusted scripts sharing the server UID and PID namespace.
     """
     env = os.environ if environ is None else environ
     raw = env.get(SCRIPT_ENV_VARS_SETTING, "")
@@ -82,7 +94,10 @@ def run_script(
                      into the script's environment.
         allowed_env_names: Optional allowlist of environment variable names to
                            copy from `os.environ`. When None, copies all of
-                           `os.environ` (CLI behavior).
+                           `os.environ` (CLI behavior). Filtering prevents
+                           accidental leaks (such as `env` or `set -x` in logs)
+                           and does not isolate untrusted scripts that share
+                           the server UID and PID namespace.
 
     Returns:
         The return code of the process, or -1 if execution failed.

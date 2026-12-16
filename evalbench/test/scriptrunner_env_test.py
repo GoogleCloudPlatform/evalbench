@@ -17,16 +17,19 @@ from util import get_SessionManager, scriptrunner
 
 class TestServerScriptEnvNames(unittest.TestCase):
 
-    def test_defaults_include_safe_base_vars_only(self):
+    def test_defaults_include_base_vars_only(self):
         names = scriptrunner.server_script_env_names({})
         self.assertEqual(names, scriptrunner.DEFAULT_SERVER_SCRIPT_ENV_VARS)
         for required in (
             "PATH",
             "HOME",
             "VIRTUAL_ENV",
+            "PYTHONPATH",
+            "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION",
             "CLOUDSDK_CONFIG",
             "GCLOUD_CONFIG",
             "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
             "EVAL_GCP_PROJECT_ID",
             "EVAL_GCP_PROJECT_REGION",
             "UV_CACHE_DIR",
@@ -35,8 +38,14 @@ class TestServerScriptEnvNames(unittest.TestCase):
             "LC_ALL",
         ):
             self.assertIn(required, names)
-        self.assertNotIn("EVAL_DB_PASSWORD", names)
-        self.assertNotIn(scriptrunner.SCRIPT_ENV_VARS_SETTING, names)
+        for opt_in_or_secret in (
+            "EVAL_DB_PASSWORD",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+            "EVAL_DATAFORM_SETUP_ENV_FILES_DIR",
+            scriptrunner.SCRIPT_ENV_VARS_SETTING,
+        ):
+            self.assertNotIn(opt_in_or_secret, names)
 
     def test_adds_extra_vars_from_setting_on_top_of_base(self):
         names = scriptrunner.server_script_env_names({

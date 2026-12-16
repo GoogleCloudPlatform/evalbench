@@ -24,9 +24,11 @@ With `enforce`:
 
 ## Script environment variables
 
-In server mode, `set_up_script` and `tear_down_script` do not inherit the full server environment. The server forwards only a safe base allowlist (`PATH`, `HOME`, `VIRTUAL_ENV`, `CLOUDSDK_CONFIG`, `GCLOUD_CONFIG`, `GOOGLE_CLOUD_PROJECT`, `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `UV_CACHE_DIR`, `TMPDIR`, `LANG`, `LC_ALL`, and standard HTTP proxy variables).
+In server mode, `set_up_script` and `tear_down_script` do not inherit the full server environment. The server forwards only a base allowlist (`PATH`, `HOME`, `VIRTUAL_ENV`, `PYTHONPATH`, `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION`, `CLOUDSDK_CONFIG`, `GCLOUD_CONFIG`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `UV_CACHE_DIR`, `TMPDIR`, `LANG`, `LC_ALL`, and standard HTTP proxy variables).
 
-To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_ENV_VARS` to a comma-separated list of variable names. Local CLI runs (`evalbench.py`) keep their full environment unchanged.
+This allowlist helps stop accidental leaks, such as `env` or `set -x` output in logs. It does not isolate untrusted scripts. Scripts run under the same UID and PID namespace as the server, so a script can still read `/proc/$PPID/environ` or `/proc/1/environ`.
+
+To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_ENV_VARS` to a comma-separated list of variable names. Credential and script-specific variables stay opt-in. If your scripts rely on omitted variables such as `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, or `EVAL_DATAFORM_SETUP_ENV_FILES_DIR`, add them to `EVALBENCH_SCRIPT_ENV_VARS`. Local CLI runs (`evalbench.py`) keep their full environment unchanged.
 
 ## Local server
 
