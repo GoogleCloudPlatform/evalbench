@@ -267,23 +267,277 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         )
 
     @patch("databases.spanner.time.sleep")
-    def test_tx_logic_retries_aborted_and_rollback_503_on_dml(self, mock_sleep):
-        for exc_cls, msg in (
-            (exceptions.Aborted, "409 Transaction was aborted"),
-            (exceptions.ServiceUnavailable, "503 Service Unavailable"),
-        ):
-            with self.subTest(exc=exc_cls.__name__):
-                mock_sleep.reset_mock()
-                db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+    def test_tx_logic_retries_rollback_503_on_dml(self, mock_sleep):
+        db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        mock_tx = MagicMock()
+        mock_tx.rolled_back = False
+        mock_tx.execute_update.side_effect = [
+            exceptions.ServiceUnavailable("503 Service Unavailable"),
+            1,
+        ]
+        db.database.run_in_transaction.side_effect = lambda fn: fn(mock_tx)
+
+        result, _, err = db._execute("INSERT INTO t VALUES (1)", rollback=True)
+        self.assertIsNone(err)
+        self.assertEqual(result, [{"rows_affected": 1}])
+        self.assertEqual(mock_tx.execute_update.call_count, 2)
+        mock_tx.rollback.assert_called_once_with()
+        mock_sleep.assert_called_once()
+
+    def test_row_returning_dml_uses_execute_sql_in_rw_transaction(self):
+        cases = [
+            (
+                "POSTGRESQL",
+                "WITH cte AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM cte",
+            ),
+            (
+                "POSTGRESQL",
+                "INSERT INTO t VALUES (1) RETURNING id",
+            ),
+            (
+                "GOOGLESQL",
+                "DELETE FROM t WHERE id = 1 THEN RETURN id",
+            ),
+            (
+                "GOOGLESQL",
+                "WITH cte AS (SELECT 1) UPDATE t SET a = 1 THEN RETURN id",
+            ),
+        ]
+        for dialect, query in cases:
+            with self.subTest(dialect=dialect, query=query):
+                db = _make_stub_spanner_db()
+                db.expected_dialect_str = dialect
                 mock_tx = MagicMock()
-                mock_tx.execute_update.side_effect = [exc_cls(msg), 1]
+                mock_tx.rolled_back = False
+                res = MagicMock()
+                res.fields = [MagicMock()]
+                res.fields[0].name = "id"
+                res.__iter__.return_value = iter([[42]])
+                mock_tx.execute_sql.return_value = res
                 db.database.run_in_transaction.side_effect = lambda fn: fn(mock_tx)
 
-                result, _, err = db._execute("INSERT INTO t VALUES (1)", rollback=True)
+                result, _, err = db._execute(query, rollback=True)
                 self.assertIsNone(err)
-                self.assertEqual(result, [{"rows_affected": 1}])
-                self.assertEqual(mock_tx.execute_update.call_count, 2)
-                mock_sleep.assert_called_once()
+                self.assertEqual(result, [{"id": 42}])
+                db.database.run_in_transaction.assert_called_once()
+                db.database.snapshot.assert_not_called()
+                mock_tx.execute_sql.assert_called_once_with(query, timeout=30)
+                mock_tx.execute_update.assert_not_called()
+
+    def test_non_returning_dml_with_literals_or_case_uses_execute_update(self):
+        cases = [
+            ("POSTGRESQL", 'UPDATE t SET "returning" = 1'),
+            ("POSTGRESQL", "UPDATE t SET a = 1 WHERE b = 'RETURNING'"),
+            (
+                "GOOGLESQL",
+                "UPDATE t SET a = CASE WHEN b = 1 THEN 2 ELSE 3 END "
+                "WHERE c = 'THEN RETURN'",
+            ),
+            (
+                "GOOGLESQL",
+                "WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte",
+            ),
+        ]
+        for dialect, query in cases:
+            with self.subTest(dialect=dialect, query=query):
+                db = _make_stub_spanner_db()
+                db.expected_dialect_str = dialect
+                mock_tx = MagicMock()
+                mock_tx.rolled_back = False
+                mock_tx.execute_update.return_value = 2
+                db.database.run_in_transaction.side_effect = lambda fn: fn(mock_tx)
+
+                result, _, err = db._execute(query, rollback=True)
+                self.assertIsNone(err)
+                self.assertEqual(result, [{"rows_affected": 2}])
+                mock_tx.execute_update.assert_called_once_with(query, timeout=30)
+                mock_tx.execute_sql.assert_not_called()
+
+    @patch("databases.spanner.time.sleep")
+    def test_dml_aborted_retry_respects_max_retries_without_outer_multiplication(
+        self, mock_sleep
+    ):
+        def make_realistic_run_in_transaction(tx_factory, internal_limit=10):
+            def _run(fn):
+                for _ in range(internal_limit):
+                    tx = tx_factory()
+                    try:
+                        return fn(tx)
+                    except exceptions.Aborted:
+                        continue
+                    except exceptions.GoogleAPICallError:
+                        raise
+                    except Exception:
+                        tx.rollback()
+                        raise
+                raise exceptions.Aborted("409 Transaction was aborted")
+            return _run
+
+        # 1. spanner_aborted_max_retries=0 disables Aborted retries completely.
+        db_zero = _make_stub_spanner_db(spanner_aborted_max_retries=0)
+        attempts_zero = 0
+
+        def make_tx_zero():
+            nonlocal attempts_zero
+            tx = MagicMock()
+            tx.rolled_back = False
+
+            def _exec_update(*args, **kwargs):
+                nonlocal attempts_zero
+                attempts_zero += 1
+                raise exceptions.Aborted("409 Transaction was aborted")
+
+            tx.execute_update.side_effect = _exec_update
+            return tx
+
+        db_zero.database.run_in_transaction.side_effect = (
+            make_realistic_run_in_transaction(make_tx_zero)
+        )
+        result0, eval0, err0 = db_zero._execute("UPDATE t SET a = 1", rollback=True)
+        self.assertEqual(result0, [])
+        self.assertEqual(eval0, [])
+        self.assertIsNotNone(err0)
+        self.assertIn("409", err0)
+        self.assertEqual(db_zero.database.run_in_transaction.call_count, 1)
+        self.assertEqual(attempts_zero, 1)
+        mock_sleep.assert_not_called()
+
+        # 2. spanner_aborted_max_retries=2 retries twice internally and stops on 3rd abort.
+        db_two = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        attempts_two = 0
+
+        def make_tx_two():
+            nonlocal attempts_two
+            tx = MagicMock()
+            tx.rolled_back = False
+
+            def _exec_update(*args, **kwargs):
+                nonlocal attempts_two
+                attempts_two += 1
+                raise exceptions.Aborted("409 Transaction was aborted")
+
+            tx.execute_update.side_effect = _exec_update
+            return tx
+
+        db_two.database.run_in_transaction.side_effect = (
+            make_realistic_run_in_transaction(make_tx_two)
+        )
+        result2, eval2, err2 = db_two._execute("UPDATE t SET a = 1", rollback=True)
+        self.assertEqual(result2, [])
+        self.assertEqual(eval2, [])
+        self.assertIsNotNone(err2)
+        self.assertEqual(db_two.database.run_in_transaction.call_count, 1)
+        self.assertEqual(attempts_two, 3)
+        mock_sleep.assert_not_called()
+
+        # 3. spanner_aborted_max_retries=2 succeeds on the 3rd attempt (2nd retry).
+        db_ok = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        attempts_ok = 0
+
+        def make_tx_ok():
+            nonlocal attempts_ok
+            tx = MagicMock()
+            tx.rolled_back = False
+
+            def _exec_update(*args, **kwargs):
+                nonlocal attempts_ok
+                attempts_ok += 1
+                if attempts_ok < 3:
+                    raise exceptions.Aborted("409 Transaction was aborted")
+                return 7
+
+            tx.execute_update.side_effect = _exec_update
+            return tx
+
+        db_ok.database.run_in_transaction.side_effect = (
+            make_realistic_run_in_transaction(make_tx_ok)
+        )
+        result_ok, _, err_ok = db_ok._execute("UPDATE t SET a = 1", rollback=True)
+        self.assertIsNone(err_ok)
+        self.assertEqual(result_ok, [{"rows_affected": 7}])
+        self.assertEqual(db_ok.database.run_in_transaction.call_count, 1)
+        self.assertEqual(attempts_ok, 3)
+        mock_sleep.assert_not_called()
+
+    @patch("databases.spanner.time.sleep")
+    def test_dml_service_unavailable_rolls_back_transaction_before_retry(
+        self, mock_sleep
+    ):
+        db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        tx_first = MagicMock()
+        tx_first.rolled_back = False
+        tx_first.execute_update.return_value = 1
+        tx_first.execute_sql.side_effect = exceptions.ServiceUnavailable(
+            "503 Service Unavailable"
+        )
+
+        tx_second = MagicMock()
+        tx_second.rolled_back = False
+        tx_second.execute_update.return_value = 1
+        eval_res = MagicMock()
+        eval_res.fields = [MagicMock()]
+        eval_res.fields[0].name = "cnt"
+        eval_res.__iter__.return_value = iter([[1]])
+        tx_second.execute_sql.return_value = eval_res
+
+        txs = iter([tx_first, tx_second])
+
+        def realistic_run_in_transaction(fn):
+            tx = next(txs)
+            try:
+                return fn(tx)
+            except exceptions.GoogleAPICallError:
+                # Real Session.run_in_transaction skips txn.rollback() here.
+                raise
+            except Exception:
+                if tx.rolled_back:
+                    raise ValueError("Transaction already rolled back.")
+                tx.rolled_back = True
+                tx.rollback()
+                raise
+
+        db.database.run_in_transaction.side_effect = realistic_run_in_transaction
+
+        result, eval_rows, err = db._execute(
+            "UPDATE t SET a = 1",
+            eval_query="SELECT COUNT(*) AS cnt FROM t",
+            rollback=True,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(result, [{"rows_affected": 1}])
+        self.assertEqual(eval_rows, [{"cnt": 1}])
+        tx_first.rollback.assert_called_once_with()
+        tx_second.rollback.assert_called_once_with()
+        mock_sleep.assert_called_once()
+
+    def test_dml_plain_exception_does_not_double_rollback_in_run_in_transaction(self):
+        db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
+        tx = MagicMock()
+        tx.rolled_back = False
+        tx.execute_update.side_effect = RuntimeError("unexpected client error")
+
+        def realistic_run_in_transaction(fn):
+            try:
+                return fn(tx)
+            except exceptions.GoogleAPICallError:
+                raise
+            except Exception:
+                if tx.rolled_back:
+                    raise ValueError("Transaction already rolled back.")
+                tx.rolled_back = True
+                tx.rollback()
+                raise
+
+        def mark_rolled_back():
+            tx.rolled_back = True
+
+        tx.rollback.side_effect = mark_rolled_back
+        db.database.run_in_transaction.side_effect = realistic_run_in_transaction
+
+        _, _, err = db._execute("UPDATE t SET a = 1", rollback=True)
+        self.assertIsNotNone(err)
+        self.assertIn("unexpected client error", err)
+        tx.rollback.assert_called_once_with()
 
     @patch("databases.spanner.time.sleep")
     def test_invalid_argument_with_aborted_phrase_does_not_retry_on_dml_or_snapshot_eval(

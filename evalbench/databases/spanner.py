@@ -228,19 +228,54 @@ class SpannerDB(DB):
         return n
 
     @classmethod
-    def _tokens_are_dml(cls, tokens: List[Any]) -> bool:
-        """Inspects hint-stripped sqlglot tokens for top-level or CTE DML."""
+    def _dml_statement_returns_rows(cls, tokens: List[Any]) -> bool:
+        """Reports whether top-level DML has a RETURNING or THEN RETURN clause."""
+        depth = 0
+        case_depth = 0
+        n = len(tokens)
+        for i, tok in enumerate(tokens):
+            tt = tok.token_type
+            if tt == sqlglot.TokenType.L_PAREN:
+                depth += 1
+                continue
+            if tt == sqlglot.TokenType.R_PAREN:
+                depth = max(0, depth - 1)
+                continue
+            if depth > 0:
+                continue
+            if tt == sqlglot.TokenType.CASE:
+                case_depth += 1
+                continue
+            if tt == sqlglot.TokenType.END and case_depth > 0:
+                case_depth -= 1
+                continue
+            if case_depth > 0:
+                continue
+            if tt == sqlglot.TokenType.RETURNING:
+                return True
+            if (
+                tt == sqlglot.TokenType.THEN
+                and i + 1 < n
+                and tokens[i + 1].token_type == sqlglot.TokenType.VAR
+                and tokens[i + 1].text.upper() == "RETURN"
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _classify_tokens(cls, tokens: List[Any]) -> Tuple[bool, bool]:
+        """Classifies hint-stripped tokens as (is_dml, returns_rows)."""
         pos = 0
         n = len(tokens)
         while pos < n and tokens[pos].token_type == sqlglot.TokenType.SEMICOLON:
             pos += 1
         if pos >= n:
-            return False
+            return False, False
         first = tokens[pos]
         if first.token_type in cls._DML_TOKEN_TYPES:
-            return True
+            return True, cls._dml_statement_returns_rows(tokens[pos:])
         if first.token_type != sqlglot.TokenType.WITH:
-            return False
+            return False, False
 
         pos += 1
         if pos < n and tokens[pos].text.upper() == "RECURSIVE":
@@ -248,20 +283,21 @@ class SpannerDB(DB):
 
         # Walk CTE definitions:
         #   name [(col, ...)] AS [NOT] [MATERIALIZED] ( <cte_body> ) [, ...]
-        # and then inspect the first token of the main statement.
+        # and then inspect the outer statement.
+        cte_has_dml = False
         while pos < n:
             pos += 1  # CTE name
             if pos < n and tokens[pos].token_type == sqlglot.TokenType.L_PAREN:
                 pos = cls._skip_balanced_parens(tokens, pos)
             if pos >= n or tokens[pos].text.upper() != "AS":
-                return False
+                return False, False
             pos += 1
             if pos < n and tokens[pos].text.upper() == "NOT":
                 pos += 1
             if pos < n and tokens[pos].text.upper() == "MATERIALIZED":
                 pos += 1
             if pos >= n or tokens[pos].token_type != sqlglot.TokenType.L_PAREN:
-                return False
+                return False, False
             body_start = pos + 1
             after_body = cls._skip_balanced_parens(tokens, pos)
             body_end = (
@@ -272,21 +308,39 @@ class SpannerDB(DB):
                 )
                 else after_body
             )
-            if cls._tokens_are_dml(tokens[body_start:body_end]):
-                return True
+            body_is_dml, _ = cls._classify_tokens(tokens[body_start:body_end])
+            if body_is_dml:
+                cte_has_dml = True
             pos = after_body
             if pos < n and tokens[pos].token_type == sqlglot.TokenType.COMMA:
                 pos += 1
                 continue
             break
 
-        return pos < n and tokens[pos].token_type in cls._DML_TOKEN_TYPES
+        if pos >= n:
+            return cte_has_dml, False
+        if tokens[pos].token_type in cls._DML_TOKEN_TYPES:
+            return True, cls._dml_statement_returns_rows(tokens[pos:])
+        if cte_has_dml:
+            # Data-modifying CTE whose outer statement is non-DML (e.g. SELECT)
+            # needs a read-write transaction and returns result rows.
+            return True, True
+        return False, False
 
     @classmethod
-    def _is_dml_query(cls, query: str, dialect: Optional[str] = None) -> bool:
+    def _tokens_are_dml(cls, tokens: List[Any]) -> bool:
+        """Inspects hint-stripped sqlglot tokens for top-level or CTE DML."""
+        is_dml, _ = cls._classify_tokens(tokens)
+        return is_dml
+
+    @classmethod
+    def _classify_query(
+        cls, query: str, dialect: Optional[str] = None
+    ) -> Tuple[bool, bool]:
+        """Classifies query as (is_dml, returns_rows)."""
         q = (query or "").lstrip("\ufeff")
         if not q.strip():
-            return False
+            return False, False
         d_upper = (dialect or "").upper()
         if "PG" in d_upper or "POSTGRES" in d_upper:
             dialects = ("postgres",)
@@ -304,7 +358,7 @@ class SpannerDB(DB):
             while tokens and tokens[0].token_type == sqlglot.TokenType.SEMICOLON:
                 tokens.pop(0)
             if not tokens:
-                return False
+                return False, False
             if (
                 d == "postgres"
                 and len(dialects) > 1
@@ -317,10 +371,19 @@ class SpannerDB(DB):
                 )
             ):
                 continue
-            return cls._tokens_are_dml(tokens)
+            return cls._classify_tokens(tokens)
 
         stripped = cls._strip_leading_comments_and_hints(q).upper()
-        return bool(re.match(r"^(INSERT|UPDATE|DELETE|MERGE)\b", stripped))
+        is_dml = bool(re.match(r"^(INSERT|UPDATE|DELETE|MERGE)\b", stripped))
+        returns_rows = is_dml and bool(
+            re.search(r"\b(RETURNING|THEN\s+RETURN)\b", stripped)
+        )
+        return is_dml, returns_rows
+
+    @classmethod
+    def _is_dml_query(cls, query: str, dialect: Optional[str] = None) -> bool:
+        is_dml, _ = cls._classify_query(query, dialect=dialect)
+        return is_dml
 
     @staticmethod
     def _is_transient_abort(err: Any, *, allow_unavailable: bool = True) -> bool:
@@ -370,7 +433,7 @@ class SpannerDB(DB):
         if "information_schema" in query.lower():
             rollback = False
 
-        is_dml = self._is_dml_query(
+        is_dml, returns_rows = self._classify_query(
             query, dialect=getattr(self, "expected_dialect_str", None)
         )
         use_rw_tx = is_dml
@@ -389,13 +452,24 @@ class SpannerDB(DB):
                 class RollbackException(Exception):
                     pass
 
+                tx_attempts = 0
+
                 def _tx_logic(transaction):
-                    nonlocal result, eval_result, error
+                    nonlocal result, eval_result, error, tx_attempts
+                    tx_attempts += 1
                     result, eval_result, error = [], [], None
                     try:
-                        rows_affected = transaction.execute_update(
-                            query, timeout=self.query_timeout)
-                        result = [{"rows_affected": rows_affected}]
+                        if returns_rows:
+                            res = transaction.execute_sql(
+                                query, timeout=self.query_timeout)
+                            rows = list(res)
+                            fields = [
+                                f.name for f in res.fields] if res.fields else []
+                            result = rows_to_dicts(fields, rows)
+                        else:
+                            rows_affected = transaction.execute_update(
+                                query, timeout=self.query_timeout)
+                            result = [{"rows_affected": rows_affected}]
 
                         if eval_query:
                             res_eval = transaction.execute_sql(
@@ -404,8 +478,30 @@ class SpannerDB(DB):
                             fields_eval = [
                                 f.name for f in res_eval.fields] if res_eval.fields else []
                             eval_result = rows_to_dicts(fields_eval, rows_eval)
+                    except exceptions.Aborted as e:
+                        # Session.run_in_transaction retries exceptions.Aborted
+                        # internally (preserving previous_transaction_id and
+                        # server retryinfo). Cap attempts at
+                        # 1 + max_aborted_retries so 0 disables retries.
+                        if tx_attempts <= max_aborted_retries:
+                            raise
+                        result, eval_result = [], []
+                        error = str(e)
+                    except exceptions.ServiceUnavailable as e:
+                        if rollback:
+                            # Session.run_in_transaction skips txn.rollback()
+                            # for GoogleAPICallError subclasses, so release
+                            # write locks explicitly before outer retry.
+                            if getattr(transaction, "rolled_back", False) is not True:
+                                with contextlib.suppress(Exception):
+                                    transaction.rollback()
+                            raise
+                        error = str(e)
                     except Exception as e:
-                        if self._is_transient_abort(e, allow_unavailable=rollback):
+                        if (
+                            not self._is_transient_abort(e, allow_unavailable=False)
+                            and self._is_transient_abort(e, allow_unavailable=rollback)
+                        ):
                             raise
                         error = str(e)
                     # Preserve existing EvalBench Spanner semantics: RW DML
@@ -416,8 +512,17 @@ class SpannerDB(DB):
                     self.database.run_in_transaction(_tx_logic)
                 except RollbackException:
                     pass
+                except exceptions.Aborted as e:
+                    # run_in_transaction already handled Aborted retries; do
+                    # not multiply with the outer retry loop.
+                    if not error:
+                        error = str(e)
                 except Exception as e:
-                    if self._is_transient_abort(e, allow_unavailable=rollback):
+                    if (
+                        not error
+                        and not self._is_transient_abort(e, allow_unavailable=False)
+                        and self._is_transient_abort(e, allow_unavailable=rollback)
+                    ):
                         raise
                     if not error:
                         error = str(e)
@@ -446,15 +551,25 @@ class SpannerDB(DB):
             return result, eval_result, error
 
         def _run_execute(query, eval_query=None, rollback=False):
-            allow_unavail = (not use_rw_tx) or bool(rollback)
             for attempt in range(max_aborted_retries + 1):
                 try:
                     return _run_once(query, eval_query, rollback)
                 except Exception as e:
-                    if (
-                        self._is_transient_abort(e, allow_unavailable=allow_unavail)
-                        and attempt < max_aborted_retries
-                    ):
+                    if use_rw_tx:
+                        retryable = (
+                            bool(rollback)
+                            and not self._is_transient_abort(
+                                e, allow_unavailable=False
+                            )
+                            and self._is_transient_abort(
+                                e, allow_unavailable=True
+                            )
+                        )
+                    else:
+                        retryable = self._is_transient_abort(
+                            e, allow_unavailable=True
+                        )
+                    if retryable and attempt < max_aborted_retries:
                         backoff = self._compute_backoff_s(e, attempt)
                         snippet = str(e).replace("\n", " ")[:160]
                         logging.warning(
