@@ -27,6 +27,10 @@ from .util import (
 from util.rate_limit import rate_limit, ResourceExhaustedError
 from .emulator_manager import SpannerEmulatorManager
 
+# Module-level alias so unit tests can patch retry backoff sleeps without
+# replacing global time.sleep for background threads in the test process.
+_sleep = time.sleep
+
 
 class SpannerDB(DB):
     def __init__(self, db_config):
@@ -576,7 +580,7 @@ class SpannerDB(DB):
                             "Spanner 409/503 abort (attempt %d/%d); retrying in %.2fs: %s",
                             attempt + 1, max_aborted_retries + 1, backoff, snippet,
                         )
-                        time.sleep(backoff)
+                        _sleep(backoff)
                         continue
                     return [], [], str(e)
 

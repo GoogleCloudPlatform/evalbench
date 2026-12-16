@@ -152,7 +152,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertEqual(eval_res, [{"b": 2}])
         db.database.snapshot.assert_called_once_with(multi_use=True)
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_retries_transient_503_on_snapshot_and_succeeds(self, mock_sleep):
         db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
         mock_res = MagicMock()
@@ -173,7 +173,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertEqual(snap.execute_sql.call_count, 2)
         mock_sleep.assert_called_once()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_does_not_retry_invalid_argument_with_aborted_phrase(self, mock_sleep):
         db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
         snap = MagicMock()
@@ -187,7 +187,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertEqual(snap.execute_sql.call_count, 1)
         mock_sleep.assert_not_called()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_dml_rollback_false_does_not_retry_503(self, mock_sleep):
         db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
         db.database.run_in_transaction.side_effect = exceptions.ServiceUnavailable(
@@ -214,7 +214,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertEqual(result, [{"x": 9}])
         snap.execute_sql.assert_called_once()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_zero_max_retries_disables_abort_retries(self, mock_sleep):
         db = _make_stub_spanner_db(spanner_aborted_max_retries=0)
         snap = MagicMock()
@@ -266,7 +266,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
             "SELECT COUNT(*) AS cnt FROM t", timeout=30
         )
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_tx_logic_retries_rollback_503_on_dml(self, mock_sleep):
         db = _make_stub_spanner_db(spanner_aborted_max_retries=2)
         mock_tx = MagicMock()
@@ -353,7 +353,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
                 mock_tx.execute_update.assert_called_once_with(query, timeout=30)
                 mock_tx.execute_sql.assert_not_called()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_dml_aborted_retry_respects_max_retries_without_outer_multiplication(
         self, mock_sleep
     ):
@@ -459,7 +459,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertEqual(attempts_ok, 3)
         mock_sleep.assert_not_called()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_dml_service_unavailable_rolls_back_transaction_before_retry(
         self, mock_sleep
     ):
@@ -539,7 +539,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertIn("unexpected client error", err)
         tx.rollback.assert_called_once_with()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_invalid_argument_with_aborted_phrase_does_not_retry_on_dml_or_snapshot_eval(
         self, mock_sleep
     ):
@@ -580,7 +580,7 @@ class SpannerSnapshotAndRetryTest(unittest.TestCase):
         self.assertEqual(snap.execute_sql.call_count, 2)
         mock_sleep.assert_not_called()
 
-    @patch("databases.spanner.time.sleep")
+    @patch("databases.spanner._sleep")
     def test_none_max_retries_defaults_to_two(self, mock_sleep):
         db = _make_stub_spanner_db(spanner_aborted_max_retries=None)
         snap = MagicMock()
