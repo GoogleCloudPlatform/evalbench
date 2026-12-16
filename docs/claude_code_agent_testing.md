@@ -106,7 +106,7 @@ EvalBench's Claude Code integration enables automated, multi-turn evaluation of 
 2. **Node.js and npm** (for running Claude Code via `npm exec`)
 3. **Claude Code CLI** — either:
    - Globally installed: `npm install -g @anthropic-ai/claude-code` (then use `claude_code_version: "claude"`), or
-   - Pinned version (recommended for reproducibility): `claude_code_version: "@anthropic-ai/claude-code@2.1.85"` — `npm exec` will install it on first use
+   - npm package spec: `claude_code_version: "@anthropic-ai/claude-code@latest"` (or pin a specific version that supports your target model for reproducibility) — `npm exec` installs it on first use
 4. **Authentication** — either:
    - **Vertex AI**: `gcloud auth application-default login` and Claude models enabled in your GCP project's Model Garden
    - **Direct API**: `export ANTHROPIC_API_KEY=sk-ant-...`
@@ -199,7 +199,7 @@ The model config defines the Claude Code CLI version, model, auth, environment, 
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `claude_code_version` | Yes | Either `"claude"` (uses the globally installed binary) or an npm spec like `"@anthropic-ai/claude-code@2.1.85"` (uses `npm exec --yes`) |
+| `claude_code_version` | Yes | Either `"claude"` (uses the globally installed binary) or an npm spec like `"@anthropic-ai/claude-code@latest"` (uses `npm exec --yes`, or pin a specific version that supports your model) |
 | `generator` | Yes | Must be `claude_code` |
 | `model` | Yes | Model ID (see [Authentication](#authentication) for valid IDs) |
 | `use_vertex` | Optional | `true` to route through Vertex AI; `false`/omit for direct Anthropic API |
@@ -401,7 +401,7 @@ export EVAL_CONFIG=datasets/claude-code-tools/example_run_config.yaml
 ### Example 2: Direct Anthropic API
 
 ```yaml
-claude_code_version: "@anthropic-ai/claude-code@2.1.85"
+claude_code_version: "@anthropic-ai/claude-code@latest"
 generator: claude_code
 model: "claude-opus-4-20250514"
 use_vertex: false

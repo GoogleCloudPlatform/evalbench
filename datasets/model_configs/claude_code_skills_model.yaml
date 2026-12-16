@@ -1,7 +1,7 @@
 # Claude Code CLI version.
 #   - Globally installed binary:  "claude"
-#   - Pin to a specific npm version (uses `npm exec --yes` like Gemini CLI):
-#       "@anthropic-ai/claude-code@2.1.85"
+#   - npm spec (uses `npm exec --yes`, like Gemini CLI):
+#       "@anthropic-ai/claude-code@latest" (or pin a version that supports your model)
 claude_code_version: "@anthropic-ai/claude-code@latest"
 
 generator: claude_code
