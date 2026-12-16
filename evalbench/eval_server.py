@@ -53,8 +53,6 @@ from util import bindhost
 from util import callerauth
 from util import health
 from util.config import disable_yaml_env_expansion
-from eval_service import EvalServicer
-from eval_service import SessionManagerInterceptor
 from evalproto import eval_service_pb2_grpc
 
 _LOCALHOST = flags.DEFINE_bool(
@@ -83,6 +81,11 @@ async def _serve():
     # caller policy. Settings that give no usable policy stop the start here.
     use_alts = not _LOCALHOST.value
     caller_policy = callerauth.CallerPolicy.from_env() if use_alts else None
+
+    # Import eval_service after caller policy validation so invalid settings
+    # exit before loading heavy dependencies and reach supervisord FATAL.
+    from eval_service import EvalServicer
+    from eval_service import SessionManagerInterceptor
 
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
