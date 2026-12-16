@@ -52,7 +52,9 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
 
     def _script(self, name: str, body: str) -> str:
-        path = os.path.join(self.dir, name)
+        # The server runs only scripts that are inside the session directory.
+        os.makedirs(self.session_dir, exist_ok=True)
+        path = os.path.join(self.session_dir, name)
         with open(path, "w", encoding="utf-8") as f:
             f.write(body)
         return path
