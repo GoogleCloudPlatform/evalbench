@@ -86,6 +86,18 @@ class TestCallerPolicy(unittest.TestCase):
         self.assertFalse(policy.permits_scripts(_CALLER.upper()))
         self.assertFalse(policy.permits_scripts(None))
 
+    def test_permits_scripts_requires_allowed_callers_membership(self):
+        for enforce in (True, False):
+            for allowed in (frozenset({_CALLER}), frozenset()):
+                with self.subTest(enforce=enforce, allowed=allowed):
+                    policy = CallerPolicy(
+                        enforce=enforce,
+                        allowed_callers=allowed,
+                        script_allowed_callers=frozenset({_OTHER}),
+                    )
+                    self.assertFalse(policy.permits(_OTHER))
+                    self.assertFalse(policy.permits_scripts(_OTHER))
+
     def test_enforce_allows_empty_script_allowed_callers(self):
         policy = CallerPolicy.from_env({
             callerauth.CALLER_CHECK_SETTING: "enforce",

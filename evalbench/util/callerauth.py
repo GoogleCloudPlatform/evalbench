@@ -91,5 +91,9 @@ class CallerPolicy:
         return caller is not None and caller in self.allowed_callers
 
     def permits_scripts(self, caller: Optional[str]) -> bool:
-        """Returns True if the caller is permitted to run setup/teardown scripts."""
-        return caller is not None and caller in self.script_allowed_callers
+        """Returns True if the caller is permitted to run setup/teardown scripts.
+
+        The caller must be in both `allowed_callers` and
+        `script_allowed_callers`.
+        """
+        return self.permits(caller) and caller in self.script_allowed_callers

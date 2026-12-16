@@ -349,13 +349,19 @@ def _check_script_caller(
     if caller_policy.permits_scripts(caller):
         return
     keys = ", ".join(key for key, _ in scripts)
+    missing_setting = (
+        callerauth.ALLOWED_CALLERS_SETTING
+        if caller is not None
+        and caller in caller_policy.script_allowed_callers
+        else callerauth.SCRIPT_ALLOWED_CALLERS_SETTING
+    )
     if caller_policy.enforce:
         logging.warning(
             "Rejecting %s: caller %r requested %s, but is not in %s.",
             rpc_name,
             caller,
             keys,
-            callerauth.SCRIPT_ALLOWED_CALLERS_SETTING,
+            missing_setting,
         )
         raise _ScriptCallerNotPermittedError(
             "The caller is not permitted to run setup or teardown scripts."
@@ -366,7 +372,7 @@ def _check_script_caller(
         rpc_name,
         caller,
         keys,
-        callerauth.SCRIPT_ALLOWED_CALLERS_SETTING,
+        missing_setting,
         callerauth.CALLER_CHECK_SETTING,
         callerauth.ENFORCE,
     )

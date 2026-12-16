@@ -750,6 +750,29 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
         )
 
 
+class TestScriptAllowlistLogUnlistedCaller(_ScriptServerTestCase):
+
+    policy = CallerPolicy(
+        enforce=False,
+        allowed_callers=frozenset({_CALLER}),
+        script_allowed_callers=frozenset({_OTHER}),
+    )
+
+    async def test_warns_when_script_caller_is_not_in_allowed_callers(self):
+        self._call_as(_OTHER)
+        with self.assertLogs("absl", level="WARNING") as logs:
+            call = await self._eval_config(
+                {"set_up_script": "setup.sh"},
+                resources=[("setup.sh", b"#!/bin/bash\n")],
+            )
+        self.assertEqual(await call.code(), grpc.StatusCode.OK)
+        log_output = "\n".join(logs.output)
+        self.assertIn(callerauth.ALLOWED_CALLERS_SETTING, log_output)
+        self.assertNotIn(callerauth.SCRIPT_ALLOWED_CALLERS_SETTING, log_output)
+        self.assertIn("requested set_up_script", log_output)
+        self.assertFalse(_has_error_log(logs), logs.output)
+
+
 class TestScriptPathConfinement(_ScriptServerTestCase):
 
     # policy=None mirrors --localhost mode: path confinement still applies.
