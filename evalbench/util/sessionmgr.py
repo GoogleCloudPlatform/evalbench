@@ -314,14 +314,15 @@ class SessionManager:
             self.lock.release_write()
 
     def release_execution_lock(self, session_id):
-        """Clears the active execution flag and resets the idle TTL."""
+        """Clears the active flag and resets idle TTL if the session is live."""
         self.lock.acquire_write()
         try:
             session = self.sessions.get(session_id)
             if session is not None:
                 session["active"] = False
                 session.pop("lock_ts", None)
-                session["last_active_ts"] = time.time()
+                if not session.get("tombstone"):
+                    session["last_active_ts"] = time.time()
         finally:
             self.lock.release_write()
 
@@ -348,14 +349,15 @@ class SessionManager:
             self.lock.release_write()
 
     def release_config_lock(self, session_id):
-        """Clears the configuration lock and resets the idle TTL."""
+        """Clears the config lock and resets idle TTL if the session is live."""
         self.lock.acquire_write()
         try:
             session = self.sessions.get(session_id)
             if session is not None:
                 session["configuring"] = False
                 session.pop("lock_ts", None)
-                session["last_active_ts"] = time.time()
+                if not session.get("tombstone"):
+                    session["last_active_ts"] = time.time()
         finally:
             self.lock.release_write()
 
@@ -385,11 +387,12 @@ class SessionManager:
         `configuring`) stay alive up to `self.max_active_ttl` seconds from
         `lock_ts`, then expire with a warning so a stuck RPC cannot hold disk.
 
-        Candidates become `tombstone` and `reaping` under the write lock before
-        disk cleanup, which blocks concurrent RPCs and overlapping reaper
-        passes. If cleanup fails, `reaping` clears so the next pass retries
-        while `tombstone` stays set. Failures log a warning, not an error,
-        because the release gate rolls back on ERROR or a traceback.
+        Candidates become `tombstone`, `expired`, and `reaping` under the write
+        lock before disk cleanup, which blocks concurrent RPCs and overlapping
+        reaper passes. If cleanup fails, `reaping` clears so the next pass
+        retries immediately while `tombstone` and `expired` stay set. Failures
+        log a warning, not an error, because the release gate rolls back on
+        ERROR or a traceback.
         """
         now = time.time()
         to_delete = []
@@ -399,18 +402,20 @@ class SessionManager:
             for sid, s in self.sessions.items():
                 if s.get("reaping"):
                     continue
-                if s.get("active") or s.get("configuring"):
-                    lock_ts = s.get("lock_ts", s["create_ts"])
-                    held_for = now - lock_ts
-                    if held_for <= self.max_active_ttl:
-                        continue
-                    forced_active.append((sid, held_for))
-                else:
-                    last_active = s.get("last_active_ts", s["create_ts"])
-                    if now - last_active <= self.ttl:
-                        continue
+                if not s.get("expired"):
+                    if s.get("active") or s.get("configuring"):
+                        lock_ts = s.get("lock_ts", s["create_ts"])
+                        held_for = now - lock_ts
+                        if held_for <= self.max_active_ttl:
+                            continue
+                        forced_active.append((sid, held_for))
+                    else:
+                        last_active = s.get("last_active_ts", s["create_ts"])
+                        if now - last_active <= self.ttl:
+                            continue
                 # Claim under the write lock before running disk I/O.
                 s["tombstone"] = True
+                s["expired"] = True
                 s["reaping"] = True
                 to_delete.append(sid)
         finally:
