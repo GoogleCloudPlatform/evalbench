@@ -34,6 +34,7 @@ from scorers import trajectorymatcher
 from scorers import turncount
 from scorers.dataset_quality.scorer import DatasetQualityScorer
 from scorers.remote_scorer import RemoteScorerProxy
+from util.context import rpc_id_var
 
 
 DEFAULT_SCORERS: dict[str, type[comparator.Comparator]] = {
@@ -146,7 +147,16 @@ def get_scorer_instance(
 
     # If marked delegated, proxy across reverse bidi stream
     if scorer_config.get("delegated", False):
-        return [RemoteScorerProxy(scorer_name, scorer_config)]
+        session_id = rpc_id_var.get(None) or (
+            experiment_config.get("session_id")
+            if isinstance(experiment_config, dict)
+            else None
+        )
+        return [
+            RemoteScorerProxy(
+                scorer_name, scorer_config, session_id=session_id
+            )
+        ]
 
     # Direct match in global DEFAULT_SCORERS map
     if scorer_name in DEFAULT_SCORERS:
