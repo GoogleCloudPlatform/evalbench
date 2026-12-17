@@ -7,7 +7,7 @@ dataset_format: agent-format
 # Orchestrator Configuration
 orchestrator: agent
 model_config: datasets/model_configs/claude_code_skills_model.yaml
-simulated_user_model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+simulated_user_model_config: datasets/model_configs/gemini_4_neon_model.yaml
 
 runners:
   agent_runners: 1
@@ -19,11 +19,11 @@ scorers:
   skills_trajectory:
     enforce_order: false
   skills_best_practices:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   goal_completion:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   behavioral_metrics:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   turn_count: {}
   end_to_end_latency: {}
   tool_call_latency: {}

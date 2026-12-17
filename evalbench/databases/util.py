@@ -4,6 +4,7 @@ import sqlparse
 from sqlparse import tokens as sqlparse_tokens
 import logging
 import hashlib
+import json
 import pickle
 import redis
 import re
@@ -477,8 +478,17 @@ def with_cache_execute(
     except Exception as e:
         logging.warning(f"Failed to format query: {query} with error: {e}")
 
-    # Generate a hash of the query and the identity of the database
-    query_hash = CACHE_KEY_PREFIX + hashlib.sha256((query + str(cache_scope)).encode()).hexdigest()
+    # Generate a structured hash of the query and database identity so query
+    # text and scope fields cannot collide across boundaries.
+    if isinstance(cache_scope, (tuple, list)):
+        scope_payload = [str(part) for part in cache_scope]
+    else:
+        scope_payload = str(cache_scope)
+    key_payload = json.dumps([query, scope_payload], separators=(",", ":"))
+    query_hash = (
+        CACHE_KEY_PREFIX
+        + hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
+    )
 
     # Attempt to retrieve from cache
     try:

@@ -1,7 +1,7 @@
 import sys
 import os
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import call, patch, MagicMock
 
 # Under PYTHONPATH=evalbench, evalbench.py is evaluated as the module "evalbench.evalbench"
 # or just "evalbench" if we point to it directly. The most reliable way is:
@@ -134,7 +134,98 @@ class TestEvalbench(unittest.TestCase):
         success = evalbench_eval("fake_config.yaml")
 
         self.assertTrue(success)
-        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown")
+        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown", timeout_seconds=None)
+
+    @patch('evalbench.evalbench.run_script')
+    @patch('os.path.exists')
+    @patch('evalbench.evalbench.get_orchestrator')
+    @patch('evalbench.evalbench.load_yaml_config')
+    @patch('evalbench.evalbench.load_dataset_from_json')
+    @patch('evalbench.evalbench.set_session_configs')
+    @patch('evalbench.evalbench.load_session_configs')
+    @patch('evalbench.evalbench.get_reporters')
+    def test_eval_forwards_configured_script_timeout(
+            self, mock_get_reporters, mock_load_session, mock_set_session,
+            mock_load_dataset, mock_load_yaml, mock_get_orch, mock_exists,
+            mock_run_script):
+        mock_load_yaml.return_value = {"dummy": "config"}
+
+        def mock_set_session_fn(session, parsed_config):
+            session["dataset_config"] = "fake_ds.json"
+        mock_set_session.side_effect = mock_set_session_fn
+
+        mock_load_session.return_value = (
+            {
+                "set_up_script": "setup.sh",
+                "tear_down_script": "teardown.sh",
+                "script_timeout": "5m",
+            },
+            [{}],
+            {},
+            {},
+        )
+
+        mock_evaluator = MagicMock()
+        mock_evaluator.incomplete_reason = None
+        mock_evaluator.job_id = "job123"
+        mock_evaluator.process.return_value = ("job123", "10s", None, None, None)
+        mock_get_orch.return_value = mock_evaluator
+        mock_exists.return_value = True
+
+        success = evalbench_eval("fake_config.yaml")
+
+        self.assertTrue(success)
+        expected_dir = os.path.abspath("results/job123")
+        self.assertEqual(
+            mock_run_script.call_args_list,
+            [
+                call(
+                    "setup.sh", expected_dir, "setup",
+                    env_updates=None, timeout_seconds=300.0,
+                ),
+                call(
+                    "teardown.sh", expected_dir, "teardown",
+                    timeout_seconds=300.0,
+                ),
+            ],
+        )
+
+    @patch('evalbench.evalbench.run_script')
+    @patch('os.path.exists')
+    @patch('evalbench.evalbench.get_orchestrator')
+    @patch('evalbench.evalbench.load_yaml_config')
+    @patch('evalbench.evalbench.load_dataset_from_json')
+    @patch('evalbench.evalbench.set_session_configs')
+    @patch('evalbench.evalbench.load_session_configs')
+    def test_eval_invalid_script_timeout_runs_neither_script(
+            self, mock_load_session, mock_set_session, mock_load_dataset,
+            mock_load_yaml, mock_get_orch, mock_exists, mock_run_script):
+        mock_load_yaml.return_value = {"dummy": "config"}
+
+        def mock_set_session_fn(session, parsed_config):
+            session["dataset_config"] = "fake_ds.json"
+        mock_set_session.side_effect = mock_set_session_fn
+
+        mock_load_session.return_value = (
+            {
+                "set_up_script": "setup.sh",
+                "tear_down_script": "teardown.sh",
+                "script_timeout": "0s",
+            },
+            [{}],
+            {},
+            {},
+        )
+
+        mock_evaluator = MagicMock()
+        mock_evaluator.job_id = "job123"
+        mock_get_orch.return_value = mock_evaluator
+        mock_exists.return_value = True
+
+        success = evalbench_eval("fake_config.yaml")
+
+        self.assertFalse(success)
+        mock_run_script.assert_not_called()
 
     @patch('evalbench.evalbench.run_script')
     @patch('os.path.exists')
@@ -162,7 +253,7 @@ class TestEvalbench(unittest.TestCase):
         success = evalbench_eval("fake_config.yaml")
 
         self.assertFalse(success)
-        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown")
+        mock_run_script.assert_called_once_with("teardown.sh", os.path.abspath("results/job123"), "teardown", timeout_seconds=None)
 
 
 class BigQueryReporter(MagicMock):
