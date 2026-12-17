@@ -1,3 +1,5 @@
+import threading
+
 from .db import DB
 from .postgres import PGDB
 import sqlalchemy
@@ -5,17 +7,35 @@ from sqlalchemy.pool import NullPool
 from google.cloud.alloydb.connector import Connector as AlloyDBConnector
 from google.cloud.alloydb.connector import IPTypes as AlloyDBIPTypes
 
-_CONNECTOR = None
+_DEFAULT_API_ENDPOINT = "alloydb.googleapis.com"
+_CONNECTORS: dict[str, AlloyDBConnector] = {}
+_CONNECTOR_LOCK = threading.Lock()
 _SUPPORTED_IP_TYPES = ", ".join(t.name for t in AlloyDBIPTypes)
 
 
-def get_connector():
+def _normalize_api_endpoint(raw_endpoint) -> str:
+    """Normalizes an AlloyDB API endpoint for connector and cache keying."""
+    if not raw_endpoint:
+        return _DEFAULT_API_ENDPOINT
+    endpoint = str(raw_endpoint).strip()
+    for prefix in ("https://", "http://"):
+        if endpoint.lower().startswith(prefix):
+            endpoint = endpoint[len(prefix):]
+            break
+    endpoint = endpoint.rstrip("/")
+    return endpoint or _DEFAULT_API_ENDPOINT
+
+
+def get_connector(api_endpoint: str | None = None):
     # Built on first use: the constructor resolves ADC, which would make
     # importing evalbench fail on machines without credentials.
-    global _CONNECTOR
-    if _CONNECTOR is None:
-        _CONNECTOR = AlloyDBConnector()
-    return _CONNECTOR
+    endpoint = _normalize_api_endpoint(api_endpoint)
+    with _CONNECTOR_LOCK:
+        connector = _CONNECTORS.get(endpoint)
+        if connector is None:
+            connector = AlloyDBConnector(alloydb_api_endpoint=endpoint)
+            _CONNECTORS[endpoint] = connector
+        return connector
 
 
 def _resolve_ip_type(raw_ip_type) -> AlloyDBIPTypes:
@@ -48,12 +68,12 @@ class AlloyDB(PGDB):
         self.nl_config = db_config.get("nl_config") or ""
         super().__init__(db_config)
 
-        self.api_endpoint = db_config.get("api_endpoint") or ""
-        if "api_endpoint" in db_config:
-            get_connector()._alloydb_api_endpoint = db_config["api_endpoint"]
+        self.api_endpoint = _normalize_api_endpoint(
+            db_config.get("api_endpoint")
+        )
 
         def get_conn_alloydb():
-            return get_connector().connect(
+            return get_connector(self.api_endpoint).connect(
                 self.db_path,
                 "pg8000",
                 user=self.username,
@@ -82,5 +102,5 @@ class AlloyDB(PGDB):
     def _cache_scope(self) -> tuple[str, ...]:
         return (
             *super()._cache_scope(),
-            str(getattr(self, "api_endpoint", "") or ""),
+            _normalize_api_endpoint(getattr(self, "api_endpoint", None)),
         )

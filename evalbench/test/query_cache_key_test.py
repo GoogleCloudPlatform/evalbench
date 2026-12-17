@@ -5,7 +5,9 @@ import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import databases.alloydb as alloydb_mod
 from databases.alloydb import AlloyDB
 from databases.alloydb_omni import AlloyDBOmni
 from databases.mysql import MySQLDB
@@ -129,20 +131,84 @@ class QueryCacheKeyTest(unittest.TestCase):
 
     def test_alloydb_separates_api_endpoints(self):
         cache = _FakeCache()
-        first = _connector_db(
-            AlloyDB, cache, "postgresql+pg8000://", [{"id": 1}],
-            db_type="alloydb",
-        )
-        first.api_endpoint = "https://alloydb.googleapis.com"
+        created_connectors = {}
 
-        second = _connector_db(
-            AlloyDB, cache, "postgresql+pg8000://", [{"id": 2}],
-            db_type="alloydb",
-        )
-        second.api_endpoint = "https://staging-alloydb.sandbox.googleapis.com"
+        def _fake_connector(alloydb_api_endpoint="alloydb.googleapis.com"):
+            conn = MagicMock()
+            conn.alloydb_api_endpoint = alloydb_api_endpoint
+            created_connectors[alloydb_api_endpoint] = conn
+            return conn
 
-        self.assertEqual(first.execute(_QUERY, use_cache=True)[0], [{"id": 1}])
-        self.assertEqual(second.execute(_QUERY, use_cache=True)[0], [{"id": 2}])
+        base_cfg = {
+            "db_type": "alloydb",
+            "database_path": "projects/p/locations/r/clusters/c/instances/i",
+            "database_name": "mydb",
+            "user_name": "u",
+            "password": "pw",
+            "max_executions_per_minute": 1000,
+        }
+        if hasattr(alloydb_mod, "_CONNECTORS"):
+            alloydb_mod._CONNECTORS.clear()
+            self.addCleanup(alloydb_mod._CONNECTORS.clear)
+        if hasattr(alloydb_mod, "_CONNECTOR"):
+            alloydb_mod._CONNECTOR = None
+            self.addCleanup(setattr, alloydb_mod, "_CONNECTOR", None)
+        with (
+            patch.object(
+                alloydb_mod, "AlloyDBConnector", side_effect=_fake_connector
+            ) as mock_connector_cls,
+            patch.object(
+                alloydb_mod.sqlalchemy, "create_engine"
+            ) as mock_create_engine,
+        ):
+            staging = AlloyDB({
+                **base_cfg,
+                "api_endpoint": "https://staging-alloydb.sandbox.googleapis.com/",
+            })
+            staging_creator = mock_create_engine.call_args.kwargs["creator"]
+
+            default_db = AlloyDB(dict(base_cfg))
+            default_creator = mock_create_engine.call_args.kwargs["creator"]
+
+            explicit_default = AlloyDB({
+                **base_cfg,
+                "api_endpoint": "https://alloydb.googleapis.com/",
+            })
+            explicit_creator = mock_create_engine.call_args.kwargs["creator"]
+
+            staging_creator()
+            default_creator()
+            explicit_creator()
+
+        self.assertEqual(mock_connector_cls.call_count, 2)
+        self.assertEqual(
+            set(created_connectors),
+            {
+                "staging-alloydb.sandbox.googleapis.com",
+                "alloydb.googleapis.com",
+            },
+        )
+        created_connectors[
+            "staging-alloydb.sandbox.googleapis.com"
+        ].connect.assert_called_once()
+        self.assertEqual(
+            created_connectors["alloydb.googleapis.com"].connect.call_count, 2
+        )
+        self.assertEqual(
+            default_db._cache_scope(), explicit_default._cache_scope()
+        )
+        self.assertNotEqual(
+            staging._cache_scope(), default_db._cache_scope()
+        )
+
+        staging.cache_client = cache
+        staging._execute = lambda *args, **kwargs: ([{"id": 1}], None, None)
+        default_db.cache_client = cache
+        default_db._execute = lambda *args, **kwargs: ([{"id": 2}], None, None)
+        self.assertEqual(staging.execute(_QUERY, use_cache=True)[0], [{"id": 1}])
+        self.assertEqual(
+            default_db.execute(_QUERY, use_cache=True)[0], [{"id": 2}]
+        )
 
     def test_sqlite_cache_scope_normalizes_realpath(self):
         cache = _FakeCache()
