@@ -19,6 +19,7 @@ import base64
 import importlib.util
 import pathlib
 import sys
+import types
 from unittest import mock
 
 import pytest
@@ -701,3 +702,73 @@ def test_system_instructions_and_skill_list_all_review_references():
     for name in ref_files:
         assert f"references/{name}" in skill_text, f"{name} missing from SKILL.md"
         assert name in instructions, f"{name} missing from build_system_instructions()"
+
+
+def test_build_agent_config_sets_api_retry_config(monkeypatch, tmp_path):
+    class _FakeEnum:
+        AUTONOMOUS = "autonomous"
+        VIEW_FILE = types.SimpleNamespace(value="view_file")
+        LIST_DIR = types.SimpleNamespace(value="list_dir")
+        SEARCH_DIR = types.SimpleNamespace(value="search_dir")
+        FIND_FILE = types.SimpleNamespace(value="find_file")
+        FINISH = types.SimpleNamespace(value="finish")
+
+    class _Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    agy_mod = types.ModuleType("google.antigravity")
+    agy_mod.AgentBehavior = _FakeEnum
+    agy_mod.BuiltinTools = _FakeEnum
+    agy_mod.CapabilitiesConfig = _Recorder
+    agy_mod.LocalAgentConfig = _Recorder
+
+    policy_mod = types.SimpleNamespace(
+        deny_all=lambda: ("deny_all",),
+        deny=lambda *args, **kwargs: ("deny", args, kwargs),
+        allow=lambda name: ("allow", name),
+    )
+    hooks_mod = types.ModuleType("google.antigravity.hooks")
+    hooks_mod.policy = policy_mod
+
+    types_mod = types.ModuleType("google.antigravity.types")
+    types_mod.BudgetConfig = _Recorder
+    types_mod.ModelAPIRetryConfig = _Recorder
+    types_mod.RetryConfig = _Recorder
+
+    google_mod = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setitem(sys.modules, "google", google_mod)
+    monkeypatch.setattr(google_mod, "antigravity", agy_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "google.antigravity", agy_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.hooks", hooks_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.types", types_mod)
+
+    config = review_mod.build_agent_config(
+        repo_root=tmp_path,
+        app_data_dir=str(tmp_path / "app"),
+        save_dir=str(tmp_path / "save"),
+        tools=[],
+        auth_kwargs={"api_key": "test-key"},
+        credential_paths=(),
+    )
+
+    api_retry = config.kwargs["retry_config"].kwargs["api_retry"]
+    assert api_retry.kwargs == {"max_retries": review_mod.MAX_API_RETRIES}
+
+
+def test_main_emits_escaped_github_error_annotation(monkeypatch, capsys):
+    async def _fail():
+        raise RuntimeError("boom 50%\r\n::add-mask::secret")
+
+    monkeypatch.setattr(review_mod, "run_from_env", _fail)
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert review_mod.main() == 1
+    assert capsys.readouterr().out == (
+        "::error title=EvalBench PR review failed::"
+        "RuntimeError: boom 50%25%0D%0A::add-mask::secret\n"
+    )
+
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    assert review_mod.main() == 1
+    assert capsys.readouterr().out == ""

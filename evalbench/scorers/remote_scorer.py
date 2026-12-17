@@ -35,9 +35,15 @@ def _to_str(val: Any) -> str:
 class RemoteScorerProxy(Comparator):
     """Comparator proxying scoring evaluation across the reverse bidi stream."""
 
-    def __init__(self, name: str, config: dict[str, Any]):
+    def __init__(
+        self,
+        name: str,
+        config: dict[str, Any],
+        session_id: str | None = None,
+    ):
         super().__init__(config or {})
         self.name = name
+        self.session_id = session_id
         self.config = dict(config) if isinstance(config, dict) else {}
         self.timeout_seconds = float(self.config.get("timeout_seconds", 300.0))
         logger.info(
@@ -61,10 +67,11 @@ class RemoteScorerProxy(Comparator):
         database: str = "",
         **kwargs: Any,
     ) -> tuple[float, str] | list[tuple[str, float, str]]:
-        session_id = rpc_id_var.get()
-        if session_id not in AGENT_GRPC_PROXY_QUEUES:
+        session_id = self.session_id or rpc_id_var.get(None)
+        queues = AGENT_GRPC_PROXY_QUEUES.get(session_id) if session_id else None
+        if queues is None:
             logger.error(
-                "RemoteScorerProxy: session_id %s not in AGENT_GRPC_PROXY_QUEUES",
+                "RemoteScorerProxy: session_id %r not in AGENT_GRPC_PROXY_QUEUES",
                 session_id,
             )
             return (
@@ -72,7 +79,7 @@ class RemoteScorerProxy(Comparator):
                 f"Error: session_id '{session_id}' not connected to stream",
             )
 
-        inboxes, out_queue = AGENT_GRPC_PROXY_QUEUES[session_id]
+        inboxes, out_queue = queues
         correlation_id = str(uuid.uuid4())
         inbox: queue.Queue[eval_agent_pb2.AgentStreamMessage] = queue.Queue()
         inboxes[correlation_id] = inbox
