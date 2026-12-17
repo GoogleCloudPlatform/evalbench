@@ -2,6 +2,7 @@ import logging
 import os
 import json
 import contextlib
+import re
 import time
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
@@ -23,6 +24,11 @@ from .util import (
 )
 from util.rate_limit import rate_limit, ResourceExhaustedError
 from .emulator_manager import SpannerEmulatorManager
+
+_READ_ONLY_PREFIX_RE = re.compile(r"(?:SELECT|WITH|GRAPH|FROM)\b")
+_READ_ONLY_UNSAFE_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|GET_NEXT_SEQUENCE_VALUE|NEXTVAL)\b"
+)
 
 
 class SpannerDB(DB):
@@ -151,16 +157,22 @@ class SpannerDB(DB):
 
         is_dml = any(query.strip().upper().startswith(prefix)
                      for prefix in ["INSERT", "UPDATE", "DELETE"])
+        head = query.lstrip("( \t\r\n").upper()
+        is_read_only = bool(
+            _READ_ONLY_PREFIX_RE.match(head)
+            and not _READ_ONLY_UNSAFE_RE.search(head)
+        )
 
         def _run_execute(query, eval_query=None, rollback=False):
             result, eval_result, error = [], [], None
 
-            if is_dml or rollback:
+            if (is_dml or rollback) and not is_read_only:
                 class RollbackException(Exception):
                     pass
 
                 def _tx_logic(transaction):
                     nonlocal result, eval_result, error
+                    result, eval_result, error = [], [], None
                     try:
                         if is_dml:
                             rows_affected = transaction.execute_update(
@@ -181,6 +193,9 @@ class SpannerDB(DB):
                             fields_eval = [
                                 f.name for f in res_eval.fields] if res_eval.fields else []
                             eval_result = rows_to_dicts(fields_eval, rows_eval)
+                    except exceptions.Aborted:
+                        result, eval_result, error = [], [], None
+                        raise
                     except Exception as e:
                         error = str(e)
                     raise RollbackException()
@@ -194,7 +209,9 @@ class SpannerDB(DB):
                         error = str(e)
             else:
                 try:
-                    with self.database.snapshot() as snapshot:
+                    with self.database.snapshot(
+                        multi_use=bool(eval_query)
+                    ) as snapshot:
                         res = snapshot.execute_sql(
                             query, timeout=self.query_timeout)
                         rows = list(res)
