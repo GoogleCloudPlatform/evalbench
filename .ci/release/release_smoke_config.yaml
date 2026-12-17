@@ -17,7 +17,7 @@ query_types:
 # Rebuild db_blog on every run, because DML and DDL prompts change it.
 setup_directory: datasets/bat/setup
 
-model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+model_config: datasets/model_configs/gemini_4_neon_model.yaml
 prompt_generator: 'SQLGenBasePromptGenerator'
 
 # The verifier needs a score from every scorer, not a high score.
@@ -27,7 +27,7 @@ scorers:
   executable_sql: null
   set_match: null
   llmrater:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
 
 reporting:
   csv:

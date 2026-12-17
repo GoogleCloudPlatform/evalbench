@@ -6,7 +6,7 @@ dataset_format: agent-format
 
 orchestrator: agent
 model_config: datasets/model_configs/claude_code_model.yaml
-simulated_user_model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+simulated_user_model_config: datasets/model_configs/gemini_4_neon_model.yaml
 
 ############################################################
 ### Containerized Execution
@@ -41,11 +41,11 @@ runners:
 scorers:
   trajectory_matcher: {}
   goal_completion:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   behavioral_metrics:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   parameter_analysis:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   turn_count: {}
   agent_steps: {}
   end_to_end_latency: {}

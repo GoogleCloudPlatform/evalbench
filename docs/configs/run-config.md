@@ -114,6 +114,30 @@ setup_directory/
 │   │   ├── table_three_data.csv
 ```
 
+### Setup and teardown scripts
+
+`set_up_script` and `tear_down_script` run a bash script before and after the evaluation, for example to create and delete cloud resources. They do not depend on `setup_directory`.
+
+| **Key** | **Required** | **Description** |
+| ------- | ------------ | --------------- |
+| `set_up_script` | Optional | Path to a bash script that runs before the evaluation. |
+| `tear_down_script` | Optional | Path to a bash script that runs after the evaluation. |
+| `script_timeout` | Optional | Time limit for each script (e.g. `'300s'`, `'30m'`). At the limit, EvalBench stops the script and its child processes (on Windows, only the script). Defaults to no limit for a local run. In gRPC service mode, `EVALBENCH_SCRIPT_TIMEOUT_SECONDS` (default `1800`, i.e. `30m`) sets both the default and the maximum cap. |
+
+EvalBench runs each script as `bash <script> <directory>`. It writes the script output to `setup_execution.log` or `teardown_execution.log` in that directory. The directory and the result of a failure depend on the mode:
+
+| | **Local run** | **gRPC service mode** |
+| --- | --- | --- |
+| Directory | `<output_directory>/<job_id>` of the `csv` reporter (default `results/<job_id>`) | `/tmp_sessions/<session_id>` |
+| `set_up_script` exits with a non-zero code or reaches `script_timeout` | EvalBench logs the error and runs the evaluation. | The run fails with `FAILED_PRECONDITION`. The evaluation and `tear_down_script` do not run. |
+| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish (before `incomplete_reason` checks), or on `SlotWaitTimedOut` if `set_up_script` ran. |
+
+In both modes:
+ - If a script file does not exist, EvalBench logs an error and continues.
+ - The exit code of `tear_down_script` does not change the result of the run.
+
+In gRPC service mode, the scripts do not run with the `grpc_proxy` and `agent_grpc_proxy` generators.
+
 ## 4. Scorer Related Configurations
 
 The `scorers` section defines which scoring strategies run against each evaluation. The YAML key selects the scorer and the value is that scorer's configuration; scorers needing no options take `null` or `{}`. Scorers are additive — each one reports as its own row in CSV and BigQuery output.
@@ -124,7 +148,7 @@ scorers:
   regexp_matcher:
     regexp_string_list: ["^SELECT"]
   llmrater:
-    model_config: datasets/bat/model_configs/gemini_1.5-pro-002_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
 ```
 
 **See the [scorer reference](/docs/scorers.md) for the full catalog and every configuration option.** The scorers most relevant to NL2SQL runs are:
@@ -185,7 +209,7 @@ dialect: mysql
 ############################################################
 ### Prompt and Generation Modules
 ############################################################
-model_config: datasets/bat/model_configs/gemini_2.0_pro_model.yaml
+model_config: datasets/model_configs/gemini_4_neon_model.yaml
 prompt_generator: 'SQLGenBasePromptGenerator'
 
 ############################################################
@@ -201,7 +225,7 @@ scorers:
   returned_sql: null
   regexp_matcher: null
   llmrater:
-    model_config: datasets/bat/model_configs/gemini_1.5-pro-002_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   recall_match: null
   set_match: null
 

@@ -23,7 +23,7 @@ from util.config import (
     with_agent_version,
     with_containerization_override,
 )
-from util.config import set_session_configs
+from util.config import get_script_timeout, set_session_configs
 from util.flags import EXPERIMENT_CONFIG
 from util.scriptrunner import run_script
 from util.service import load_session_configs
@@ -89,6 +89,8 @@ def _store_reports(
 def eval(experiment_config: str):
     config = None
     session_dir = None
+    # No limit, unless the run config sets `script_timeout`.
+    script_timeout = None
     try:
         logging.info("EvalBench v1.0.0")
         logging.getLogger("google_genai.models").setLevel(logging.WARNING)
@@ -138,6 +140,10 @@ def eval(experiment_config: str):
         if containerization_requested(config):
             is_containerization_allowed()
 
+        # Validate script_timeout before assigning session_dir so an invalid
+        # value fails before finally can run tear_down_script.
+        script_timeout = get_script_timeout(config)
+
         # Resolve session directory for local standalone logs
         reporting_config = config.get("reporting") or {}
         csv_config = reporting_config.get("csv") or {}
@@ -152,7 +158,8 @@ def eval(experiment_config: str):
                     set_up_script,
                     session_dir,
                     "setup",
-                    env_updates=config.get("env")
+                    env_updates=config.get("env"),
+                    timeout_seconds=script_timeout,
                 )
             else:
                 logging.error(
@@ -245,7 +252,9 @@ def eval(experiment_config: str):
             if tear_down_script:
                 if os.path.exists(tear_down_script):
                     logging.info("Executing tear_down_script '%s'", tear_down_script)
-                    run_script(tear_down_script, session_dir, "teardown")
+                    run_script(
+                        tear_down_script, session_dir, "teardown",
+                        timeout_seconds=script_timeout)
                 else:
                     logging.error(
                         "Cannot run tear_down_script, file not found at '%s'",
