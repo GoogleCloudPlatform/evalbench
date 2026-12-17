@@ -295,6 +295,58 @@ class TestActiveSessionReaping(unittest.TestCase):
         mgr.release_config_lock(cfg_sid)
         self.assertEqual(mgr.sessions, {})
 
+    def test_reap_expired_retries_force_reaped_session_after_unlock(self):
+        mgr = self._new_manager()
+        # Use an idle TTL larger than max_active_ttl to verify retry ignores TTL.
+        mgr.ttl = mgr.max_active_ttl + 3600
+        exec_sid, exec_dir = self._make_expired_session(mgr)
+        cfg_sid, cfg_dir = self._make_expired_session(mgr)
+        self.assertIsNotNone(mgr.acquire_execution_lock(exec_sid))
+        self.assertIsNotNone(mgr.acquire_config_lock(cfg_sid))
+
+        expired_lock_ts = time.time() - (mgr.max_active_ttl + 1)
+        mgr.sessions[exec_sid]["lock_ts"] = expired_lock_ts
+        mgr.sessions[cfg_sid]["lock_ts"] = expired_lock_ts
+
+        real_prune = mgr.prune_resource_files
+        should_fail = [True]
+
+        def flaky_prune(target_sid):
+            if should_fail[0]:
+                raise OSError("busy")
+            return real_prune(target_sid)
+
+        mgr.prune_resource_files = flaky_prune
+        with self.assertLogs(level="WARNING") as first_logs:
+            self.assertEqual(mgr.reap_expired(), [])
+        self.assertIn(
+            "Force-reaping locked session", "\n".join(first_logs.output)
+        )
+        self.assertFalse(_has_error_log(first_logs), first_logs.output)
+
+        # Unlocking a force-reaped tombstone must not reset last_active_ts.
+        mgr.release_execution_lock(exec_sid)
+        mgr.release_config_lock(cfg_sid)
+        for sid in (exec_sid, cfg_sid):
+            session = mgr.get_session(sid)
+            self.assertTrue(session.get("tombstone"))
+            self.assertTrue(session.get("expired"))
+            self.assertNotIn("reaping", session)
+            self.assertNotIn("last_active_ts", session)
+            self.assertNotIn("lock_ts", session)
+
+        # Next pass retries immediately without repeating the force-reap warn.
+        should_fail[0] = False
+        with self.assertLogs(level="INFO") as retry_logs:
+            pruned = mgr.reap_expired()
+        self.assertEqual(set(pruned), {exec_sid, cfg_sid})
+        self.assertFalse(os.path.exists(exec_dir))
+        self.assertFalse(os.path.exists(cfg_dir))
+        self.assertEqual(mgr.sessions, {})
+        self.assertNotIn(
+            "Force-reaping locked session", "\n".join(retry_logs.output)
+        )
+
 
 class TestOssClientEntropy(unittest.TestCase):
 
