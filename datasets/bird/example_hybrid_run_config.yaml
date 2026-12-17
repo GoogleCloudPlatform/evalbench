@@ -19,7 +19,7 @@ dataset_format: bird-standard-format
 ### Prompt and Generation Modules
 ############################################################
 # The YAML config for the model to be used for SQL generation
-model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+model_config: datasets/model_configs/gemini_4_neon_model.yaml
 # The prompt generator module id
 prompt_generator: 'SQLGenBasePromptGenerator'
 
@@ -28,7 +28,7 @@ prompt_generator: 'SQLGenBasePromptGenerator'
 ############################################################
 scorers:
   llmrater:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
     # Fallback to local SQLite database when golden query execution fails on BQ
     hybrid_ground_truth: true
   python_scorer:

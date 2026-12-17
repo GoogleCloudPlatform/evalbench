@@ -10,8 +10,6 @@ import shutil
 import threading
 import time
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 
 _SECRET_MANAGER_PATH_RE = re.compile(
@@ -78,11 +76,7 @@ class CodexCliGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         if self._is_shared_sandbox():
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+            session_id = self._server_session_id()
             self.fake_home = os.path.join(
                 "/tmp_sessions", session_id, "fake_home")
         else:

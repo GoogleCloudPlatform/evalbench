@@ -1,3 +1,0 @@
-generator: gcp_vertex_gemini
-vertex_model: gemini-1.5-flash-002
-base_prompt: ""

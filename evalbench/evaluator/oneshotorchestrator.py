@@ -1,4 +1,5 @@
 import concurrent.futures
+import contextvars
 import datetime
 import json
 import logging
@@ -99,6 +100,7 @@ class OneShotOrchestrator(Orchestrator):
                         for db_config in db_configs:
                             for database in sub_datasets[dialect]:
                                 future = executor.submit(
+                                    contextvars.copy_context().run,
                                     self.evaluate_sub_dataset,
                                     sub_datasets,
                                     db_config,

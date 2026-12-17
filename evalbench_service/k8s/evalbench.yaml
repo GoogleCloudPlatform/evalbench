@@ -67,15 +67,23 @@ spec:
         # `connector_class` in client configs. Empty blocks all custom classes.
         - name: EVALBENCH_CUSTOM_CLASS_MODULES
           value: ""
+        # Optional Secret for caller policy settings (EVALBENCH_CALLER_CHECK,
+        # EVALBENCH_ALLOWED_CALLERS). Clusters without this Secret start in
+        # `log` mode. Using a Secret instead of a ConfigMap prevents the
+        # server's service account from editing its own allowlist.
+        envFrom:
+        - secretRef:
+            name: evalbench-caller-policy
+            optional: true
         imagePullPolicy: Always
         name: evalbench-eval
         resources:
           requests:
-            cpu: "20"
-            memory: "80Gi"
+            cpu: "30"
+            memory: "112Gi"
           limits:
-            cpu: "20"
-            memory: "80Gi"
+            cpu: "30"
+            memory: "112Gi"
         securityContext:
           allowPrivilegeEscalation: true
           readOnlyRootFilesystem: false
@@ -120,6 +128,12 @@ spec:
         volumeMounts:
         - mountPath: /tmp
           name: tmp-volume
+        # Mounted at /tmp/uv-cache (not a separate top-level path) because
+        # client eval configs set UV_CACHE_DIR=/tmp/uv-cache. subPath keeps
+        # ext4's lost+found outside the cache root.
+        - mountPath: /tmp/uv-cache
+          name: uv-cache
+          subPath: uv-cache
         - mountPath: /tmp_session_files
           name: gcs-fuse-csi-vol
         - mountPath: /tmp_sessions
@@ -127,6 +141,21 @@ spec:
       volumes:
       - name: tmp-volume
         emptyDir: {}
+      # Dedicated 200Gi generic ephemeral disk for /tmp/uv-cache. Keeps 50+ GiB
+      # of uv caches off the 100GB node boot disk. The PVC is owned by the Pod,
+      # so it resets clean on Pod recreation (rollout or `kubectl delete pod`),
+      # not on in-place container restarts (entrypoint.sh prunes unreachable
+      # entries on container startup).
+      - name: uv-cache
+        ephemeral:
+          volumeClaimTemplate:
+            spec:
+              accessModes:
+              - ReadWriteOnce
+              storageClassName: standard-rwo
+              resources:
+                requests:
+                  storage: 200Gi
       - name: gcs-fuse-csi-vol
         csi:
           driver: gcsfuse.csi.storage.gke.io

@@ -35,13 +35,16 @@ def _install_stub_eval_service() -> None:
     from evalproto import eval_service_pb2_grpc
 
     class _PassThroughInterceptor(grpc.aio.ServerInterceptor):
-        def __init__(self, tag: str) -> None:
+        def __init__(self, tag: str, caller_policy=None) -> None:
             pass
 
         async def intercept_service(self, continuation, handler_call_details):
             return await continuation(handler_call_details)
 
     class _AckEvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
+        def __init__(self, caller_policy=None) -> None:
+            pass
+
         async def EvalConfig(self, request, context):
             received = sum(len(r.content) for r in request.resources)
             return eval_response_pb2.EvalResponse(response="ack", session_id=str(received))

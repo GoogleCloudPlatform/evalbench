@@ -9,6 +9,7 @@ from work import scorework
 from work import dataagentvuserwork
 from mp import mprunner
 import concurrent.futures
+import contextvars
 from dataset.evalinteractinput import EvalInteractInputRequest, InteractionType
 from dataset.evalinteractoutput import EvalInteractOutput
 from evaluator import dataagentvirtualuser
@@ -80,6 +81,7 @@ class DataAgentEvaluator:
                 eval_output["run_time"] = run_time
                 futures.append(
                     executor.submit(
+                        contextvars.copy_context().run,
                         self.interact_loop,
                         eval_output,
                         prompt_generator,

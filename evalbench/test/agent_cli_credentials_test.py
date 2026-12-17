@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 import generators.models.claude_code as claude_mod
+from util.context import rpc_id_var
 from generators.models.agent_cli import (
     AgentCliGenerator,
     write_owner_only_file,
@@ -301,12 +302,13 @@ def test_claude_eval_server_isolates_credentials_and_omits_static_bearer(
         claude_mod, "SESSIONS_ROOT", str(tmp_path / "tmp_sessions")
     )
 
+    session_id = "claude_server_session_0123456789"
+    token = rpc_id_var.set(session_id)
     old_umask = os.umask(0o022)
     try:
         gen = claude_mod.ClaudeCodeGenerator(
             {
                 "use_vertex": True,
-                "session_id": "s1",
                 "env": {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_src)},
                 "setup": {
                     "mcp_servers": {
@@ -321,8 +323,9 @@ def test_claude_eval_server_isolates_credentials_and_omits_static_bearer(
         )
     finally:
         os.umask(old_umask)
+        rpc_id_var.reset(token)
 
-    fake_home = tmp_path / "tmp_sessions" / "s1" / "fake_home"
+    fake_home = tmp_path / "tmp_sessions" / session_id / "fake_home"
     assert not (
         fake_home / ".config" / "gcloud" / ADC_NAME
     ).exists()
@@ -353,15 +356,19 @@ def test_claude_eval_server_sets_cloudsdk_config_when_use_vertex_is_false(
         claude_mod, "SESSIONS_ROOT", str(tmp_path / "tmp_sessions")
     )
 
-    gen = claude_mod.ClaudeCodeGenerator(
-        {
-            "use_vertex": False,
-            "session_id": "s_api",
-            "env": {"ANTHROPIC_API_KEY": "sk-ant-test"},
-        }
-    )
+    session_id = "claude_api_session_0123456789abc"
+    token = rpc_id_var.set(session_id)
+    try:
+        gen = claude_mod.ClaudeCodeGenerator(
+            {
+                "use_vertex": False,
+                "env": {"ANTHROPIC_API_KEY": "sk-ant-test"},
+            }
+        )
+    finally:
+        rpc_id_var.reset(token)
 
-    fake_home = tmp_path / "tmp_sessions" / "s_api" / "fake_home"
+    fake_home = tmp_path / "tmp_sessions" / session_id / "fake_home"
     assert gen.use_vertex is False
     assert gen.env["CLOUDSDK_CONFIG"] == _gcloud_dir(str(fake_home))
 
@@ -461,27 +468,33 @@ def test_claude_mcp_servers_rejects_symlink_target(tmp_path, monkeypatch):
         claude_mod, "SESSIONS_ROOT", str(tmp_path / "tmp_sessions")
     )
 
-    s1_claude = tmp_path / "tmp_sessions" / "s1" / "fake_home" / ".claude"
+    session_id = "claude_symlink_session_012345678"
+    s1_claude = (
+        tmp_path / "tmp_sessions" / session_id / "fake_home" / ".claude"
+    )
     s1_claude.mkdir(parents=True)
     victim = tmp_path / "victim_mcp.txt"
     victim.write_text("untouched")
     os.symlink(victim, s1_claude / "mcp_servers.json")
 
-    with pytest.raises(OSError):
-        claude_mod.ClaudeCodeGenerator(
-            {
-                "use_vertex": True,
-                "session_id": "s1",
-                "setup": {
-                    "mcp_servers": {
-                        "sql": {
-                            "httpUrl": "https://sqladmin.googleapis.com/mcp",
-                            "authProviderType": "google_credentials",
+    token = rpc_id_var.set(session_id)
+    try:
+        with pytest.raises(OSError):
+            claude_mod.ClaudeCodeGenerator(
+                {
+                    "use_vertex": True,
+                    "setup": {
+                        "mcp_servers": {
+                            "sql": {
+                                "httpUrl": "https://sqladmin.googleapis.com/mcp",
+                                "authProviderType": "google_credentials",
+                            }
                         }
-                    }
-                },
-            }
-        )
+                    },
+                }
+            )
+    finally:
+        rpc_id_var.reset(token)
     assert victim.read_text() == "untouched"
 
 
