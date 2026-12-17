@@ -1,5 +1,6 @@
 """Tests for session ID and resource path validation."""
 
+import contextvars
 import errno
 import importlib
 import os
@@ -340,13 +341,66 @@ def _fail_makedirs(*args, **kwargs):
 ])
 def test_cli_generator_rejects_unsafe_config_session_id(
         monkeypatch, module_name, class_name):
-    # The client uploads the model config. Its session_id must not move
-    # fake_home out of the session directory.
+    # Server mode ignores config session_id and rejects unset or "default"
+    # RPC context values before creating any directories.
+    from util.context import rpc_id_var
+
     generator_class = getattr(importlib.import_module(module_name), class_name)
     monkeypatch.setattr(sys, "argv", ["/evalbench/eval_server.py"])
     monkeypatch.setattr(os, "makedirs", _fail_makedirs)
     with pytest.raises(ValueError):
-        generator_class({"session_id": "../victim"})
+        contextvars.Context().run(generator_class, {"session_id": "../victim"})
+    with pytest.raises(ValueError):
+        contextvars.Context().run(
+            generator_class, {"session_id": "a" * 32}
+        )
+
+    def _with_default():
+        rpc_id_var.set("default")
+        generator_class({"session_id": "a" * 32})
+
+    with pytest.raises(ValueError):
+        contextvars.Context().run(_with_default)
+
+
+@pytest.mark.parametrize("module_name, class_name", [
+    ("generators.models.gemini_cli", "GeminiCliGenerator"),
+    ("generators.models.claude_code", "ClaudeCodeGenerator"),
+    ("generators.models.codex_cli", "CodexCliGenerator"),
+    ("generators.models.agy_cli", "AgyCliGenerator"),
+])
+def test_cli_generator_ignores_config_session_id_in_server_mode(
+        monkeypatch, module_name, class_name):
+    # A caller can upload model_config.yaml with another tenant's session_id.
+    # In server mode, fake_home must always use rpc_id_var, never config.
+    from util.context import rpc_id_var
+
+    caller_sid = "caller_session_0123456789abcdef0"
+    victim_sid = "victim_session_fedcba98765432100"
+    created_paths = []
+
+    class _StopAfterMakedirs(Exception):
+        pass
+
+    def _record_makedirs(path, *args, **kwargs):
+        created_paths.append(path)
+        raise _StopAfterMakedirs()
+
+    generator_class = getattr(importlib.import_module(module_name), class_name)
+    monkeypatch.setattr(sys, "argv", ["/evalbench/eval_server.py"])
+    monkeypatch.setattr(os, "makedirs", _record_makedirs)
+
+    def _run():
+        rpc_id_var.set(caller_sid)
+        with pytest.raises(_StopAfterMakedirs):
+            generator_class({"session_id": victim_sid})
+
+    contextvars.Context().run(_run)
+    assert created_paths
+    assert created_paths[0] == os.path.join(
+        "/tmp_sessions", caller_sid, "fake_home"
+    )
+    assert victim_sid not in created_paths[0]
 
 
 async def _start_server():

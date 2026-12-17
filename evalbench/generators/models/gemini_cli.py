@@ -6,10 +6,7 @@ import json
 import logging
 import re
 import shutil
-import sys
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 # Quota and server errors in a Gemini "[API Error: ...]" message. A bare
 # "quota" does not match, because a missing quota project is a config error.
@@ -57,12 +54,8 @@ class GeminiCliGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         # If running via eval_server.py (gRPC), use session-specific path in shared volume
-        if sys.argv[0].endswith("eval_server.py"):
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+        if self._is_shared_sandbox():
+            session_id = self._server_session_id()
             self.fake_home = os.path.join("/tmp_sessions", session_id, "fake_home")
         else:
             self.fake_home = os.path.abspath(os.path.join(".venv", "fake_home"))
