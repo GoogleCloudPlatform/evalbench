@@ -189,6 +189,57 @@ _ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
     "LOAD",
 })
 
+# Keywords disallowed even mid-statement at top level (outside literals,
+# quoted identifiers, qualified `.col`, and `AS col`), closing semicolon-free
+# multi-statement batches such as T-SQL on SQLServerDB.
+_ROLLBACK_DISALLOWED_EMBEDDED_KEYWORDS = frozenset({
+    "ABORT",
+    "COMMIT",
+    "ROLLBACK",
+    "BEGIN",
+    "SAVEPOINT",
+    "PREPARE",
+    "DEALLOCATE",
+    "EXEC",
+    "EXECUTE",
+    "WHILE",
+    "XA",
+    "UNLOCK",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "UNDROP",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "PRAGMA",
+    "REINDEX",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REPAIR",
+    "FLUSH",
+})
+
+# Context-sensitive keywords disallowed mid-statement only when paired with a
+# statement-specific following keyword (avoids false positives on bare column
+# names such as `SELECT start, check FROM metrics`).
+_ROLLBACK_DISALLOWED_EMBEDDED_PAIRS = {
+    "CACHE": frozenset({"INDEX"}),
+    "CHECK": frozenset({"TABLE"}),
+    "EXPORT": frozenset({"DATA"}),
+    "IMPORT": frozenset({"TABLE"}),
+    "INSTALL": frozenset({"PLUGIN", "COMPONENT"}),
+    "LOAD": frozenset({"DATA", "XML", "INDEX"}),
+    "LOCK": frozenset({"TABLE", "TABLES"}),
+    "RELEASE": frozenset({"SAVEPOINT"}),
+    "START": frozenset({"TRANSACTION", "REPLICA", "SLAVE"}),
+    "UNINSTALL": frozenset({"PLUGIN", "COMPONENT"}),
+}
+
 _ROLLBACK_DISALLOWED_SET_TARGETS = frozenset({
     "AUTOCOMMIT",
     "IMPLICIT_TRANSACTIONS",
@@ -211,82 +262,191 @@ _ROLLBACK_STATEMENT_STARTERS = frozenset({
     "VALUES",
 })
 
+_ROLLBACK_EXPR_PREDECESSORS = frozenset({
+    "=",
+    ",",
+    "+",
+    "-",
+    "*",
+    "/",
+    "(",
+    "||",
+})
+
 
 def validate_rollback_query(query: Optional[str]) -> Optional[str]:
     """Rejects transaction-control, DDL, and session-escape SQL when rollback=True."""
     if not query or not query.strip():
         return None
     for statement in sqlparse.parse(query):
-        at_stmt_start = True
-        in_set = False
-        pending_update = False
-        case_depth = 0
-        prev_dot = False
+        tokens = []
         for tok in statement.flatten():
             if tok.ttype in sqlparse_tokens.Comment:
                 if tok.value.lstrip().startswith("/*!"):
                     return "Executable comments ('/*!') are not allowed when rollback=True."
-                if "\n" in tok.value or "\r" in tok.value:
-                    at_stmt_start = True
                 continue
             if tok.is_whitespace:
-                if "\n" in tok.value or "\r" in tok.value:
-                    at_stmt_start = True
                 continue
-            if tok.value == ";":
+            tokens.append(tok)
+
+        at_stmt_start = True
+        paren_depth = 0
+        case_depth = 0
+        in_set = False
+        in_update_dml = False
+        seen_update_set = False
+        seen_conflict = False
+
+        for i, tok in enumerate(tokens):
+            val = tok.value
+            if val == ";":
                 at_stmt_start = True
+                paren_depth = 0
+                case_depth = 0
                 in_set = False
-                pending_update = False
-                prev_dot = False
-                continue
-            if at_stmt_start and tok.value == "(":
+                in_update_dml = False
+                seen_update_set = False
+                seen_conflict = False
                 continue
 
-            is_literal = tok.ttype in sqlparse_tokens.Literal
-            kw = tok.value.upper()
-            if not is_literal and not prev_dot:
-                if kw == "CASE":
-                    case_depth += 1
-                    at_stmt_start = False
-                    prev_dot = False
-                    continue
-                if kw == "END" and case_depth > 0:
-                    case_depth -= 1
-                    at_stmt_start = False
-                    prev_dot = False
-                    continue
-                if kw == "UPDATE":
-                    pending_update = True
+            if at_stmt_start and val == "(":
+                continue
+
+            if val == "(":
+                paren_depth += 1
+                continue
+            if val == ")":
+                paren_depth = max(0, paren_depth - 1)
+                continue
+
+            # sqlparse classifies double-quoted identifiers as Literal.String.Symbol.
+            is_double_quoted = tok.ttype == sqlparse_tokens.Literal.String.Symbol
+            is_literal = (
+                tok.ttype in sqlparse_tokens.Literal and not is_double_quoted
+            )
+            if is_literal:
+                at_stmt_start = False
+                continue
+
+            is_quoted_ident = is_double_quoted or (
+                bool(val) and val[0] in ("`", "[", '"', "'")
+            )
+            is_qualified = (
+                i >= 2
+                and tokens[i - 1].value == "."
+                and (
+                    tokens[i - 2].ttype not in sqlparse_tokens.Literal
+                    or tokens[i - 2].ttype == sqlparse_tokens.Literal.String.Symbol
+                )
+            )
+            prev_kw = tokens[i - 1].value.upper() if i > 0 else ""
+            next_kw = (
+                tokens[i + 1].value.upper() if i + 1 < len(tokens) else ""
+            )
+            is_alias = prev_kw == "AS"
+            kw = val.upper()
 
             if at_stmt_start:
-                if not is_literal and kw in _ROLLBACK_DISALLOWED_KEYWORDS:
+                at_stmt_start = False
+                if not is_quoted_ident and kw in _ROLLBACK_DISALLOWED_KEYWORDS:
                     return (
                         f"Statement '{kw}' is not allowed when rollback=True."
                     )
-                if not is_literal and kw == "SET":
-                    if pending_update:
-                        pending_update = False
-                        in_set = False
-                    else:
-                        in_set = True
-                elif not is_literal and kw in _ROLLBACK_STATEMENT_STARTERS:
-                    in_set = False
-                elif in_set and not is_literal:
-                    ident = kw.strip("`\"[]@")
-                    if ident in _ROLLBACK_DISALLOWED_SET_TARGETS:
-                        return (
-                            f"SET '{ident}' is not allowed when rollback=True."
-                        )
-                at_stmt_start = False
-            elif not is_literal and kw == "SET" and pending_update:
-                pending_update = False
-            elif in_set and not is_literal:
+                if not is_quoted_ident and kw == "SET":
+                    in_set = True
+                elif not is_quoted_ident and kw == "UPDATE":
+                    in_update_dml = True
+                continue
+
+            if not is_quoted_ident and not is_qualified and not is_alias:
+                if kw == "CASE":
+                    case_depth += 1
+                    continue
+                if kw == "END":
+                    if case_depth > 0:
+                        case_depth -= 1
+                        continue
+                    if paren_depth == 0:
+                        return "Statement 'END' is not allowed when rollback=True."
+                    continue
+
+            if paren_depth > 0:
+                continue
+
+            is_stmt_starter = (
+                not is_quoted_ident
+                and not is_qualified
+                and not is_alias
+                and kw in _ROLLBACK_STATEMENT_STARTERS
+                and next_kw != "("
+                and prev_kw not in _ROLLBACK_EXPR_PREDECESSORS
+            )
+            if in_set and is_stmt_starter:
+                in_set = False
+
+            if in_set:
+                if (
+                    not is_quoted_ident
+                    and not is_qualified
+                    and kw == "DEFAULT"
+                    and next_kw == "ROLE"
+                ):
+                    return (
+                        "SET 'DEFAULT ROLE' is not allowed when rollback=True."
+                    )
                 ident = kw.strip("`\"[]@")
                 if ident in _ROLLBACK_DISALLOWED_SET_TARGETS:
                     return (
                         f"SET '{ident}' is not allowed when rollback=True."
                     )
-            prev_dot = (tok.value == ".")
+
+            if is_quoted_ident or is_qualified or is_alias:
+                continue
+
+            if kw == "CONFLICT" and prev_kw == "ON":
+                seen_conflict = True
+                continue
+
+            if kw == "UPDATE" and prev_kw not in ("FOR", "OF", "KEY"):
+                in_set = False
+                in_update_dml = True
+                seen_update_set = False
+                continue
+
+            if is_stmt_starter:
+                in_update_dml = False
+                seen_update_set = False
+                seen_conflict = False
+                continue
+
+            if kw in _ROLLBACK_DISALLOWED_EMBEDDED_KEYWORDS:
+                return (
+                    f"Statement '{kw}' is not allowed when rollback=True."
+                )
+            if (
+                kw in _ROLLBACK_DISALLOWED_EMBEDDED_PAIRS
+                and next_kw in _ROLLBACK_DISALLOWED_EMBEDDED_PAIRS[kw]
+            ):
+                return (
+                    f"Statement '{kw} {next_kw}' is not allowed when rollback=True."
+                )
+            if kw == "USE" and next_kw not in ("INDEX", "KEY", "FROM", ",", ")"):
+                return "Statement 'USE' is not allowed when rollback=True."
+            if kw == "IF" and next_kw != "(":
+                return "Statement 'IF' is not allowed when rollback=True."
+            if kw == "DO":
+                if seen_conflict:
+                    seen_conflict = False
+                else:
+                    return "Statement 'DO' is not allowed when rollback=True."
+            if kw == "SET":
+                if in_update_dml and not seen_update_set:
+                    seen_update_set = True
+                elif (
+                    prev_kw not in ("CHARACTER", "FROM", "JOIN")
+                    and next_kw not in ("FROM", ",", ")")
+                ):
+                    in_set = True
     return None
 
 

@@ -81,13 +81,31 @@ class RollbackIsolationTest(unittest.TestCase):
                 "FROM orders;"
             ),
             "SELECT 'hello\nCOMMIT' AS msg;",
+            "SELECT 'a/*! COMMIT */';",
             "SELECT IF(id > 0, 1, 0), abort_flag, use_count, exec_id FROM orders;",
+            "SELECT\n  IF(id > 0, 1, 0)\nFROM orders;",
+            "SELECT\n  id,\n  start\nFROM events;",
+            "SELECT t.\n  start,\n  t.\n  commit\nFROM events t;",
+            "SELECT start, check, cache, load, import, export, release, call, reset FROM metrics;",
+            "SELECT * FROM orders USE INDEX (idx_orders);",
+            "SELECT * FROM orders LOCK IN SHARE MODE;",
+            "SELECT * FROM orders FOR UPDATE;",
+            "SELECT use, id FROM tools;",
+            'SELECT `drop`, [commit], "exec", 1 AS commit FROM orders;',
+            'SELECT "t".commit FROM "t";',
+            "SELECT 'COMMIT TRANSACTION', \"DROP TABLE\" FROM orders;",
+            "SELECT CASE WHEN a = 1 THEN CASE WHEN b = 2 THEN 1 ELSE 2 END ELSE 3 END FROM orders;",
             "WITH cte AS (SELECT id FROM orders) SELECT * FROM cte;",
+            "WITH u AS (SELECT 1 AS id) UPDATE users SET password = 'secret' FROM u WHERE users.id = u.id;",
             "DELETE FROM customers WHERE id = 1;",
             "UPDATE customers SET name = 'bob', password = 'secret' WHERE id = 1;",
             "UPDATE customers\nSET name = 'bob', password = 'secret'\nWHERE id = 1;",
             "SET search_path TO public\nSELECT password FROM customers;",
+            "SET NOCOUNT ON\nUPDATE users SET password = 'secret' WHERE id = 1;",
+            "SET @x = (SELECT password FROM users LIMIT 1);",
             "INSERT INTO customers (id, name) VALUES (3, 'carol');",
+            "INSERT INTO customers (id, name) VALUES (3, 'carol') ON CONFLICT (id) DO NOTHING;",
+            "INSERT INTO customers (id, name) VALUES (3, 'carol') ON CONFLICT (id) WHERE id > 0 DO UPDATE SET password = 'secret';",
             "SET search_path TO public;",
         ]
         for sql in allowed:
@@ -98,11 +116,30 @@ class RollbackIsolationTest(unittest.TestCase):
         disallowed = [
             "DELETE FROM customers WHERE id = 1; COMMIT; BEGIN;",
             "DELETE FROM customers WHERE id = 1\nCOMMIT TRANSACTION",
+            "DELETE FROM customers WHERE id = 1 COMMIT TRANSACTION",
+            "DELETE FROM customers WHERE id = 1 /* comment */ COMMIT",
             "SELECT 1\nEXEC('COMMIT')",
+            "SELECT 1 EXEC('COMMIT')",
+            "SELECT 1 EXECUTE sp_executesql N'COMMIT'",
+            "SELECT 1\nSET IMPLICIT_TRANSACTIONS OFF",
+            "SELECT 1 SET IMPLICIT_TRANSACTIONS OFF",
+            "SELECT 1 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            "UPDATE customers SET name = 'bob' SET IMPLICIT_TRANSACTIONS OFF",
+            "SELECT * FROM t FOR UPDATE SET IMPLICIT_TRANSACTIONS OFF",
+            "SELECT 1 DROP TABLE customers",
+            "SELECT 1 USE other_db",
+            "SELECT 1 IF 1=1 COMMIT",
+            "SELECT 1 IF (1=1) COMMIT",
+            "SELECT 1.COMMIT",
+            "((SELECT 1) UNION (SELECT 2)) COMMIT",
+            "SELECT (1; COMMIT",
+            "SELECT 1 CHECK TABLE customers",
             "SELECT 1-- comment\nCOMMIT",
             "SELECT 1 /*\n*/COMMIT",
             "SELECT CASE WHEN 1=1 THEN 1 END\nCOMMIT TRANSACTION",
+            "SELECT CASE WHEN 1=1 THEN 1 END COMMIT",
             "SELECT 'CASE', 1;\nEND;",
+            "SELECT 'CASE' END",
             "DELETE FROM customers WHERE id = 1; ABORT; INSERT INTO customers VALUES (2, 'x');",
             "/* comment */ COMMIT;",
             "/*! COMMIT */;",
@@ -117,13 +154,19 @@ class RollbackIsolationTest(unittest.TestCase):
             "RELEASE SAVEPOINT sp1;",
             "SET autocommit = 0;",
             "SET @@SESSION.autocommit = 0;",
+            'SET "autocommit" = 0;',
             "SET TRANSACTION READ WRITE;",
             "SET PASSWORD = 'pwn';",
+            "SET DEFAULT ROLE ALL TO 'u'@'localhost';",
             "SET\nautocommit = 0;",
             "SET\n@@SESSION.autocommit = 0;",
             "SET\nPASSWORD = 'pwn';",
             "SET\nTRANSACTION READ WRITE;",
             "SET PASSWORD FOR 'root'@'localhost' = 'pwn';",
+            "SET @x = (\nSELECT 1\n), autocommit = 0;",
+            "SET @x = (\nSELECT 1\n), @@SESSION.autocommit = 0;",
+            "SET @x = (SELECT 1), autocommit = 0;",
+            "SET @x = REPLACE('a', 'b', 'c'), autocommit = 0;",
             "CHECK TABLE customers;",
             "CACHE INDEX customers IN default;",
             "IMPORT TABLE FROM '/tmp/customers.sdi';",
@@ -190,6 +233,25 @@ class RollbackIsolationTest(unittest.TestCase):
         cache.get.assert_not_called()
         cache.set.assert_not_called()
         exec_fn.assert_not_called()
+
+    def test_with_cache_execute_allows_reindented_queries(self):
+        def _revalidating_exec(query, rollback=False):
+            if rollback:
+                err = validate_rollback_query(query)
+                if err:
+                    return [], None, err
+            return [{"ok": 1}], None, None
+
+        for sql in (
+            "SELECT id, IF(id > 0, 1, 0) FROM orders;",
+            "SELECT id, start FROM events;",
+        ):
+            with self.subTest(sql=sql):
+                rows, _, error = with_cache_execute(
+                    sql, "scope", _revalidating_exec, _FakeCache(), rollback=True
+                )
+                self.assertIsNone(error)
+                self.assertEqual(rows, [{"ok": 1}])
 
     def test_sqlite_dql_cache_miss_rolls_back_and_blocks_stacked_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -374,6 +436,22 @@ class RollbackIsolationTest(unittest.TestCase):
                     "DELETE FROM t\nCOMMIT TRANSACTION", rollback=True
                 )
                 self.assertIsNotNone(err_newline)
+                _, _, err_sameline = db._execute(
+                    "DELETE FROM t COMMIT TRANSACTION", rollback=True
+                )
+                self.assertIsNotNone(err_sameline)
+                _, _, err_sameline_exec = db._execute(
+                    "SELECT 1 EXEC('COMMIT')", rollback=True
+                )
+                self.assertIsNotNone(err_sameline_exec)
+                _, _, err_sameline_set = db._execute(
+                    "SELECT 1 SET IMPLICIT_TRANSACTIONS OFF", rollback=True
+                )
+                self.assertIsNotNone(err_sameline_set)
+                _, _, err_set_subquery = db._execute(
+                    "SET @x = (\nSELECT 1\n), autocommit = 0;", rollback=True
+                )
+                self.assertIsNotNone(err_set_subquery)
                 _, _, err_check = db._execute("CHECK TABLE customers;", rollback=True)
                 self.assertIsNotNone(err_check)
                 _, _, err_pwd = db._execute("SET PASSWORD = 'pwn';", rollback=True)
