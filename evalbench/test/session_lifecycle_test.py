@@ -160,6 +160,194 @@ class TestDiskTombstones(unittest.TestCase):
         self.assertTrue(os.path.isfile(adc_path))
 
 
+class TestActiveSessionReaping(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        patcher = patch.object(sessionmgr, "SESSION_RESOURCES_PATH", self.tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _new_manager(self):
+        mgr = object.__new__(SessionManager)
+        mgr.sessions = {}
+        mgr.ttl = 10
+        mgr.lock = sessionmgr.RWLock()
+        return mgr
+
+    def _make_expired_session(self, mgr):
+        sid = secrets.token_hex(16)
+        session_dir = os.path.join(self.tmp, sid)
+        os.makedirs(session_dir)
+        mgr.create_session(sid)
+        mgr.sessions[sid]["create_ts"] = time.time() - 3600
+        return sid, session_dir
+
+    def test_reap_expired_skips_active_and_configuring_sessions(self):
+        mgr = self._new_manager()
+        exec_sid, exec_dir = self._make_expired_session(mgr)
+        cfg_sid, cfg_dir = self._make_expired_session(mgr)
+
+        self.assertIsNotNone(mgr.acquire_execution_lock(exec_sid))
+        self.assertIsNotNone(mgr.acquire_config_lock(cfg_sid))
+
+        self.assertEqual(mgr.reap_expired(), [])
+        self.assertTrue(os.path.isdir(exec_dir))
+        self.assertTrue(os.path.isdir(cfg_dir))
+        self.assertFalse(mgr.get_session(exec_sid).get("tombstone"))
+        self.assertFalse(mgr.get_session(cfg_sid).get("tombstone"))
+
+        # Releasing locks resets the idle TTL so the next pass keeps them.
+        mgr.release_execution_lock(exec_sid)
+        mgr.release_config_lock(cfg_sid)
+        self.assertEqual(mgr.reap_expired(), [])
+        self.assertTrue(os.path.isdir(exec_dir))
+        self.assertTrue(os.path.isdir(cfg_dir))
+
+        # Once the idle window passes after release, the reaper prunes them.
+        old_ts = time.time() - 3600
+        mgr.sessions[exec_sid]["last_active_ts"] = old_ts
+        mgr.sessions[cfg_sid]["last_active_ts"] = old_ts
+        self.assertEqual(set(mgr.reap_expired()), {exec_sid, cfg_sid})
+        self.assertFalse(os.path.exists(exec_dir))
+        self.assertFalse(os.path.exists(cfg_dir))
+        self.assertEqual(mgr.sessions, {})
+
+    def test_reap_expired_blocks_lock_acquisition_during_prune(self):
+        mgr = self._new_manager()
+        sid, session_dir = self._make_expired_session(mgr)
+        real_prune = mgr.prune_resource_files
+        observed = {}
+
+        def checked_prune(target_sid):
+            observed["exec"] = mgr.acquire_execution_lock(target_sid)
+            observed["cfg"] = mgr.acquire_config_lock(target_sid)
+            observed["nested_reap"] = mgr.reap_expired()
+            return real_prune(target_sid)
+
+        mgr.prune_resource_files = checked_prune
+        self.assertEqual(mgr.reap_expired(), [sid])
+        self.assertEqual(
+            observed, {"exec": None, "cfg": None, "nested_reap": []}
+        )
+        self.assertFalse(os.path.exists(session_dir))
+        self.assertEqual(mgr.sessions, {})
+
+    def test_reap_expired_keeps_tombstone_and_retries_after_prune_error(self):
+        mgr = self._new_manager()
+        sid, session_dir = self._make_expired_session(mgr)
+        real_prune = mgr.prune_resource_files
+        should_fail = [True]
+
+        def flaky_prune(target_sid):
+            if should_fail[0]:
+                raise OSError("busy")
+            return real_prune(target_sid)
+
+        mgr.prune_resource_files = flaky_prune
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(mgr.reap_expired(), [])
+
+        session = mgr.get_session(sid)
+        self.assertIsNotNone(session)
+        self.assertTrue(session.get("tombstone"))
+        self.assertNotIn("reaping", session)
+        self.assertIsNone(mgr.acquire_execution_lock(sid))
+        self.assertIsNone(mgr.acquire_config_lock(sid))
+
+        should_fail[0] = False
+        self.assertEqual(mgr.reap_expired(), [sid])
+        self.assertFalse(os.path.exists(session_dir))
+        self.assertEqual(mgr.sessions, {})
+
+    def test_reap_expired_force_reaps_stuck_locked_session_after_cap(self):
+        mgr = self._new_manager()
+        self.assertEqual(mgr.max_active_ttl, 28800)
+
+        exec_sid, exec_dir = self._make_expired_session(mgr)
+        cfg_sid, cfg_dir = self._make_expired_session(mgr)
+        self.assertIsNotNone(mgr.acquire_execution_lock(exec_sid))
+        self.assertIsNotNone(mgr.acquire_config_lock(cfg_sid))
+
+        # Still under the 8-hour active cap even if created much earlier.
+        now = time.time()
+        for sid in (exec_sid, cfg_sid):
+            mgr.sessions[sid]["create_ts"] = now - 40000
+            mgr.sessions[sid]["lock_ts"] = now - (mgr.max_active_ttl - 60)
+        self.assertEqual(mgr.reap_expired(), [])
+
+        # Past the 8-hour active cap, both are force-reaped with a warning.
+        for sid in (exec_sid, cfg_sid):
+            mgr.sessions[sid]["lock_ts"] = now - (mgr.max_active_ttl + 1)
+        with self.assertLogs(level="WARNING") as logs:
+            pruned = mgr.reap_expired()
+
+        self.assertEqual(set(pruned), {exec_sid, cfg_sid})
+        self.assertFalse(os.path.exists(exec_dir))
+        self.assertFalse(os.path.exists(cfg_dir))
+        self.assertEqual(mgr.sessions, {})
+        self.assertIn("Force-reaping locked session", "\n".join(logs.output))
+        self.assertFalse(_has_error_log(logs), logs.output)
+
+        # Late release calls after forced cleanup stay safe no-ops.
+        mgr.release_execution_lock(exec_sid)
+        mgr.release_config_lock(cfg_sid)
+        self.assertEqual(mgr.sessions, {})
+
+    def test_reap_expired_retries_force_reaped_session_after_unlock(self):
+        mgr = self._new_manager()
+        # Use an idle TTL larger than max_active_ttl to verify retry ignores TTL.
+        mgr.ttl = mgr.max_active_ttl + 3600
+        exec_sid, exec_dir = self._make_expired_session(mgr)
+        cfg_sid, cfg_dir = self._make_expired_session(mgr)
+        self.assertIsNotNone(mgr.acquire_execution_lock(exec_sid))
+        self.assertIsNotNone(mgr.acquire_config_lock(cfg_sid))
+
+        expired_lock_ts = time.time() - (mgr.max_active_ttl + 1)
+        mgr.sessions[exec_sid]["lock_ts"] = expired_lock_ts
+        mgr.sessions[cfg_sid]["lock_ts"] = expired_lock_ts
+
+        real_prune = mgr.prune_resource_files
+        should_fail = [True]
+
+        def flaky_prune(target_sid):
+            if should_fail[0]:
+                raise OSError("busy")
+            return real_prune(target_sid)
+
+        mgr.prune_resource_files = flaky_prune
+        with self.assertLogs(level="WARNING") as first_logs:
+            self.assertEqual(mgr.reap_expired(), [])
+        self.assertIn(
+            "Force-reaping locked session", "\n".join(first_logs.output)
+        )
+        self.assertFalse(_has_error_log(first_logs), first_logs.output)
+
+        # Unlocking a force-reaped tombstone must not reset last_active_ts.
+        mgr.release_execution_lock(exec_sid)
+        mgr.release_config_lock(cfg_sid)
+        for sid in (exec_sid, cfg_sid):
+            session = mgr.get_session(sid)
+            self.assertTrue(session.get("tombstone"))
+            self.assertTrue(session.get("expired"))
+            self.assertNotIn("reaping", session)
+            self.assertNotIn("last_active_ts", session)
+            self.assertNotIn("lock_ts", session)
+
+        # Next pass retries immediately without repeating the force-reap warn.
+        should_fail[0] = False
+        with self.assertLogs(level="INFO") as retry_logs:
+            pruned = mgr.reap_expired()
+        self.assertEqual(set(pruned), {exec_sid, cfg_sid})
+        self.assertFalse(os.path.exists(exec_dir))
+        self.assertFalse(os.path.exists(cfg_dir))
+        self.assertEqual(mgr.sessions, {})
+        self.assertNotIn(
+            "Force-reaping locked session", "\n".join(retry_logs.output)
+        )
+
+
 class TestOssClientEntropy(unittest.TestCase):
 
     def test_eval_client_uses_secrets_token_hex(self):
@@ -466,6 +654,43 @@ class TestSessionLifecycleLocalhost(_LifecycleServerTestCase):
         # Lock is released once Eval finishes.
         after_cfg = await self._eval_config({"experiment_name": "v3"})
         self.assertEqual(await after_cfg.code(), grpc.StatusCode.OK)
+
+    async def test_reap_expired_skips_active_eval_rpc(self):
+        cfg = await self._eval_config(
+            {"experiment_name": "long-run"},
+            resources=[("model.yaml", b"generator: noop\n")],
+        )
+        self.assertEqual(await cfg.code(), grpc.StatusCode.OK)
+        resource_path = os.path.join(
+            self.tmp_sessions, self.session_id, "model.yaml"
+        )
+        self.assertTrue(os.path.isfile(resource_path))
+
+        mgr = get_SessionManager()
+        orch = _BlockingOrchestrator()
+        with (
+            patch.object(eval_service, "get_orchestrator", return_value=orch),
+            patch.object(eval_service, "_process_results", return_value={}),
+        ):
+            eval_call = self.stub.Eval(
+                _empty_eval_stream(), metadata=self._metadata()
+            )
+            await asyncio.to_thread(orch.started.wait, 5.0)
+            self.assertTrue(orch.started.is_set())
+
+            try:
+                mgr.sessions[self.session_id]["create_ts"] = 0.0
+                mgr.sessions[self.session_id].pop("last_active_ts", None)
+                self.assertNotIn(self.session_id, mgr.reap_expired())
+                self.assertTrue(os.path.isfile(resource_path))
+            finally:
+                orch.release.set()
+
+            self.assertEqual(await eval_call.code(), grpc.StatusCode.OK)
+
+        # Idle TTL resets when Eval releases its lock.
+        self.assertNotIn(self.session_id, mgr.reap_expired())
+        self.assertTrue(os.path.isfile(resource_path))
 
     async def test_active_interact_blocks_concurrent_stream_and_config(self):
         conn = self.stub.Connect(

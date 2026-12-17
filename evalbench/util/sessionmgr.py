@@ -8,6 +8,8 @@ from absl import app
 import uuid
 
 SESSION_RESOURCES_PATH = "/tmp_sessions/"
+DEFAULT_IDLE_TTL = 10800  # 3 hours
+DEFAULT_MAX_ACTIVE_TTL = 28800  # 8 hours
 
 # Session IDs come from client metadata and are used as directory names.
 # Production callers send 25-32 character IDs (32-char hex or UUID).
@@ -158,12 +160,16 @@ class RWLock:
 
 
 class SessionManager:
+    # Class default for tests that build instances via object.__new__.
+    max_active_ttl = DEFAULT_MAX_ACTIVE_TTL
+
     def __init__(
         self,
     ):
         self.running = True
         self.sessions = {}
-        self.ttl = 10800
+        self.ttl = DEFAULT_IDLE_TTL
+        self.max_active_ttl = DEFAULT_MAX_ACTIVE_TTL
         self.lock = RWLock()
         self.load_sessions_from_disk()
         logging.debug("Starting reaper...")
@@ -302,17 +308,21 @@ class SessionManager:
                     f"Session {session_id} is already active."
                 )
             session["active"] = True
+            session["lock_ts"] = time.time()
             return session
         finally:
             self.lock.release_write()
 
     def release_execution_lock(self, session_id):
-        """Clears the active execution flag if the session still exists."""
+        """Clears the active flag and resets idle TTL if the session is live."""
         self.lock.acquire_write()
         try:
             session = self.sessions.get(session_id)
             if session is not None:
                 session["active"] = False
+                session.pop("lock_ts", None)
+                if not session.get("tombstone"):
+                    session["last_active_ts"] = time.time()
         finally:
             self.lock.release_write()
 
@@ -333,17 +343,21 @@ class SessionManager:
                     f"Session {session_id} is currently active."
                 )
             session["configuring"] = True
+            session["lock_ts"] = time.time()
             return session
         finally:
             self.lock.release_write()
 
     def release_config_lock(self, session_id):
-        """Clears the configuration lock if the session still exists."""
+        """Clears the config lock and resets idle TTL if the session is live."""
         self.lock.acquire_write()
         try:
             session = self.sessions.get(session_id)
             if session is not None:
                 session["configuring"] = False
+                session.pop("lock_ts", None)
+                if not session.get("tombstone"):
+                    session["last_active_ts"] = time.time()
         finally:
             self.lock.release_write()
 
@@ -366,33 +380,75 @@ class SessionManager:
         self.running = False
 
     def reap_expired(self):
-        """Prunes every session older than the TTL. Returns the pruned IDs.
+        """Prunes expired idle and stuck locked sessions. Returns pruned IDs.
 
-        A session whose prune fails stays registered, so the next pass
-        retries it. Failures log a warning, not an error: the release gate
-        rolls back on ERROR or a traceback, and a rollback cannot repair
-        the session disk.
+        Idle sessions expire `self.ttl` seconds after their last lock release
+        (or creation if never locked). Locked sessions (`active` or
+        `configuring`) stay alive up to `self.max_active_ttl` seconds from
+        `lock_ts`, then expire with a warning so a stuck RPC cannot hold disk.
+
+        Candidates become `tombstone`, `expired`, and `reaping` under the write
+        lock before disk cleanup, which blocks concurrent RPCs and overlapping
+        reaper passes. If cleanup fails, `reaping` clears so the next pass
+        retries immediately while `tombstone` and `expired` stay set. Failures
+        log a warning, not an error, because the release gate rolls back on
+        ERROR or a traceback.
         """
         now = time.time()
-        self.lock.acquire_read()
+        to_delete = []
+        forced_active = []
+        self.lock.acquire_write()
         try:
-            to_delete = [
-                sid for sid, s in self.sessions.items()
-                if now - s["create_ts"] > self.ttl
-            ]
+            for sid, s in self.sessions.items():
+                if s.get("reaping"):
+                    continue
+                if not s.get("expired"):
+                    if s.get("active") or s.get("configuring"):
+                        lock_ts = s.get("lock_ts", s["create_ts"])
+                        held_for = now - lock_ts
+                        if held_for <= self.max_active_ttl:
+                            continue
+                        forced_active.append((sid, held_for))
+                    else:
+                        last_active = s.get("last_active_ts", s["create_ts"])
+                        if now - last_active <= self.ttl:
+                            continue
+                # Claim under the write lock before running disk I/O.
+                s["tombstone"] = True
+                s["expired"] = True
+                s["reaping"] = True
+                to_delete.append(sid)
         finally:
-            self.lock.release_read()
+            self.lock.release_write()
+
+        for sid, held_for in forced_active:
+            logging.warning(
+                f"Force-reaping locked session {sid} after {held_for:.0f}s "
+                f"(max_active_ttl={self.max_active_ttl}s)."
+            )
 
         pruned = []
         for sid in to_delete:
             logging.info(f"Delete session {sid}.")
+            pruned_ok = False
             try:
                 self.prune_resource_files(sid)
+                pruned_ok = True
             except OSError as e:
                 logging.warning(f"Could not prune session {sid}: {e}")
-                continue
-            self.delete_session(sid)
-            pruned.append(sid)
+            finally:
+                if pruned_ok:
+                    self.delete_session(sid)
+                    pruned.append(sid)
+                else:
+                    self.lock.acquire_write()
+                    try:
+                        session = self.sessions.get(sid)
+                        if session is not None:
+                            # Keep tombstone=True so callers skip partial dirs.
+                            session.pop("reaping", None)
+                    finally:
+                        self.lock.release_write()
         return pruned
 
     def reaper(self):
