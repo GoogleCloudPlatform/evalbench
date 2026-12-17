@@ -51,10 +51,9 @@ async def _empty_agent_stream():
 class _BlockingOrchestrator:
     """Blocks evaluate() until released so tests can send concurrent RPCs."""
 
-    def __init__(self, include_multi_trial=True):
+    def __init__(self):
         self.started = threading.Event()
         self.release = threading.Event()
-        self._include_multi_trial = include_multi_trial
 
     def evaluate(self, dataset):
         self.started.set()
@@ -62,8 +61,13 @@ class _BlockingOrchestrator:
             raise TimeoutError("Test did not release _BlockingOrchestrator")
 
     def process(self):
-        if self._include_multi_trial:
-            return ("job-1", 0.1, None, None, None)
+        return ("job-1", 0.1, None, None, None)
+
+
+class _BlockingInteractOrchestrator(_BlockingOrchestrator):
+    """Matches the 4-tuple process() contract expected by Interact()."""
+
+    def process(self):
         return ("job-1", 0.1, None, None)
 
 
@@ -405,7 +409,7 @@ class TestSessionLifecycleLocalhost(_LifecycleServerTestCase):
         cfg = await self._eval_config({"experiment_name": "v1"})
         self.assertEqual(await cfg.code(), grpc.StatusCode.OK)
 
-        orch = _BlockingOrchestrator(include_multi_trial=True)
+        orch = _BlockingOrchestrator()
         with (
             patch.object(eval_service, "get_orchestrator", return_value=orch),
             patch.object(eval_service, "_process_results", return_value={}),
@@ -477,7 +481,7 @@ class TestSessionLifecycleLocalhost(_LifecycleServerTestCase):
         )
         self.assertEqual(await cfg.code(), grpc.StatusCode.OK)
 
-        orch = _BlockingOrchestrator(include_multi_trial=False)
+        orch = _BlockingInteractOrchestrator()
         with (
             patch.object(
                 eval_service, "_load_client_dataset", return_value={}
@@ -530,7 +534,7 @@ class TestSessionLifecycleLocalhost(_LifecycleServerTestCase):
         )
         self.assertEqual(await cfg.code(), grpc.StatusCode.OK)
 
-        orch = _BlockingOrchestrator(include_multi_trial=True)
+        orch = _BlockingOrchestrator()
         with (
             patch.object(
                 eval_service, "_load_client_dataset", return_value={}
