@@ -38,7 +38,11 @@ from util.config import get_script_timeout
 from util import callerauth
 from util import class_loader
 from util import get_SessionManager
-from util.scriptrunner import run_script, TIMEOUT_RETURN_CODE
+from util.scriptrunner import (
+    run_script,
+    server_script_env_names,
+    TIMEOUT_RETURN_CODE,
+)
 import sys
 from util.sessionmgr import (
     SESSION_RESOURCES_PATH,
@@ -150,7 +154,8 @@ async def _run_script_off_loop(
     ctx = contextvars.copy_context()
     return await pool.run(ctx.run, functools.partial(
         run_script, script_path, session_dir, label,
-        timeout_seconds=timeout_seconds))
+        timeout_seconds=timeout_seconds,
+        allowed_env_names=server_script_env_names()))
 
 
 class ReportingError(RuntimeError):
@@ -500,8 +505,12 @@ def _run_tear_down_script(
         logging.info(
             f"Eval: Executing tear_down_script '{resolved_script}'")
         run_script(
-            resolved_script, session_dir, "teardown",
-            timeout_seconds=timeout_seconds)
+            resolved_script,
+            session_dir,
+            "teardown",
+            timeout_seconds=timeout_seconds,
+            allowed_env_names=server_script_env_names(),
+        )
     else:
         logging.error(
             f"Eval: Cannot run tear_down_script, file not found at '{resolved_script}'")

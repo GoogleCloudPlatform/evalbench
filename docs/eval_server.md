@@ -51,6 +51,14 @@ In server mode (both ALTS and `--localhost`), upload setup and teardown scripts 
 
 `evalbench/client/eval_client.py` does not upload `EvalConfig` resources yet. Configs that set `set_up_script` or `tear_down_script` fail with `INVALID_ARGUMENT` when sent with `eval_client.py`.
 
+## Script environment variables
+
+In server mode, `set_up_script` and `tear_down_script` do not inherit the full server environment. The server forwards only a base allowlist (`PATH`, `HOME`, `VIRTUAL_ENV`, `PYTHONPATH`, `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION`, `CLOUDSDK_CONFIG`, `GCLOUD_CONFIG`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `UV_CACHE_DIR`, `TMPDIR`, `LANG`, `LC_ALL`, and standard HTTP proxy variables).
+
+This allowlist helps stop accidental leaks, such as `env` or `set -x` output in logs. It does not isolate untrusted scripts. Scripts run under the same UID and PID namespace as the server, so a script can still read `/proc/$PPID/environ` or `/proc/1/environ`.
+
+To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_ENV_VARS` to a comma-separated list of variable names. Credential and script-specific variables stay opt-in. If your scripts rely on omitted variables such as `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, or `EVAL_DATAFORM_SETUP_ENV_FILES_DIR`, add them to `EVALBENCH_SCRIPT_ENV_VARS`. Local CLI runs (`evalbench.py`) keep their full environment unchanged.
+
 ## Local server
 
 A server started with `--localhost` does not use ALTS and checks no caller. Setup and teardown scripts stay enabled only when the client uploads them as `EvalConfig` resources. Server-local relative script paths fail with `INVALID_ARGUMENT`, and `evalbench/client/eval_client.py` cannot upload scripts yet. By default, it accepts connections from the same machine only.

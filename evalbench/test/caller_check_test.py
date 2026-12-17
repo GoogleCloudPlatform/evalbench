@@ -599,10 +599,12 @@ class TestScriptAllowlistEnforce(_ScriptServerTestCase):
             [
                 mock_call(
                     expected_setup, session_dir, "setup",
-                    timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS),
+                    timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+                    allowed_env_names=eval_service.server_script_env_names()),
                 mock_call(
                     expected_teardown, session_dir, "teardown",
-                    timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS),
+                    timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+                    allowed_env_names=eval_service.server_script_env_names()),
             ],
         )
 
@@ -689,6 +691,7 @@ class TestScriptAllowlistLogEmpty(_ScriptServerTestCase):
             os.path.join(self.tmp_sessions, self.session_id),
             "teardown",
             timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+            allowed_env_names=eval_service.server_script_env_names(),
         )
 
 
@@ -735,6 +738,7 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
             os.path.join(self.tmp_sessions, self.session_id),
             "setup",
             timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+            allowed_env_names=eval_service.server_script_env_names(),
         )
 
     async def test_approved_script_caller_emits_no_warning(self):
@@ -768,6 +772,7 @@ class TestScriptAllowlistLog(_ScriptServerTestCase):
             os.path.join(self.tmp_sessions, self.session_id),
             "setup",
             timeout_seconds=eval_service.DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+            allowed_env_names=eval_service.server_script_env_names(),
         )
 
 
