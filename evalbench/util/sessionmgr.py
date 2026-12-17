@@ -160,6 +160,7 @@ class RWLock:
 
 
 class SessionManager:
+    # Class default for tests that build instances via object.__new__.
     max_active_ttl = DEFAULT_MAX_ACTIVE_TTL
 
     def __init__(
@@ -377,20 +378,18 @@ class SessionManager:
         self.running = False
 
     def reap_expired(self):
-        """Prunes expired idle sessions and stuck locked sessions.
+        """Prunes expired idle and stuck locked sessions. Returns pruned IDs.
 
         Idle sessions expire `self.ttl` seconds after their last lock release
-        (or creation if never locked). Sessions that hold an execution or
-        configuration lock stay alive up to `self.max_active_ttl` seconds from
-        lock acquisition, then are force-reaped with a warning so a stuck RPC
-        cannot pin disk indefinitely. Expired candidates are marked as
-        tombstones under the write lock before disk cleanup so a concurrent RPC
-        cannot acquire a session during deletion.
+        (or creation if never locked). Locked sessions (`active` or
+        `configuring`) stay alive up to `self.max_active_ttl` seconds from
+        `lock_ts`, then expire with a warning so a stuck RPC cannot hold disk.
 
-        A session whose prune fails stays registered as a tombstone, so the
-        next pass retries it without letting callers reuse a partial directory.
-        Failures log a warning, not an error: the release gate rolls back on
-        ERROR or a traceback, and a rollback cannot repair the session disk.
+        Candidates become `tombstone` and `reaping` under the write lock before
+        disk cleanup, which blocks concurrent RPCs and overlapping reaper
+        passes. If cleanup fails, `reaping` clears so the next pass retries
+        while `tombstone` stays set. Failures log a warning, not an error,
+        because the release gate rolls back on ERROR or a traceback.
         """
         now = time.time()
         to_delete = []
@@ -410,6 +409,7 @@ class SessionManager:
                     last_active = s.get("last_active_ts", s["create_ts"])
                     if now - last_active <= self.ttl:
                         continue
+                # Claim under the write lock before running disk I/O.
                 s["tombstone"] = True
                 s["reaping"] = True
                 to_delete.append(sid)
@@ -440,6 +440,7 @@ class SessionManager:
                     try:
                         session = self.sessions.get(sid)
                         if session is not None:
+                            # Keep tombstone=True so callers skip partial dirs.
                             session.pop("reaping", None)
                     finally:
                         self.lock.release_write()
