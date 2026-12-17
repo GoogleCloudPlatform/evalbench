@@ -33,10 +33,14 @@ class _FakeCache:
 def _make_stub_sql_db(db_class, db_type):
     db = db_class.__new__(db_class)
     db.db_type = db_type
-    db.db_path = "project:region:instance"
+    db.db_path = (
+        tempfile.gettempdir() if db_type == "sqlite" else "project:region:instance"
+    )
     db.db_name = "eval_db"
     db.username = "eval_user"
     db.project_id = "demo-proj"
+    if db_type == "sqlite":
+        db.extension = ".db"
     db.cache_client = _FakeCache()
     db.observed_rollbacks = []
 
