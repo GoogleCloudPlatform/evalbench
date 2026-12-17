@@ -4,6 +4,19 @@ from typing import Any, Tuple
 from scorers import comparator
 
 
+def resolve_named_scorer_name(
+    name: str, base_name: str, target_type: str | None = None
+) -> str:
+    """Preserve the base scorer's type or numeric suffix."""
+    if target_type and base_name.startswith(target_type):
+        suffix = base_name[len(target_type):]
+        return f"{name}{suffix}"
+    if "_" in base_name and base_name.rsplit("_", 1)[1].isdigit():
+        suffix = f"_{base_name.rsplit('_', 1)[1]}"
+        return f"{name}{suffix}"
+    return name
+
+
 class NamedScorer(comparator.Comparator):
     """Wraps an underlying base comparator with a custom metric name."""
 
@@ -18,14 +31,7 @@ class NamedScorer(comparator.Comparator):
         self.target_type = target_type
 
         base_name = getattr(base_scorer, "name", "")
-        if target_type and base_name.startswith(target_type):
-            suffix = base_name[len(target_type):]
-            self.name = f"{name}{suffix}"
-        elif "_" in base_name and base_name.rsplit("_", 1)[1].isdigit():
-            suffix = f"_{base_name.rsplit('_', 1)[1]}"
-            self.name = f"{name}{suffix}"
-        else:
-            self.name = name
+        self.name = resolve_named_scorer_name(name, base_name, target_type)
 
     def compare(
         self,

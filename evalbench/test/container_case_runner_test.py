@@ -172,10 +172,23 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(payload["agent_results"], [])
 
     def test_a_case_that_produces_no_row_is_reported_as_failed(self):
-        # The evaluator swallows an exception raised while running the
-        # scenario and returns no row. Exiting 0 with no error made the case
-        # count as a success and vanish from the run. Use a pod-local scorer
-        # (`skills_best_practices` without `skills_dir`) so it runs in-pod.
+        # A missing starting prompt raises during scenario execution,
+        # before an execution record can be produced.
+        case_dir = self._case_dir(
+            {"id": "cuj_01", "max_turns": 1})
+        proc = self._run(case_dir)
+
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNotNone(payload, proc.stderr)
+        self.assertEqual(payload["agent_results"], [])
+        self.assertEqual(payload["scoring_results"], [])
+        self.assertIn("produced no result row", payload["error"])
+        self.assertIn("starting_prompt", payload["error"])
+        self.assertEqual(proc.returncode, 1)
+
+    def test_scorer_failure_preserves_execution_evidence(self):
+        # A scorer-construction failure must not discard a completed
+        # execution or represent it as a valid scoring verdict.
         config = dict(self.config, scorers={"skills_best_practices": {}})
         case_dir = self._case_dir(
             {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
@@ -184,11 +197,57 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
 
         payload = extract_result_payload(proc.stdout)
         self.assertIsNotNone(payload, proc.stderr)
-        self.assertEqual(payload["agent_results"], [])
-        self.assertIn("produced no result row", payload["error"])
-        # The cause the evaluator logged travels with it.
-        self.assertIn("model_config is required", payload["error"])
-        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(payload["error"])
+
+        self.assertEqual(len(payload["agent_results"]), 1)
+        execution = payload["agent_results"][0]
+        self.assertEqual(execution["eval_id"], "cuj_01")
+        self.assertEqual(execution["returncode"], 0)
+        self.assertIsNone(execution["generated_error"])
+
+        self.assertEqual(len(payload["scoring_results"]), 1)
+        row = payload["scoring_results"][0]
+        self.assertEqual(row["id"], "cuj_01")
+        self.assertEqual(row["comparator"], "skills_best_practices")
+        self.assertEqual(row["score"], 0)
+        self.assertIn("model_config is required", row["comparison_error"])
+        self.assertIsNone(row["generated_error"])
+
+    def test_scorer_failure_preserves_independent_score(self):
+        config = dict(self.config, scorers={
+            "broken_skills": {
+                "type": "skills_best_practices",
+            },
+            "skills_best_practices": {
+                "model_config": self.user_model,
+            },
+        })
+        case_dir = self._case_dir(
+            {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
+            config=config)
+        proc = self._run(case_dir)
+
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNotNone(payload, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(payload["error"])
+        self.assertEqual(len(payload["agent_results"]), 1)
+        self.assertEqual(len(payload["scoring_results"]), 2)
+
+        rows = {
+            row["comparator"]: row
+            for row in payload["scoring_results"]
+        }
+        self.assertEqual(set(rows), {"broken_skills", "skills_best_practices"})
+        self.assertEqual(rows["broken_skills"]["score"], 0)
+        self.assertIn(
+            "model_config is required",
+            rows["broken_skills"]["comparison_error"])
+        self.assertIsNone(rows["skills_best_practices"]["comparison_error"])
+        self.assertEqual(rows["skills_best_practices"]["score"], 100)
+        self.assertIsNone(rows["broken_skills"]["generated_error"])
+        self.assertIsNone(rows["skills_best_practices"]["generated_error"])
 
     def test_creates_the_scenario_work_dir(self):
         work_dir = os.path.join(self.tmp, "work", "cuj")
