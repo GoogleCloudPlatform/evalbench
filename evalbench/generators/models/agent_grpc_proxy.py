@@ -52,9 +52,16 @@ class CLICommand:
 class AgentGrpcProxyGenerator(AgentCliGenerator):
     """Generator proxying multi-turn agent execution across gRPC stream."""
 
-    def __init__(self, querygenerator_config: dict[str, Any]):
+    def __init__(
+        self,
+        querygenerator_config: dict[str, Any],
+        session_id: str | None = None,
+    ):
         super().__init__(querygenerator_config)
         self.name = "agent_grpc_proxy"
+        # Server code gives the session ID. A client can upload the model
+        # config, so a "session_id" key in the config has no effect.
+        self.session_id = session_id
         self.env = querygenerator_config.get("env") or {}
         self.timeout_seconds = float(
             querygenerator_config.get("timeout_seconds", 300.0)
@@ -165,32 +172,28 @@ class AgentGrpcProxyGenerator(AgentCliGenerator):
         cli_cmd: CLICommand,
         timeout_seconds: float | None = None,
     ) -> subprocess.CompletedProcess:
-        session_id = cli_cmd.session_id or rpc_id_var.get()
+        session_id = self.session_id or rpc_id_var.get(None)
         effective_timeout = (
             timeout_seconds
             if timeout_seconds is not None
             else self.timeout_seconds
         )
 
-        if session_id not in AGENT_GRPC_PROXY_QUEUES:
-            ctx_id = rpc_id_var.get()
-            if ctx_id in AGENT_GRPC_PROXY_QUEUES:
-                session_id = ctx_id
-            else:
-                logger.error(
-                    "AgentGrpcProxy: session_id %s not in "
-                    "AGENT_GRPC_PROXY_QUEUES (keys: %s)",
-                    session_id,
-                    list(AGENT_GRPC_PROXY_QUEUES.keys()),
-                )
-                return subprocess.CompletedProcess(
-                    args=["agent_grpc_proxy"],
-                    returncode=1,
-                    stdout="",
-                    stderr=f"Session {session_id} not connected to stream",
-                )
+        queues = AGENT_GRPC_PROXY_QUEUES.get(session_id) if session_id else None
+        if queues is None:
+            logger.error(
+                "AgentGrpcProxy: session_id %r is not active in "
+                "AGENT_GRPC_PROXY_QUEUES",
+                session_id,
+            )
+            return subprocess.CompletedProcess(
+                args=["agent_grpc_proxy"],
+                returncode=1,
+                stdout="",
+                stderr=f"Session {session_id} not connected to stream",
+            )
 
-        inboxes, out_queue = AGENT_GRPC_PROXY_QUEUES[session_id]
+        inboxes, out_queue = queues
 
         turn_idx = self.turn_counter.get(session_id, 0) + 1
         self.turn_counter[session_id] = turn_idx

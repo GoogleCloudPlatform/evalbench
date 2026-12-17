@@ -148,7 +148,7 @@ scorers:
   regexp_matcher:
     regexp_string_list: ["^SELECT"]
   llmrater:
-    model_config: datasets/bat/model_configs/gemini_1.5-pro-002_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
 ```
 
 **See the [scorer reference](/docs/scorers.md) for the full catalog and every configuration option.** The scorers most relevant to NL2SQL runs are:
@@ -209,7 +209,7 @@ dialect: mysql
 ############################################################
 ### Prompt and Generation Modules
 ############################################################
-model_config: datasets/bat/model_configs/gemini_2.0_pro_model.yaml
+model_config: datasets/model_configs/gemini_4_neon_model.yaml
 prompt_generator: 'SQLGenBasePromptGenerator'
 
 ############################################################
@@ -225,7 +225,7 @@ scorers:
   returned_sql: null
   regexp_matcher: null
   llmrater:
-    model_config: datasets/bat/model_configs/gemini_1.5-pro-002_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   recall_match: null
   set_match: null
 

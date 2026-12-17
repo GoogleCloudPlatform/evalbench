@@ -41,3 +41,10 @@ class AlloyDBOmni(PGDB):
         self.engine = sqlalchemy.create_engine(
             "postgresql+pg8000://", **get_engine_args_alloydb()
         )
+
+    def _cache_scope(self) -> tuple[str, ...]:
+        return (
+            *super()._cache_scope(),
+            str(getattr(self, "host", "")),
+            str(getattr(self, "port", "")),
+        )
