@@ -316,7 +316,7 @@ class GeminiCliGenerator(AgentCliGenerator):
 
     @staticmethod
     def _validate_skill_tree(skill_root: str) -> None:
-        """Ensures symlinks inside a skill directory do not escape `skill_root`."""
+        """Ensures symlinks inside a skill directory target regular files inside `skill_root`."""
         real_root = os.path.realpath(skill_root)
         for dirpath, dirnames, filenames in os.walk(real_root, followlinks=False):
             for entry in (*dirnames, *filenames):
@@ -325,9 +325,9 @@ class GeminiCliGenerator(AgentCliGenerator):
                     continue
                 rel_path = os.path.relpath(entry_path, real_root)
                 target_path = contained_path(real_root, rel_path)
-                if os.path.isdir(target_path):
+                if not os.path.isfile(target_path):
                     raise ValueError(
-                        f"Skill directory contains symlinked directory: {rel_path!r}"
+                        f"Skill directory contains non-file symlink target: {rel_path!r}"
                     )
 
     def _setup_skills(self, skills: list):
@@ -362,10 +362,10 @@ class GeminiCliGenerator(AgentCliGenerator):
 
                 logging.info(f"Syncing skill: {skill_name}")
                 if os.path.exists(fake_skill_path):
-                    if os.path.isfile(fake_skill_path):
-                        os.unlink(fake_skill_path)
-                    else:
+                    if os.path.isdir(fake_skill_path):
                         shutil.rmtree(fake_skill_path)
+                    else:
+                        os.unlink(fake_skill_path)
                 try:
                     shutil.copytree(real_skill_path, fake_skill_path)
                 except Exception as e:

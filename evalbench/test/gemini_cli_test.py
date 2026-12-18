@@ -674,7 +674,7 @@ def test_setup_skills_rejects_symlinked_sandbox_directories(tmp_path, monkeypatc
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
 @pytest.mark.parametrize("link_kind", [
     "outside_file", "outside_dir", "dangling_outside",
-    "internal_dir", "parent_loop", "self_loop",
+    "dangling_internal", "internal_dir", "parent_loop", "self_loop",
 ])
 def test_setup_skills_rejects_unsafe_inner_symlinks(tmp_path, monkeypatch, link_kind):
     outside_dir = tmp_path / "outside_dir"
@@ -688,10 +688,16 @@ def test_setup_skills_rejects_unsafe_inner_symlinks(tmp_path, monkeypatch, link_
     sub_dir.mkdir(parents=True)
     (real_skill / "SKILL.md").write_text("# Skill")
 
+    existing_dest = fake_skills_dir / "my-skill"
+    existing_dest.mkdir(parents=True)
+    existing_marker = existing_dest / "keep.txt"
+    existing_marker.write_text("existing")
+
     links = {
         "outside_file": (outside_file, real_skill / "escape.txt"),
         "outside_dir": (outside_dir, real_skill / "escape_dir"),
         "dangling_outside": (outside_dir / "missing.txt", real_skill / "dangling.txt"),
+        "dangling_internal": ("missing.txt", real_skill / "dangling_internal.txt"),
         "internal_dir": ("sub", real_skill / "sub_alias"),
         "parent_loop": ("..", sub_dir / "loop"),
         "self_loop": (".", sub_dir / "loop"),
@@ -702,7 +708,35 @@ def test_setup_skills_rejects_unsafe_inner_symlinks(tmp_path, monkeypatch, link_
     with pytest.raises(ValueError):
         generator._setup_skills(["my-skill"])
 
-    assert not (fake_skills_dir / "my-skill").exists()
+    assert existing_marker.read_text() == "existing"
+
+
+@pytest.mark.skipif(
+    not (hasattr(os, "symlink") and hasattr(os, "mkfifo")),
+    reason="symlinks or FIFOs not supported",
+)
+def test_setup_skills_handles_fifo_in_source_symlink_and_destination(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+
+    # Non-directory special file at destination is unlinked and replaced.
+    dest = fake_skills_dir / "my-skill"
+    os.mkfifo(dest)
+    generator._setup_skills(["my-skill"])
+    assert dest.is_dir()
+    assert (dest / "SKILL.md").read_text() == "# Skill"
+
+    # Symlink to a FIFO inside the source skill is rejected before touching dest.
+    fifo_target = real_skill / "pipe"
+    os.mkfifo(fifo_target)
+    os.symlink("pipe", real_skill / "pipe_link")
+    with pytest.raises(ValueError, match="non-file symlink target"):
+        generator._setup_skills(["my-skill"])
+    assert (dest / "SKILL.md").read_text() == "# Skill"
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
