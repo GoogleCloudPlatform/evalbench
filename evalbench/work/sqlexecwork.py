@@ -5,9 +5,57 @@ from databases import DB
 from work import Work
 from util.sanitizer import sanitize_sql
 from queue import Queue
+import json
 import logging
 import sqlparse
 import traceback
+import datetime
+from decimal import Decimal
+
+
+def _align_tool_result_types(
+    generated_rows: Any, golden_rows: Any
+) -> list[dict[str, Any]]:
+    """Aligns JSON-deserialized MCP tool row types with Python DB driver types (e.g. Decimal, date)."""
+    if not isinstance(generated_rows, list):
+        return []
+    if not isinstance(golden_rows, list) or not golden_rows:
+        return generated_rows
+    sample_golden = golden_rows[0]
+    if not isinstance(sample_golden, dict):
+        return generated_rows
+
+    aligned: list[dict[str, Any]] = []
+    for row in generated_rows:
+        if not isinstance(row, dict):
+            aligned.append(row)
+            continue
+        new_row = dict(row)
+        for col, val in list(new_row.items()):
+            if val is None or col not in sample_golden:
+                continue
+            g_val = sample_golden[col]
+            if isinstance(g_val, Decimal) and not isinstance(val, Decimal):
+                try:
+                    new_row[col] = Decimal(str(val))
+                except Exception:
+                    pass
+            elif isinstance(g_val, float) and isinstance(val, (int, str, Decimal)):
+                try:
+                    new_row[col] = float(val)
+                except Exception:
+                    pass
+            elif (
+                isinstance(g_val, datetime.date)
+                and not isinstance(g_val, datetime.datetime)
+                and isinstance(val, str)
+            ):
+                try:
+                    new_row[col] = datetime.date.fromisoformat(val[:10])
+                except Exception:
+                    pass
+        aligned.append(new_row)
+    return aligned
 
 
 def validate_and_normalize_execution_result(
@@ -95,8 +143,29 @@ class SQLExecWork(Work):
                     is_golden=True,
                 )
             )
+        elif self.eval_result.get("golden_result") is not None:
+            golden_result = self.eval_result.get("golden_result")
+        elif isinstance(self.eval_result.get("other"), dict) and "golden_result" in self.eval_result["other"]:
+            raw_gr = self.eval_result["other"]["golden_result"]
+            golden_result = json.loads(raw_gr) if isinstance(raw_gr, str) else raw_gr
 
-        if (
+        if self.eval_result.get("tool_result_precomputed"):
+            generated_error = self.eval_result.get("generated_error")
+            generated_eval_result = self.eval_result.get("eval_results")
+            raw_gen_res = self.eval_result.get("generated_result")
+            if generated_error is None:
+                generated_result = _align_tool_result_types(
+                    validate_and_normalize_execution_result(
+                        raw_gen_res, "mcp_tool"
+                    ),
+                    golden_result,
+                )
+            else:
+                generated_result = []
+            self.eval_result["sanitized_sql"] = self.eval_result.get(
+                "generated_sql"
+            )
+        elif (
             self.eval_result["sql_generator_error"] is None
             and self.eval_result.get("generated_sql")
         ):

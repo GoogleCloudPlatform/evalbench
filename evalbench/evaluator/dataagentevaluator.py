@@ -1,3 +1,4 @@
+import os
 import traceback
 from typing import Any, List
 import datetime
@@ -55,8 +56,12 @@ class DataAgentEvaluator:
         eval_outputs: List[Any] = []
         scoring_results: List[Any] = []
 
-        self.vuser = dataagentvirtualuser.DataAgentVUser(
-            self.config, global_models, core_db
+        self.vuser = (
+            dataagentvirtualuser.DataAgentVUser(
+                self.config, global_models, core_db
+            )
+            if self.config.get("vuser_model_config")
+            else None
         )
         self.promptrunner = mprunner.MPRunner(self.promptgen_runners)
         self.genrunner = mprunner.MPRunner(self.sqlgen_runners)
@@ -107,6 +112,7 @@ class DataAgentEvaluator:
         return eval_outputs, scoring_results
 
     def trace_conversation(self, eval_output, instance_id):
+        os.makedirs("results", exist_ok=True)
         with open(f"results/conversations_{instance_id}.txt", "a") as f:
             f.write(json.dumps(eval_output, indent=4, default=str))
 

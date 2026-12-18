@@ -65,6 +65,64 @@ Provide your response in the following format:
 <Tag 2>: <One-line explanation of the specific error>
 """
 
+
+TOOL_ERROR_CATEGORIZATION_PROMPT = """
+You are an expert AI Data Agent evaluator. In this evaluation, the agent does NOT generate raw SQL; instead, it invokes MCP tools. Your task is to analyze the agent's "MCP Tool Call Trajectory" and its returned "Generated Tool Result" (or error) against the "Golden SQL" and "Golden Result" (ground truth) for a user's natural language question.
+
+### Input Data
+**NL Prompt:** {nl_prompt}
+**Golden SQL (Ground Truth):** {golden_sql}
+**Golden Result:** {golden_execution_result}
+**Agent MCP Tool Call Trajectory (No SQL Generated):** {generated_sql}
+**Generated Tool Result:** {generated_execution_result}
+**Tool Execution Error (if any):** {generated_error}
+
+### Task
+Compare the Golden Result and the Agent's MCP Tool Call Trajectory / Generated Tool Result to identify why the agent's tool call produced a different result or failed.
+
+### Error Taxonomy
+Categorize the failure using ONLY the following tags:
+
+1. [ValueLinkingError] - Wrong parameter value, code, or ID was passed to a tool (e.g., a natural-language phrase instead of the value stored in the database, or the wrong ID).
+2. [AmbiguityError] - An ambiguous entity or value was not clarified, or the wrong interpretation was chosen.
+3. [EntityError] - Wrong MCP tool was selected for the user's question.
+4. [FilterError] - Correct tool was called, but with missing or wrong filter arguments.
+5. [OrderingError] - Sorting order or limit did not match the question's requirements.
+6. [InstructionError] - Failed to follow specific constraints in the prompt.
+7. [IntentError] - Misinterpreted the user's fundamental request.
+8. [DataTypesError] - Incorrect parameter data type passed to the tool (e.g., string instead of integer ID).
+9. [CountingError] - Aggregation or summary mismatch.
+10. [OtherError] - Any other error not covered by the above categories.
+
+### Output Format
+Provide your response in the following format:
+
+**Reasoning:**
+<Analyze the agent's tool calls, parameter values, and why the returned result differed from the Golden Result>
+
+**Tags & Explanations:**
+<Tag 1>: <One-line explanation of the specific error>
+"""
+
+TOOL_LOGIC_COMPARISON_PROMPT = """
+We are trying to answer this question by invoking MCP tools against a database:
+
+QUESTION: {nl_prompt}
+
+Golden SQL (Ground Truth):
+{golden_sql}
+
+Agent MCP Tool Call Trajectory (No SQL Generated):
+{generated_sql}
+
+Both the Golden SQL and the Agent's MCP tool call returned empty datasets. Evaluate whether the Agent's MCP tool selection and tool arguments are logically equivalent to the Golden SQL for answering the question.
+
+FINAL QUESTION: Is the Agent's MCP tool call logically equivalent to the Golden SQL?
+FINAL ANSWER: Choose ONLY ONE
+- EQUIVALENT -- The Agent called the appropriate MCP tool with arguments matching the Golden SQL's intent.
+- NOT_EQUIVALENT -- The Agent called the wrong tool, passed wrong parameter values, or failed to call a query tool.
+"""
+
 SQL_LOGIC_COMPARISON_PROMPT = """
 We are trying to answer this question by querying a database:
 
@@ -282,7 +340,37 @@ class LLMRater(comparator.Comparator):
                 )
             else:
                 return 0, "Golden query failed to execute."
+        is_mcp_tool_eval = isinstance(generated_query, str) and (
+            generated_query.startswith("[MCP Tool Calls]")
+            or not golden_query
+        )
         if generated_error:
+            base_err_msg = f"Generated query failed to execute: {generated_error}"
+            if is_mcp_tool_eval:
+                err_prompt = TOOL_ERROR_CATEGORIZATION_PROMPT.format(
+                    nl_prompt=nl_prompt,
+                    golden_sql=golden_query or "N/A (judged on tool output)",
+                    golden_execution_result=self.take_n_uniques(
+                        golden_execution_result, 50
+                    ),
+                    generated_sql=generated_query,
+                    generated_execution_result=generated_execution_result,
+                    generated_error=generated_error,
+                )
+                try:
+                    err_analysis = (
+                        with_cache_execute(
+                            err_prompt,
+                            self.model_config,
+                            self._inference_without_caching,
+                            self.cache_client,
+                        )
+                        if self.cache_client
+                        else self._inference_without_caching(err_prompt)
+                    )
+                    return 0, f"{base_err_msg}\nError analysis:\n\n{err_analysis}"
+                except Exception as e:
+                    logging.warning("LLMRater error analysis failed: %s", e)
             return 0, "Generated query failed to execute."
 
         only_first_n = 50
@@ -295,11 +383,18 @@ class LLMRater(comparator.Comparator):
         )
 
         if is_empty_results:
-            prompt = SQL_LOGIC_COMPARISON_PROMPT.format(
-                nl_prompt=nl_prompt,
-                golden_sql=golden_query,
-                generated_sql=generated_query,
-            )
+            if is_mcp_tool_eval:
+                prompt = TOOL_LOGIC_COMPARISON_PROMPT.format(
+                    nl_prompt=nl_prompt,
+                    golden_sql=golden_query or "N/A",
+                    generated_sql=generated_query,
+                )
+            else:
+                prompt = SQL_LOGIC_COMPARISON_PROMPT.format(
+                    nl_prompt=nl_prompt,
+                    golden_sql=golden_query,
+                    generated_sql=generated_query,
+                )
         else:
             prompt = DATA_COMPARISON_PROMPT.format(
                 nl_prompt=nl_prompt,
@@ -333,13 +428,23 @@ class LLMRater(comparator.Comparator):
             )
 
         if score == 0:
-            prompt = ERROR_CATEGORIZATION_PROMPT.format(
-                nl_prompt=nl_prompt,
-                golden_sql=golden_query,
-                golden_execution_result=golden_execution_result,
-                generated_sql=generated_query,
-                generated_execution_result=generated_execution_result,
-            )
+            if is_mcp_tool_eval:
+                prompt = TOOL_ERROR_CATEGORIZATION_PROMPT.format(
+                    nl_prompt=nl_prompt,
+                    golden_sql=golden_query or "N/A (judged on tool output)",
+                    golden_execution_result=golden_execution_result,
+                    generated_sql=generated_query,
+                    generated_execution_result=generated_execution_result,
+                    generated_error=generated_error or "None",
+                )
+            else:
+                prompt = ERROR_CATEGORIZATION_PROMPT.format(
+                    nl_prompt=nl_prompt,
+                    golden_sql=golden_query,
+                    golden_execution_result=golden_execution_result,
+                    generated_sql=generated_query,
+                    generated_execution_result=generated_execution_result,
+                )
             if self.cache_client:
                 error_categorization_response = with_cache_execute(
                     prompt,

@@ -17,6 +17,8 @@ logging.getLogger().setLevel(logging.INFO)
 
 
 def load_yaml_config(yaml_file):
+    if isinstance(yaml_file, dict):
+        return dict(yaml_file)
     current_directory = os.getcwd()
     config = parse_config(os.path.join(current_directory, yaml_file))
     return config

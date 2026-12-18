@@ -15,6 +15,7 @@ from .agy_cli import AgyCliGenerator
 from .mcp_tools import McpToolsGenerator
 from .noop_agent import NoopAgentGenerator
 from .agent_runtime import AgentRuntimeGenerator
+from .adk_data_agent import ADKDataAgentGenerator
 from util.class_loader import load_custom_class
 from util.config import load_yaml_config
 
@@ -40,10 +41,15 @@ def get_generator(global_models, model_config_path: str, db: DB = None):
     classes do not need to inherit from QueryGenerator, but must implement
     the duck-typed interface expected by EvalBench (notably generate).
     """
+    cache_key = (
+        str(sorted(model_config_path.items()))
+        if isinstance(model_config_path, dict)
+        else model_config_path
+    )
     with global_models.get("lock"):
         global_model_configs = global_models.get("registered_models")
-        if model_config_path in global_model_configs:
-            return global_model_configs[model_config_path]
+        if cache_key in global_model_configs:
+            return global_model_configs[cache_key]
 
         config = load_yaml_config(model_config_path)
         # Create a new model_config
@@ -64,6 +70,7 @@ def get_generator(global_models, model_config_path: str, db: DB = None):
             "mcp_tools": lambda: McpToolsGenerator(config),
             "noop_agent": lambda: NoopAgentGenerator(config),
             "agent_runtime": lambda: AgentRuntimeGenerator(config),
+            "adk_data_agent": lambda: ADKDataAgentGenerator(config, db),
         }
         generator = config.get("generator")
         generator_class = config.get("generator_class")
@@ -85,5 +92,5 @@ def get_generator(global_models, model_config_path: str, db: DB = None):
         else:
             model = generators[generator]()
 
-        global_model_configs[model_config_path] = model
+        global_model_configs[cache_key] = model
     return model

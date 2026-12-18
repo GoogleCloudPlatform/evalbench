@@ -12,6 +12,7 @@ Reference documentation for [EvalBench](/README.md). Start with the [main README
 | [Codex CLI](/docs/codex_cli_agent_testing.md) | Setup and configuration for evaluating Codex CLI. |
 | [Antigravity CLI](/docs/agy_cli_agent_testing.md) | Setup and configuration for evaluating the Antigravity (agy) CLI. |
 | [Data agent spec](/docs/dataagent_spec.md) | ADKDataAgent support — multi-turn database agents with clarification turns. |
+| [ADK data agent (MCP tools)](/docs/adk_data_agent_testing.md) | `adk_data_agent` generator: evaluate a Google ADK agent that answers NL2SQL questions through MCP tools such as MCP Toolbox, with Gemini or Claude. |
 
 ## NL2SQL evaluations
 

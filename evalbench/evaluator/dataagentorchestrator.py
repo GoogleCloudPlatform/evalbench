@@ -152,6 +152,8 @@ class DataAgentOrchestrator(Orchestrator):
         model_generator = models.get_generator(
             global_models, self.config["model_config"], core_db
         )
+        if hasattr(model_generator, "configure_from_run_config"):
+            model_generator.configure_from_run_config(self.config, core_db)
 
         for query_type in ["dql"]:
             if query_type not in sub_datasets[dialect][database]:
