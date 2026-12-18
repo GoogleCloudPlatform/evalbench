@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.25.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.24.0...v1.25.0) (2026-12-18)
+
+
+### Features
+
+* **databases:** support configurable ip_type in AlloyDB connector ([96c7286](https://github.com/GoogleCloudPlatform/evalbench/commit/96c72866c7fd013069f732f67a114c3c56c265fb))
+* **dataset:** support scenarios and scenario_pattern filters in evalbench-standard-format ([1d6a36b](https://github.com/GoogleCloudPlatform/evalbench/commit/1d6a36ba80046dfd931c446918ad9409a8470f72))
+
+
+### Bug Fixes
+
+* **agent:** preserve execution evidence across scorer failures ([50e5230](https://github.com/GoogleCloudPlatform/evalbench/commit/50e5230162b696099e46494ee6c55a67f6be5bcc))
+* **ci:** raise review agent API retries and emit error annotations ([a39b25a](https://github.com/GoogleCloudPlatform/evalbench/commit/a39b25ad26f65e6fb8f0407807d0f966f9144d4e))
+* **ci:** raise review agent API retries and emit error annotations ([2f09c77](https://github.com/GoogleCloudPlatform/evalbench/commit/2f09c7779614def5bc2f701061d19a1cce476496))
+* **databases:** run read-only Spanner queries on snapshot and let SDK retry Aborted ([aee3ba2](https://github.com/GoogleCloudPlatform/evalbench/commit/aee3ba20e5deaf8f6fce921b2e34a74df7d81e15))
+* **dataset:** unify scenario filter helper and handle id=0 / empty filters ([df904b4](https://github.com/GoogleCloudPlatform/evalbench/commit/df904b45bddeb6440e5078b1fa87fe9e71c2041f))
+* **generators:** do not read an agent CLI prompt as an option ([#749](https://github.com/GoogleCloudPlatform/evalbench/issues/749)) ([247a7a3](https://github.com/GoogleCloudPlatform/evalbench/commit/247a7a39e3500950d41f108f3fb5279b05939c24))
+* **generators:** restrict DEA local mode, omit cleartext ADC auth, and validate endpoint inputs ([7cfdd83](https://github.com/GoogleCloudPlatform/evalbench/commit/7cfdd83de030f73247ba3ec1fc5909a309ff7f07))
+* **generators:** restrict DEA local mode, omit cleartext ADC auth, and validate endpoint inputs ([248830a](https://github.com/GoogleCloudPlatform/evalbench/commit/248830a4e68d1a788a17b3873e1c8954a67b5387))
+* **k8s:** add optional caller-policy Secret ref and exit supervisord on FATAL ([#798](https://github.com/GoogleCloudPlatform/evalbench/issues/798)) ([1f80215](https://github.com/GoogleCloudPlatform/evalbench/commit/1f802150f497ab71386ec26fb9973e75129b39c4))
+* **mcp:** send Google credentials only to googleapis.com hosts ([#748](https://github.com/GoogleCloudPlatform/evalbench/issues/748)) ([cc0b8b9](https://github.com/GoogleCloudPlatform/evalbench/commit/cc0b8b9fcd0c8b5b1949687a3cd922e0f92e819b))
+* **security:** close residual cache scope, proxy fallback, and CLI session gaps ([#808](https://github.com/GoogleCloudPlatform/evalbench/issues/808)) ([1e276c1](https://github.com/GoogleCloudPlatform/evalbench/commit/1e276c1c2880b73991aeaa7a0c727d1dda1c8272))
+* **server:** add script caller allowlist and confine script paths to session_dir ([#797](https://github.com/GoogleCloudPlatform/evalbench/issues/797)) ([f46479b](https://github.com/GoogleCloudPlatform/evalbench/commit/f46479b3c9e6ddc9984c82593bc055ae4b2cfa16))
+* **server:** limit env vars forwarded to setup and teardown scripts ([#799](https://github.com/GoogleCloudPlatform/evalbench/issues/799)) ([5e2b5f2](https://github.com/GoogleCloudPlatform/evalbench/commit/5e2b5f2aba51d71518412a722b82fb9de7cb60e1))
+* **server:** run setup/teardown scripts off event loop with timeout and fail-fast ([#756](https://github.com/GoogleCloudPlatform/evalbench/issues/756)) ([af5c515](https://github.com/GoogleCloudPlatform/evalbench/commit/af5c5156d78716686a51cdf005f47bbc4d1ae3b3))
+* **spanner:** handle row-returning DML, cap Aborted retries in run_in_transaction, and rollback on 503 ([2363902](https://github.com/GoogleCloudPlatform/evalbench/commit/23639028f9142d9bc293ab1c68c90e76c5dbdd7c))
+* **spanner:** match GOOGLESQL dialect, parse CTE grammar for DML detection, and reset _tx_logic state ([c13714a](https://github.com/GoogleCloudPlatform/evalbench/commit/c13714ae114952c7c25d441e44a45124097f78e3))
+* **spanner:** use sqlglot tokenizer for DML detection, avoid string-error retries, and add _tx_logic tests ([e149612](https://github.com/GoogleCloudPlatform/evalbench/commit/e14961265f220dc6bb40e53e69b625564dbba6fd))
+* **util:** retry ResourceExhaustedError even when execs_per_minute is unset ([3752b2d](https://github.com/GoogleCloudPlatform/evalbench/commit/3752b2df502b3ea24701e6bfd97c2c2ad2a3bf79))
+
 ## [1.24.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.23.0...v1.24.0) (2026-12-15)
 
 
