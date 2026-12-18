@@ -1,5 +1,63 @@
 # Changelog
 
+## [1.24.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.23.0...v1.24.0) (2026-12-15)
+
+
+### Features
+
+* **ci:** switch PR review agent to Antigravity SDK instead of gemini cli ([0c1b3f0](https://github.com/GoogleCloudPlatform/evalbench/commit/0c1b3f01c89a28d08d65e1cbc9d981198cf032eb))
+* **ci:** switch PR review agent to Antigravity SDK with REST review posting ([ed8a11c](https://github.com/GoogleCloudPlatform/evalbench/commit/ed8a11cdffb772030d3de2df35cc176911269f6b))
+* **container:** add EVALBENCH_CONTAINERIZATION_ENABLED server kill switch ([70103c2](https://github.com/GoogleCloudPlatform/evalbench/commit/70103c288d613ed4205223f5fbe2be0d58301558))
+* **container:** add EVALBENCH_CONTAINERIZATION_ENABLED server kill switch ([f0cde44](https://github.com/GoogleCloudPlatform/evalbench/commit/f0cde44e8ec423963c2979c6570a1e1441a8cfd3))
+* **container:** add GKE worker-pool setup, RBAC manifests, example config, and docs ([4dbf797](https://github.com/GoogleCloudPlatform/evalbench/commit/4dbf7970a554fe163ee17090886e0bad075a57f0))
+* **container:** add GKE worker-pool setup, RBAC manifests, example config, and docs ([db97367](https://github.com/GoogleCloudPlatform/evalbench/commit/db97367f96b13afd8db0be1f327db4ed6783f5b6))
+* **container:** cap worker-pool slot wait and return RESOURCE_EXHAUSTED on saturation ([8a786cb](https://github.com/GoogleCloudPlatform/evalbench/commit/8a786cbfac15189b4481432b08144890103ecb91))
+* **container:** cap worker-pool slot wait and return RESOURCE_EXHAUSTED on saturation ([45b4484](https://github.com/GoogleCloudPlatform/evalbench/commit/45b4484fdbaf4236c37a7b93fa62036b88437b19))
+* **container:** manage worker pools on the server and accept boolean containerization ([3d0d996](https://github.com/GoogleCloudPlatform/evalbench/commit/3d0d996e985fcab1ec8901e72de89578f1da74d6))
+* **container:** manage worker pools on the server and accept boolean containerization ([380112e](https://github.com/GoogleCloudPlatform/evalbench/commit/380112e2f4c64a94b6eefdb3f62da0be13503b22))
+* **scorers:** use the same goal_completion sub-goals in each trial of a scenario ([#766](https://github.com/GoogleCloudPlatform/evalbench/issues/766)) ([bf75fbd](https://github.com/GoogleCloudPlatform/evalbench/commit/bf75fbd49fc1274fdbbcae3975a3775697b8da07))
+* **viewer:** show the min, median, and max of the numeric metrics ([#745](https://github.com/GoogleCloudPlatform/evalbench/issues/745)) ([0d3ab33](https://github.com/GoogleCloudPlatform/evalbench/commit/0d3ab3336effd71ce44634412d5b3c06507e926d))
+
+
+### Bug Fixes
+
+* **agent_cli:** isolate credentials in shared sandbox and write owner-only files ([#779](https://github.com/GoogleCloudPlatform/evalbench/issues/779)) ([f8d2a8e](https://github.com/GoogleCloudPlatform/evalbench/commit/f8d2a8ea1eed209b7441be26c3ce19cbe7f23cb3))
+* **ci:** check /readyz in the GKE release step ([#789](https://github.com/GoogleCloudPlatform/evalbench/issues/789)) ([5ca56db](https://github.com/GoogleCloudPlatform/evalbench/commit/5ca56db40044fa9d210743d677f717bbc2c6e601))
+* **ci:** harden head SHA consistency and file/fallback edge cases in PR reviewer ([f919081](https://github.com/GoogleCloudPlatform/evalbench/commit/f919081f6e26a1908b64d81f764016342ebf0450))
+* **ci:** harden WIF credential deny policy, project env fallback, and fork PR guard ([43b5d1d](https://github.com/GoogleCloudPlatform/evalbench/commit/43b5d1d71c4c209dac099a0d2808ce8dfbfc61cf))
+* **ci:** keep the release helpers and state away from the smoke gate ([#737](https://github.com/GoogleCloudPlatform/evalbench/issues/737)) ([420a965](https://github.com/GoogleCloudPlatform/evalbench/commit/420a965c88c8840020503720225ed5485d1e62ae))
+* **ci:** push harness cache image only after verify passes ([#770](https://github.com/GoogleCloudPlatform/evalbench/issues/770)) ([7e9052c](https://github.com/GoogleCloudPlatform/evalbench/commit/7e9052c10241778a57dad62943ce5d2a8c93cf27))
+* **ci:** remove pull_request_target trigger to satisfy zizmor scan ([cbfde31](https://github.com/GoogleCloudPlatform/evalbench/commit/cbfde311fcb954d62378f729a0a8c303547b786d))
+* **container:** harden kill-switch startup checks, reporting override, tests, and docs ([8d35afc](https://github.com/GoogleCloudPlatform/evalbench/commit/8d35afc7b7cb73cf2d63b1613afa3edefb784b32))
+* **container:** harden kill-switch startup checks, reporting override, tests, and docs ([16c61f0](https://github.com/GoogleCloudPlatform/evalbench/commit/16c61f046edffd4afac1e06155952145e8904487))
+* **container:** keep answer keys off case pods and reject failed-job payloads ([9e2212c](https://github.com/GoogleCloudPlatform/evalbench/commit/9e2212cd1aa71745a9ea6f14fb95aae173bfd2be))
+* **container:** keep answer keys off case pods and reject failed-job payloads ([5073707](https://github.com/GoogleCloudPlatform/evalbench/commit/50737075035adc9c52b169e5904b397462c26aef))
+* **container:** start the eval server of the local container with --localhost ([#788](https://github.com/GoogleCloudPlatform/evalbench/issues/788)) ([1c11e34](https://github.com/GoogleCloudPlatform/evalbench/commit/1c11e3409224bbb52ee1a9ff24173b2de0f72610))
+* **databases:** remove mysql.* SELECT grant from MySQL DQL user ([e1ff6a7](https://github.com/GoogleCloudPlatform/evalbench/commit/e1ff6a79ce16fb9322d0b6e727b0c82d47fc2b40))
+* **databases:** remove mysql.* SELECT grant from MySQL DQL user ([a52e80e](https://github.com/GoogleCloudPlatform/evalbench/commit/a52e80ea569aa3664fd8488b83cabe5faf199b93))
+* **deps:** remove the unused pyOpenSSL pin and update packages with advisories ([#747](https://github.com/GoogleCloudPlatform/evalbench/issues/747)) ([624c8e7](https://github.com/GoogleCloudPlatform/evalbench/commit/624c8e7b833e19984f9eea4710589a2dad9baae6))
+* **evaluator:** prevent TrialSnapshot from following symlinks on save and restore ([#767](https://github.com/GoogleCloudPlatform/evalbench/issues/767)) ([3366c61](https://github.com/GoogleCloudPlatform/evalbench/commit/3366c6187b1d72c0d85e17b66a6e539426618b4f))
+* **gemini_cli:** bump pinned @google/gemini-cli to 0.73.0 ([#777](https://github.com/GoogleCloudPlatform/evalbench/issues/777)) ([0cdcb08](https://github.com/GoogleCloudPlatform/evalbench/commit/0cdcb080c9fbc8ed3f62f488ddef7a4fb6670dc7))
+* **generators:** validate project_id and location in QueryDataAPIGene… ([200b758](https://github.com/GoogleCloudPlatform/evalbench/commit/200b7583b69381123733395babcf5a4570bea99c))
+* **generators:** validate project_id and location in QueryDataAPIGenerator ([52d8f7a](https://github.com/GoogleCloudPlatform/evalbench/commit/52d8f7a419611dfb06c731e97e3b4d702696c50e))
+* **k8s:** mount 200Gi ephemeral disk for /tmp/uv-cache and resize prod server ([#796](https://github.com/GoogleCloudPlatform/evalbench/issues/796)) ([762400f](https://github.com/GoogleCloudPlatform/evalbench/commit/762400fa6d211a2f3dff495106af6fea16c7fc51))
+* **reporting:** isolate reporting errors and temp-file cleanup in EvalService ([#753](https://github.com/GoogleCloudPlatform/evalbench/issues/753)) ([9d7ad1a](https://github.com/GoogleCloudPlatform/evalbench/commit/9d7ad1a0ebd169652a097606d606e182210e4391))
+* **reporting:** keep planned agent trials in reports when scores are empty ([92d746a](https://github.com/GoogleCloudPlatform/evalbench/commit/92d746a32c79c3b7c4f282b61dd884ac498a8374))
+* **reporting:** retain planned trials when scores are empty ([7e7af39](https://github.com/GoogleCloudPlatform/evalbench/commit/7e7af399c38b70747f15a032172140748e45c980))
+* **reporting:** skip hardlinks and validate blob_name in GCS artifact uploads ([2b61741](https://github.com/GoogleCloudPlatform/evalbench/commit/2b617410707d223a09e63de591dd67a458cabe5a))
+* **reporting:** skip hardlinks and validate blob_name in GCS artifact uploads ([0a7b20c](https://github.com/GoogleCloudPlatform/evalbench/commit/0a7b20c7ec170ac0f1a9af6dcb628a7d3b158175))
+* **scorers:** handle duplicate SQL rows in RecallMatcher ([aa836c2](https://github.com/GoogleCloudPlatform/evalbench/commit/aa836c20484b24496866e769251d48982a47d78a))
+* **scorers:** ignore duplicate rows in recall match ([72d8b73](https://github.com/GoogleCloudPlatform/evalbench/commit/72d8b737283f609600f80e348083c97428bbf3ae))
+* **scorers:** prevent SKILL.md symlink leaks and FIFO hangs in SkillsBestPractices ([69afb32](https://github.com/GoogleCloudPlatform/evalbench/commit/69afb3296967c912ebaa37640b211b6e00bfdd53))
+* **scorers:** prevent SKILL.md symlink leaks and FIFO hangs in SkillsBestPractices ([a55ee91](https://github.com/GoogleCloudPlatform/evalbench/commit/a55ee91fbfcdc38bf7682ed225388eb3952a473f))
+* **server:** limit the callers of the eval server to an allowlist ([#787](https://github.com/GoogleCloudPlatform/evalbench/issues/787)) ([106cfcf](https://github.com/GoogleCloudPlatform/evalbench/commit/106cfcfad5f414303a34e9f4f18ccb5cea9bf4dd))
+* **server:** limit the custom classes that the eval server loads ([#734](https://github.com/GoogleCloudPlatform/evalbench/issues/734)) ([1a8f246](https://github.com/GoogleCloudPlatform/evalbench/commit/1a8f2467413b14974e8ba069bdb1f7a8c5493c83))
+* **server:** offload EvalConfig off event loop and harden gRPC limit tests ([6b2e16a](https://github.com/GoogleCloudPlatform/evalbench/commit/6b2e16a009d3a6c6c183bb192c4b7c624e6aa6d2))
+* **server:** raise gRPC max receive message size to 32 MiB ([aceb10f](https://github.com/GoogleCloudPlatform/evalbench/commit/aceb10f690132c65c10616abe6389610142a1f94))
+* **server:** raise gRPC max receive message size to 32 MiB ([4285da3](https://github.com/GoogleCloudPlatform/evalbench/commit/4285da3bbf30d3632ccf812718399d7f91a528cf))
+* **server:** reject !ENV tags in client configs and isolate SafeLoader ([#769](https://github.com/GoogleCloudPlatform/evalbench/issues/769)) ([41af9f1](https://github.com/GoogleCloudPlatform/evalbench/commit/41af9f1bace3ea1fc68676ec5ba20d5d8fca7541))
+* **server:** remove unused CLOUD_RUN insecure-port branch ([#795](https://github.com/GoogleCloudPlatform/evalbench/issues/795)) ([e44be1f](https://github.com/GoogleCloudPlatform/evalbench/commit/e44be1f0a7e108a5b720401c5d2da3c89bbb394a))
+
 ## [1.23.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.22.0...v1.23.0) (2026-12-08)
 
 

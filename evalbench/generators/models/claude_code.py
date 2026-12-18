@@ -17,8 +17,6 @@ import threading
 import time
 from typing import Optional, Union, Dict, List
 import uuid
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 # Session sandboxes under eval_server.py. The volume is shared across sessions.
 SESSIONS_ROOT = "/tmp_sessions"
@@ -73,11 +71,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # If running via eval_server.py (gRPC), use session-specific path in shared volume
         self._shared_sandbox = self._is_shared_sandbox()
         if self._shared_sandbox:
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+            session_id = self._server_session_id()
             self.fake_home = os.path.join(
                 SESSIONS_ROOT, session_id, "fake_home")
         else:

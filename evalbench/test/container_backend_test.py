@@ -148,6 +148,29 @@ class TestExtractResultPayload(unittest.TestCase):
         )
         self.assertEqual(extract_result_payload(logs)["case_id"], "second")
 
+    def test_rejects_markers_embedded_inline_within_other_log_text(self):
+        inline = f"agent printed {RESULT_BEGIN}{{\"case_id\": \"a\"}}{RESULT_END}"
+        self.assertIsNone(extract_result_payload(inline))
+        mixed = (
+            f"prefix {RESULT_BEGIN}\n"
+            '{"case_id": "a", "agent_results": []}\n'
+            f"{RESULT_END}\n"
+        )
+        self.assertIsNone(extract_result_payload(mixed))
+
+    def test_handles_crlf_and_ignores_earlier_unclosed_begin_marker(self):
+        logs = (
+            f"{RESULT_BEGIN}\r\n"
+            "corrupted earlier output\r\n"
+            f"{RESULT_BEGIN}\r\n"
+            '{"case_id": "real", "agent_results": []}\r\n'
+            f"{RESULT_END}\r\n"
+        )
+        self.assertEqual(
+            extract_result_payload(logs),
+            {"case_id": "real", "agent_results": []},
+        )
+
     def test_validate_result_payload_rejects_empty_or_mismatched_payloads(self):
         self.assertIsNotNone(validate_result_payload({}, "a"))
         self.assertIsNotNone(

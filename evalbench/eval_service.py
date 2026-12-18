@@ -1,14 +1,18 @@
 """A gRPC servicer that handles EvalService requests."""
 
 import asyncio
+import concurrent.futures
 import json
+import math
 import os
 from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
 from absl import logging
 from typing import Awaitable, Callable, Optional
+import contextlib
 import contextvars
+import functools
 import yaml
 import grpc
 import pathlib
@@ -30,11 +34,21 @@ from util.config import (
     redact_secrets,
 )
 from util.config import with_agent_version, with_containerization_override
+from util.config import get_script_timeout
+from util import callerauth
 from util import class_loader
 from util import get_SessionManager
-from util.scriptrunner import run_script
+from util.scriptrunner import (
+    run_script,
+    server_script_env_names,
+    TIMEOUT_RETURN_CODE,
+)
 import sys
-from util.sessionmgr import SESSION_RESOURCES_PATH
+from util.sessionmgr import (
+    SESSION_RESOURCES_PATH,
+    safe_script_path,
+    validate_session_id,
+)
 from util.eval_executor import get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
@@ -46,7 +60,6 @@ from container.config import (
     reject_server_owned_settings,
 )
 from container.pool_router import SlotWaitTimedOut
-from util.sessionmgr import validate_session_id
 from dataset.dataset import load_dataset_from_json, server_env_names
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
@@ -75,27 +88,121 @@ from util import get_SessionManager
 
 SESSIONMANAGER = get_SessionManager()
 
+# Server default and maximum time limit (in seconds) for set_up_script and
+# tear_down_script. Set EVALBENCH_SCRIPT_TIMEOUT_SECONDS to override.
+SCRIPT_TIMEOUT_ENV = "EVALBENCH_SCRIPT_TIMEOUT_SECONDS"
+DEFAULT_SCRIPT_TIMEOUT_SECONDS = 1800.0
+
+
+def server_script_timeout_seconds() -> float:
+    """Returns the server default and cap for script timeouts in seconds."""
+    raw = os.environ.get(SCRIPT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_SCRIPT_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as e:
+        raise ValueError(
+            f"{SCRIPT_TIMEOUT_ENV} must be a positive number of seconds, "
+            f"got {raw!r}."
+        ) from e
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(
+            f"{SCRIPT_TIMEOUT_ENV} must be a finite number greater than 0, "
+            f"got {raw!r}."
+        )
+    return val
+
 
 class EmptyEvalResultError(Exception):
     """Raised when an Eval run produces no result rows — a client/config issue,
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
 
 
-def _abort_handler(
+class SetUpScriptError(Exception):
+    """Raised when set_up_script fails, so that the evaluation does not run on
+    a broken set-up. Translated to gRPC FAILED_PRECONDITION."""
+
+    def __init__(self, script_path: str, return_code: int, timeout_seconds: float):
+        if return_code == TIMEOUT_RETURN_CODE:
+            reason = f"timed out after {timeout_seconds:g}s (script_timeout)"
+        else:
+            reason = f"failed with return code {return_code}"
+        super().__init__(
+            f"set_up_script '{script_path}' {reason}. The evaluation did not "
+            "run. The script output is in the server log and in "
+            "setup_execution.log of the session directory.")
+
+
+async def _run_script_off_loop(
+    script_path: str,
+    session_dir: str,
+    label: str,
+    timeout_seconds: float,
+    executor=None,
+) -> int:
+    """Runs a set-up or tear-down script on the evaluation thread pool.
+
+    run_script blocks until the script exits. A direct call from an RPC
+    handler stops the event loop, and every other RPC of the server waits.
+
+    If the RPC is cancelled, the script continues in its thread. The timeout
+    is the limit of that time.
+    """
+    pool = get_eval_executor() if executor is None else executor
+    ctx = contextvars.copy_context()
+    return await pool.run(ctx.run, functools.partial(
+        run_script, script_path, session_dir, label,
+        timeout_seconds=timeout_seconds,
+        allowed_env_names=server_script_env_names()))
+
+
+class ReportingError(RuntimeError):
+    """Raised when one or more reporters fail and fail_on_reporting_errors is True.
+
+    Translated to terminal gRPC INTERNAL so downstream clients do not treat
+    post-eval reporting failures as retriable UNKNOWN errors.
+    """
+
+
+class ReportingConfigError(ReportingError):
+    """Raised when the `reporting` section of a run config is malformed.
+
+    Translated to terminal gRPC INVALID_ARGUMENT.
+    """
+
+
+def _guarded_handler(
     handler: Optional[grpc.RpcMethodHandler],
-    code: grpc.StatusCode,
-    details: str,
+    guard: Callable[[grpc.aio.ServicerContext], Awaitable[None]],
 ) -> Optional[grpc.RpcMethodHandler]:
-    """Returns a handler of the same RPC kind as `handler` that aborts."""
+    """Returns a handler of the same RPC kind as `handler` that awaits
+    `guard(context)` before the RPC method.
+
+    To reject the RPC, `guard` aborts it. Then the RPC method does not run.
+
+    An RPC method that streams its response must be an async generator, as
+    each such method of EvalServicer is.
+    """
     if handler is None:
         return None
 
-    async def _abort_unary_response(request_or_iterator, context):
-        await context.abort(code, details)
+    def unary_response(method):
+        async def guarded(request_or_iterator, context):
+            await guard(context)
+            return await method(request_or_iterator, context)
+        return guarded
 
-    async def _abort_stream_response(request_or_iterator, context):
-        await context.abort(code, details)
-        yield  # Unreachable. Makes this function an async generator.
+    def stream_response(method):
+        async def guarded(request_or_iterator, context):
+            await guard(context)
+            # When gRPC closes this generator, aclosing() closes the RPC
+            # method too, so that its `finally` blocks run immediately.
+            async with contextlib.aclosing(
+                    method(request_or_iterator, context)) as responses:
+                async for response in responses:
+                    yield response
+        return guarded
 
     kwargs = dict(
         request_deserializer=handler.request_deserializer,
@@ -103,20 +210,29 @@ def _abort_handler(
     )
     if handler.request_streaming and handler.response_streaming:
         return grpc.stream_stream_rpc_method_handler(
-            _abort_stream_response, **kwargs)
+            stream_response(handler.stream_stream), **kwargs)
     if handler.request_streaming:
         return grpc.stream_unary_rpc_method_handler(
-            _abort_unary_response, **kwargs)
+            unary_response(handler.stream_unary), **kwargs)
     if handler.response_streaming:
         return grpc.unary_stream_rpc_method_handler(
-            _abort_stream_response, **kwargs)
-    return grpc.unary_unary_rpc_method_handler(_abort_unary_response, **kwargs)
+            stream_response(handler.unary_stream), **kwargs)
+    return grpc.unary_unary_rpc_method_handler(
+        unary_response(handler.unary_unary), **kwargs)
 
 
 class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
-    def __init__(self, tag: str, rpc_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        tag: str,
+        rpc_id: Optional[str] = None,
+        caller_policy: Optional[callerauth.CallerPolicy] = None,
+    ) -> None:
         self.tag = tag
         self.rpc_id = rpc_id
+        # None if the server does not use ALTS (--localhost). Callers then
+        # have no identity, and the server checks no caller.
+        self.caller_policy = caller_policy
 
     async def intercept_service(
         self,
@@ -125,26 +241,110 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         ],
         handler_call_details: grpc.HandlerCallDetails,
     ) -> grpc.RpcMethodHandler:
+        method = handler_call_details.method
         # Validate on every RPC. Do not depend on the inherited rpc_id_var.
         _metadata = dict(handler_call_details.invocation_metadata)
         client_rpc_id = _metadata.get("client-rpc-id")
         try:
             validate_session_id(client_rpc_id)
+            valid_rpc_id = True
         except ValueError:
+            valid_rpc_id = False
+        if valid_rpc_id:
+            rpc_id_var.set(client_rpc_id)
+            allow_yaml_env_var.set(False)
+
+        # gRPC gives the identity of the caller to the handler only, not to
+        # this interceptor. Thus the checks run in the handler, before the
+        # RPC method.
+        async def guard(context: grpc.aio.ServicerContext) -> None:
+            # The caller check is first. A caller that is not permitted gets
+            # no session and no other answer.
+            caller = await self._check_caller(method, context)
+            if not valid_rpc_id:
+                logging.warning(
+                    "Rejecting RPC %s: invalid client-rpc-id metadata %r",
+                    method,
+                    client_rpc_id,
+                )
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "Missing or invalid client-rpc-id metadata",
+                )
+            await self._open_session(method, client_rpc_id, caller, context)
+
+        return _guarded_handler(
+            await continuation(handler_call_details), guard)
+
+    async def _check_caller(
+        self, method: str, context: grpc.aio.ServicerContext
+    ) -> Optional[str]:
+        """Returns the ALTS identity of the caller.
+
+        Aborts the RPC if the policy rejects the caller. Returns None if the
+        server has no policy, or if the caller has no ALTS identity.
+        """
+        policy = self.caller_policy
+        if policy is None:
+            return None
+        caller = callerauth.alts_identity(context.auth_context())
+        # The rejections are warnings, not errors: the release gate fails on
+        # an ERROR line, and a rejected caller is not a fault of the server.
+        if policy.permits(caller):
+            logging.info("RPC %s: caller %s is permitted.", method, caller)
+        elif policy.enforce:
             logging.warning(
-                "Rejecting RPC %s: invalid client-rpc-id metadata %r",
-                handler_call_details.method,
-                client_rpc_id,
-            )
-            return _abort_handler(
-                await continuation(handler_call_details),
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "Missing or invalid client-rpc-id metadata",
-            )
-        rpc_id_var.set(client_rpc_id)
-        allow_yaml_env_var.set(False)
-        SESSIONMANAGER.create_session(client_rpc_id)
-        return await continuation(handler_call_details)
+                "Rejecting RPC %s: caller %r is not in %s.",
+                method, caller, callerauth.ALLOWED_CALLERS_SETTING)
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "The caller is not permitted to use this server.")
+        elif policy.allowed_callers:
+            logging.warning(
+                "RPC %s: caller %r is not in %s. %s=%s rejects this caller.",
+                method, caller, callerauth.ALLOWED_CALLERS_SETTING,
+                callerauth.CALLER_CHECK_SETTING, callerauth.ENFORCE)
+        else:
+            logging.info("RPC %s: caller %r.", method, caller)
+        return caller
+
+    async def _open_session(
+        self,
+        method: str,
+        session_id: str,
+        caller: Optional[str],
+        context: grpc.aio.ServicerContext,
+    ) -> None:
+        """Creates the session for the caller, or checks that the caller owns it.
+
+        Aborts the RPC if the policy rejects a caller that is not the owner.
+        """
+        session = SESSIONMANAGER.create_session(session_id, owner=caller)
+        policy = self.caller_policy
+        owner = session.get("owner")
+        if policy is None or owner == caller:
+            return
+        if not policy.enforce:
+            logging.warning(
+                "RPC %s: caller %r uses session %s of owner %r. %s=%s "
+                "rejects this RPC.",
+                method, caller, session_id, owner,
+                callerauth.CALLER_CHECK_SETTING, callerauth.ENFORCE)
+            return
+        logging.warning(
+            "Rejecting RPC %s: caller %r uses session %s of owner %r.",
+            method, caller, session_id, owner)
+        if owner is None:
+            # The server restarted, and restored this session from disk
+            # without its config and its owner. This is the status of an RPC
+            # on a session without a config, with the same details, so that
+            # a client recovers in the same way: it starts a new session.
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured")
+        else:
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "The session belongs to a different caller.")
 
 
 _YAML_CONFIG_KEYS = frozenset({
@@ -188,29 +388,225 @@ def _load_client_dataset(dataset_config_json, config) -> dict:
     )
 
 
+_SCRIPT_CONFIG_KEYS = ("set_up_script", "tear_down_script")
+
+
+class _ScriptCallerNotPermittedError(PermissionError):
+    """Raised when a caller is not permitted to run setup/teardown scripts."""
+
+
+def _configured_scripts(config) -> list[tuple[str, object]]:
+    """Returns (key, value) for each configured setup/teardown script."""
+    if not isinstance(config, dict):
+        return []
+    return [
+        (key, config[key])
+        for key in _SCRIPT_CONFIG_KEYS
+        if key in config and config[key] is not None and config[key] != ""
+    ]
+
+
+def _check_script_caller(
+    rpc_name: str,
+    config,
+    caller_policy: Optional[callerauth.CallerPolicy],
+    caller: Optional[str],
+) -> None:
+    """Checks that `caller` may run scripts requested by `config`."""
+    scripts = _configured_scripts(config)
+    if not scripts or caller_policy is None:
+        return
+    if caller_policy.permits_scripts(caller):
+        return
+    keys = ", ".join(key for key, _ in scripts)
+    missing_setting = (
+        callerauth.ALLOWED_CALLERS_SETTING
+        if caller is not None
+        and caller in caller_policy.script_allowed_callers
+        else callerauth.SCRIPT_ALLOWED_CALLERS_SETTING
+    )
+    if caller_policy.enforce:
+        logging.warning(
+            "Rejecting %s: caller %r requested %s, but is not in %s.",
+            rpc_name,
+            caller,
+            keys,
+            missing_setting,
+        )
+        raise _ScriptCallerNotPermittedError(
+            "The caller is not permitted to run setup or teardown scripts."
+        )
+    logging.warning(
+        "%s: caller %r requested %s, but is not in %s. %s=%s rejects "
+        "this RPC.",
+        rpc_name,
+        caller,
+        keys,
+        missing_setting,
+        callerauth.CALLER_CHECK_SETTING,
+        callerauth.ENFORCE,
+    )
+
+
+def _validate_script_paths(config, session_dir: str) -> dict[str, str]:
+    """Validates configured script paths stay inside `session_dir`."""
+    resolved: dict[str, str] = {}
+    for key, value in _configured_scripts(config):
+        resolved[key] = safe_script_path(session_dir, value)
+    return resolved
+
+
 def _run_tear_down_script(
-    config: Optional[dict], session_dir: Optional[str]
+    config: Optional[dict],
+    session_dir: Optional[str],
+    timeout_seconds: Optional[float] = None,
 ) -> None:
     if not config or not session_dir:
         return
     tear_down_script = config.get("tear_down_script")
-    if not tear_down_script:
+    if tear_down_script is None or tear_down_script == "":
         return
-    if os.path.exists(tear_down_script):
+    try:
+        resolved_script = safe_script_path(session_dir, tear_down_script)
+    except ValueError as e:
+        logging.warning("Eval: Refusing to run tear_down_script: %s", e)
+        return
+    if os.path.isfile(resolved_script):
         logging.info(
-            f"Eval: Executing tear_down_script '{tear_down_script}'")
-        run_script(tear_down_script, session_dir, "teardown")
+            f"Eval: Executing tear_down_script '{resolved_script}'")
+        run_script(
+            resolved_script,
+            session_dir,
+            "teardown",
+            timeout_seconds=timeout_seconds,
+            allowed_env_names=server_script_env_names(),
+        )
     else:
         logging.error(
-            f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
+            f"Eval: Cannot run tear_down_script, file not found at '{resolved_script}'")
+
+
+async def _run_tear_down_script_off_loop(
+    config: Optional[dict],
+    session_dir: Optional[str],
+    timeout_seconds: float,
+    executor=None,
+) -> None:
+    """Runs tear_down_script on the chosen evaluation thread pool."""
+    # A run without the script has no work for the pool.
+    if not config or not config.get("tear_down_script"):
+        return
+    pool = get_eval_executor() if executor is None else executor
+    ctx = contextvars.copy_context()
+    await pool.run(ctx.run, functools.partial(
+        _run_tear_down_script, config, session_dir,
+        timeout_seconds=timeout_seconds))
+
+
+class _InvalidEvalConfigError(ValueError):
+    """Raised when EvalConfig validation fails inside the worker thread."""
+
+
+# Serializes EvalConfig's synchronous YAML/disk work off the asyncio event loop
+# without competing with Interact/AgentInteract queue polling on the default
+# executor or allowing concurrent/retried EvalConfig calls to race on disk.
+_EVAL_CONFIG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="evalbench-config"
+)
+
+
+def _apply_eval_config(
+    request,
+    session_id: str,
+    caller_policy: Optional[callerauth.CallerPolicy] = None,
+    caller: Optional[str] = None,
+) -> None:
+    """Validates, rewrites, and writes EvalConfig resources off the event loop."""
+    resource_map = {r.address: r.address for r in request.resources}
+    try:
+        experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as e:
+        logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    try:
+        # A run config that is sent here may only set run settings.
+        reject_server_owned_settings(experiment_config)
+        if isinstance(experiment_config, dict):
+            get_script_timeout(experiment_config)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected the run config: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    _check_script_caller("EvalConfig", experiment_config, caller_policy, caller)
+    session_dir = os.path.normpath(
+        os.path.join(SESSION_RESOURCES_PATH, session_id)
+    )
+    referenced_yaml = {
+        os.path.normpath(path)
+        if os.path.isabs(path)
+        else os.path.normpath(os.path.join(session_dir, path))
+        for path in _referenced_yaml_paths(experiment_config)
+    }
+    update_google3_relative_paths(experiment_config, session_id, resource_map)
+    try:
+        _validate_script_paths(experiment_config, session_dir)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected script path: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    validated_yaml_paths: set[str] = set()
+    for resource in request.resources:
+        resource_path = os.path.normpath(
+            os.path.join(session_dir, resource.address)
+        )
+        if (
+            resource.address.lower().endswith((".yaml", ".yml"))
+            or resource_path in referenced_yaml
+        ):
+            try:
+                yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
+            except (UnicodeDecodeError, yaml.YAMLError) as e:
+                logging.warning(
+                    f"EvalConfig rejected invalid YAML resource "
+                    f"{resource.address!r}: {e}")
+                raise _InvalidEvalConfigError(str(e)) from e
+            validated_yaml_paths.add(resource_path)
+            update_google3_relative_paths(
+                yaml_config, session_id, resource_map)
+            resource.content = yaml.dump(yaml_config).encode("utf-8")
+    for ref_path in referenced_yaml - validated_yaml_paths:
+        if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
+            try:
+                with open(ref_path, encoding="utf-8") as conf_data:
+                    yaml.safe_load(conf_data)
+            except (UnicodeDecodeError, yaml.YAMLError) as e:
+                logging.warning(
+                    f"EvalConfig rejected invalid YAML resource "
+                    f"{ref_path!r}: {e}")
+                raise _InvalidEvalConfigError(str(e)) from e
+    session = SESSIONMANAGER.get_session(session_id)
+    try:
+        SESSIONMANAGER.write_resource_files(session_id, request.resources)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected resources: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    try:
+        set_session_configs(session, experiment_config, expand_env=False)
+    except (UnicodeDecodeError, yaml.YAMLError) as e:
+        logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
 
 
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     """A gRPC servicer that handles EvalService requests."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        caller_policy: Optional[callerauth.CallerPolicy] = None,
+    ) -> None:
         super().__init__()
+        self.caller_policy = caller_policy
         logging.info("EvalBench v1.0.0")
+        # Validate server script timeout setting at startup so bad values fail fast.
+        server_script_timeout_seconds()
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
         try:
@@ -282,73 +678,25 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         request,
         context,
     ) -> eval_response_pb2.EvalResponse:
-        resource_map = {r.address: r.address for r in request.resources}
-        try:
-            experiment_config = yaml.safe_load(
-                request.yaml_config.decode("utf-8"))
-        except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        try:
-            # A run config that is sent here may only set run settings.
-            reject_server_owned_settings(experiment_config)
-        except ValueError as e:
-            logging.warning(f"EvalConfig rejected the run config: {e}")
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         session_id = rpc_id_var.get()
-        session_dir = os.path.normpath(
-            os.path.join(SESSION_RESOURCES_PATH, session_id)
+        caller = (
+            callerauth.alts_identity(context.auth_context())
+            if self.caller_policy is not None
+            else None
         )
-        referenced_yaml = {
-            os.path.normpath(path)
-            if os.path.isabs(path)
-            else os.path.normpath(os.path.join(session_dir, path))
-            for path in _referenced_yaml_paths(experiment_config)
-        }
-        update_google3_relative_paths(
-            experiment_config, session_id, resource_map)
-        validated_yaml_paths: set[str] = set()
-        for resource in request.resources:
-            resource_path = os.path.normpath(
-                os.path.join(session_dir, resource.address)
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                _EVAL_CONFIG_EXECUTOR,
+                contextvars.copy_context().run,
+                _apply_eval_config,
+                request,
+                session_id,
+                self.caller_policy,
+                caller,
             )
-            if (
-                resource.address.lower().endswith((".yaml", ".yml"))
-                or resource_path in referenced_yaml
-            ):
-                try:
-                    yaml_config = yaml.safe_load(
-                        resource.content.decode("utf-8"))
-                except (UnicodeDecodeError, yaml.YAMLError) as e:
-                    logging.warning(
-                        f"EvalConfig rejected invalid YAML resource "
-                        f"{resource.address!r}: {e}")
-                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-                validated_yaml_paths.add(resource_path)
-                update_google3_relative_paths(
-                    yaml_config, session_id, resource_map)
-                resource.content = yaml.dump(yaml_config).encode("utf-8")
-        for ref_path in referenced_yaml - validated_yaml_paths:
-            if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
-                try:
-                    with open(ref_path, encoding="utf-8") as conf_data:
-                        yaml.safe_load(conf_data)
-                except (UnicodeDecodeError, yaml.YAMLError) as e:
-                    logging.warning(
-                        f"EvalConfig rejected invalid YAML resource "
-                        f"{ref_path!r}: {e}")
-                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        session = SESSIONMANAGER.get_session(session_id)
-        try:
-            SESSIONMANAGER.write_resource_files(
-                session_id, request.resources)
-        except ValueError as e:
-            logging.warning(f"EvalConfig rejected resources: {e}")
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        try:
-            set_session_configs(session, experiment_config, expand_env=False)
-        except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
+        except _ScriptCallerNotPermittedError as e:
+            await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(e))
+        except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
@@ -382,6 +730,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         config = None
         session_dir = None
         set_up_ran = False
+        executor = None
+        script_timeout = DEFAULT_SCRIPT_TIMEOUT_SECONDS
         try:
             session = SESSIONMANAGER.get_session(session_id)
             config, db_configs, model_config, setup_config = load_session_configs(
@@ -393,6 +743,29 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             config["session_id"] = session_id
             session_dir = os.path.join(SESSION_RESOURCES_PATH, session_id)
+            server_limit = server_script_timeout_seconds()
+            try:
+                script_timeout = get_script_timeout(
+                    config, default=server_limit, max_seconds=server_limit)
+            except ValueError as e:
+                logging.warning(f"Eval rejected invalid script_timeout: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
+
+            caller = (
+                callerauth.alts_identity(context.auth_context())
+                if self.caller_policy is not None
+                else None
+            )
+            _check_script_caller("Eval", config, self.caller_policy, caller)
+            try:
+                resolved_scripts = _validate_script_paths(config, session_dir)
+            except ValueError as e:
+                logging.warning(f"Eval rejected script path: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
 
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
@@ -437,13 +810,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else get_eval_executor()
             )
 
-            set_up_script = config.get("set_up_script")
+            set_up_script = resolved_scripts.get("set_up_script")
             if set_up_script:
-                if os.path.exists(set_up_script):
+                if os.path.isfile(set_up_script):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
                     set_up_ran = True
-                    run_script(set_up_script, session_dir, "setup")
+                    return_code = await _run_script_off_loop(
+                        set_up_script, session_dir, "setup", script_timeout,
+                        executor=executor)
+                    if return_code != 0:
+                        raise SetUpScriptError(
+                            set_up_script, return_code, script_timeout)
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
@@ -478,18 +856,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 await executor.run(ctx.run, evaluator.evaluate, dataset)
 
             job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = evaluator.process()
-            # Fallback to empty dict if reporting is present but null in YAML
-            reporters = get_reporters(
-                config.get("reporting") or {}, job_id, run_time
-            )
 
-            # Offload blocking results processing to a thread pool
+            # Offload blocking results processing and reporter setup to a thread pool
             logging.info("Offloading results processing to thread pool...")
             ctx = contextvars.copy_context()
             summary = await executor.run(
                 ctx.run,
                 _process_results,
-                reporters,
+                None,
                 job_id,
                 run_time,
                 results_tf,
@@ -499,6 +873,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 with_agent_version(model_config, evaluator),
                 db_configs,
                 getattr(evaluator, "expected_trials", None),
+                _should_fail_on_reporting_errors(
+                    config,
+                    has_summary=bool(config.get("summary_in_response")),
+                ),
             )
 
             logging.info(
@@ -510,7 +888,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             else:
                 response = f"{job_id}"
 
-            _run_tear_down_script(config, session_dir)
+            await _run_tear_down_script_off_loop(
+                config, session_dir, script_timeout, executor=executor)
 
             # A containerized case that produced no result has a row in the
             # results but no scores, so the summary does not show it. The
@@ -543,6 +922,17 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 f"before it finished.")
             raise
 
+        except _ScriptCallerNotPermittedError as e:
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except SetUpScriptError as e:
+            logging.warning(f"Eval did not run: {e}")
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except class_loader.CustomClassNotPermittedError as e:
             logging.warning(f"Eval rejected a custom class: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -551,9 +941,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         except SlotWaitTimedOut as e:
             if set_up_ran:
-                await asyncio.to_thread(
-                    _run_tear_down_script, config, session_dir
-                )
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
             details = str(e) or "Timed out waiting for a worker-pool slot."
             logging.warning(
                 "Eval RPC for session %s timed out waiting for capacity: %s",
@@ -567,6 +956,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         except EmptyEvalResultError as e:
             logging.warning(f"Eval produced no results: {e}")
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except ReportingConfigError as e:
+            logging.warning(f"Eval rejected invalid reporting config: {e}")
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except ReportingError as e:
+            logging.error(f"Eval reporting failed: {e}")
+            context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
@@ -730,25 +1131,38 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
             # Process final scoring and reporting
             job_id, run_time, results_tf, scores_tf = orchestrator.process()
-            reporters = get_reporters(config.get(
-                "reporting") or {}, job_id, run_time)
 
             logging.info(
                 "Offloading interactive results processing to thread pool...")
 
-            summary = await executor.run(
-                ctx.run,
-                _process_results,
-                reporters,
-                job_id,
-                run_time,
-                results_tf,
-                scores_tf,
-                None,  # Added None for multi_trial_scores_tf
-                config,
-                with_agent_version(model_config, orchestrator),
-                db_configs,
-            )
+            try:
+                summary = await executor.run(
+                    ctx.run,
+                    _process_results,
+                    None,
+                    job_id,
+                    run_time,
+                    results_tf,
+                    scores_tf,
+                    None,  # Added None for multi_trial_scores_tf
+                    config,
+                    with_agent_version(model_config, orchestrator),
+                    db_configs,
+                    None,
+                    _should_fail_on_reporting_errors(config, has_summary=True),
+                )
+            except ReportingConfigError as e:
+                logging.warning(
+                    "Interact rejected invalid reporting config: %s", e
+                )
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return
+            except ReportingError as e:
+                logging.error("Interact reporting failed: %s", e)
+                context.set_code(grpc.StatusCode.INTERNAL)
+                context.set_details(str(e))
+                return
             logging.info(
                 f"Finished Interactive Job ID {job_id}. Summary: {summary}")
 
@@ -843,6 +1257,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = get_eval_executor()
         ctx = contextvars.copy_context()
 
+        read_task = None
         try:
             def _cleanup_on_drop(ctx):
                 if session_id in AGENT_GRPC_PROXY_QUEUES:
@@ -863,14 +1278,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     scores_tf,
                     multi_trial_scores_tf,
                 ) = orchestrator.process()
-                reporters = get_reporters(
-                    config.get("reporting") or {}, job_id, run_time
-                )
                 logging.info("Processing agent evaluation results...")
                 summary = await executor.run(
                     ctx.run,
                     _process_results,
-                    reporters,
+                    None,
                     job_id,
                     run_time,
                     results_tf,
@@ -880,6 +1292,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     with_agent_version(model_config, orchestrator),
                     db_configs,
                     getattr(orchestrator, "expected_trials", None),
+                    _should_fail_on_reporting_errors(config, has_summary=True),
                 )
                 return job_id, summary
 
@@ -918,6 +1331,19 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except ReportingConfigError as e:
+                        logging.warning(
+                            "AgentInteract rejected invalid reporting config: %s",
+                            e,
+                        )
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except ReportingError as e:
+                        logging.error("AgentInteract reporting failed: %s", e)
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details(str(e))
+                        return
                     except Exception as e:
                         logging.error(
                             "Agent Evaluator & Reporting task failed: %s",
@@ -991,6 +1417,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 yield final_msg
 
         finally:
+            if read_task is not None and not read_task.done():
+                read_task.cancel()
             AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
             logging.info(
                 "Cleaned up agent proxy queues for session %s",
@@ -1008,30 +1436,150 @@ def _summary_count(value) -> float | int:
     return int(count) if count.is_integer() else round(count, 2)
 
 
-def _process_results(
-    reporters, job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf, config, model_config, db_configs,
-    expected_trials=None,
-):
-    config_df = config_to_df(
-        job_id,
-        run_time,
-        config,
-        model_config,
-        db_configs,
-    )
-    results = load_json(results_tf)
-    results_df = report.get_dataframe(results)
-    if results_df.empty:
-        raise EmptyEvalResultError(
-            "No matching evals were produced for this run. Check that the dataset, "
-            "dialect filters, and database configuration line up."
+def _should_fail_on_reporting_errors(config, *, has_summary: bool) -> bool:
+    """Returns whether reporting errors should fail the gRPC RPC.
+
+    Defaults to True across Eval, Interact, and AgentInteract (matching
+    evalbench.py) so callers never receive OK with missing reporting outputs.
+    Callers that receive a summary payload can opt into best-effort reporting
+    (OK + summary["reporting_errors"]) with `ignore_reporting_errors: true`.
+    """
+    if config.get("ignore_reporting_errors"):
+        if has_summary:
+            return False
+        logging.warning(
+            "ignore_reporting_errors requires summary_in_response=true on "
+            "Eval(); reporting errors will still fail this RPC."
         )
-    report.quick_summary(results_df)
-    scores = load_json(scores_tf)
-    if multi_trial_scores_tf:
-        multi_trial_scores = load_json(multi_trial_scores_tf)
-        if multi_trial_scores:
-            scores.extend(multi_trial_scores)
+    return True
+
+
+def _build_reporters(
+    reporting_config, job_id, run_time
+) -> tuple[list, list[dict[str, str]]]:
+    """Constructs each configured reporter with per-reporter error isolation."""
+    reporters = []
+    errors: list[dict[str, str]] = []
+    if reporting_config is None:
+        return reporters, errors
+    if not isinstance(reporting_config, dict):
+        msg = (
+            "Invalid 'reporting' config: expected a mapping, got "
+            f"{type(reporting_config).__name__}"
+        )
+        logging.error(msg)
+        errors.append({
+            "reporter": "reporting",
+            "stage": "config",
+            "error": msg,
+        })
+        return reporters, errors
+    for key, cfg in reporting_config.items():
+        try:
+            reporters.extend(get_reporters({key: cfg}, job_id, run_time))
+        except Exception as exc:
+            logging.exception(
+                "Reporter %s failed to initialize: %s",
+                key,
+                exc,
+            )
+            errors.append({
+                "reporter": str(key),
+                "stage": "init",
+                "error": str(exc),
+            })
+    return reporters, errors
+
+
+def _store_reports(
+    reporters, config_df, results_df, scores_df, summary_scores_df,
+    run_stats_df=None,
+) -> list[dict[str, str]]:
+    """Writes evaluation outputs to each configured reporter.
+
+    Isolates failures per reporter and per table/stage so an error on one table
+    (e.g. an unshrinkable row in EVALS) or one reporter does not prevent other
+    tables or reporters from flushing their outputs.
+
+    Returns:
+      A list of {"reporter": <class_name>, "stage": <table_name>,
+      "error": <message>} dicts for any failed writes.
+    """
+    writes = [
+        ("configs", lambda r: r.store(config_df, report.STORETYPE.CONFIGS)),
+        ("evals", lambda r: r.store(results_df, report.STORETYPE.EVALS)),
+        ("scores", lambda r: r.store(scores_df, report.STORETYPE.SCORES)),
+        ("summary", lambda r: r.store(summary_scores_df, report.STORETYPE.SUMMARY)),
+    ]
+    if run_stats_df is not None:
+        writes.append(("run_stats", lambda r: r.store_run_stats(run_stats_df)))
+
+    errors: list[dict[str, str]] = []
+    for reporter in reporters:
+        name = type(reporter).__name__
+        for stage, write_fn in writes:
+            try:
+                write_fn(reporter)
+            except Exception as exc:
+                logging.exception(
+                    "Reporter %s failed while storing %s: %s",
+                    name,
+                    stage,
+                    exc,
+                )
+                errors.append({
+                    "reporter": name,
+                    "stage": stage,
+                    "error": str(exc),
+                })
+    return errors
+
+
+def _process_results(
+    reporters,
+    job_id,
+    run_time,
+    results_tf,
+    scores_tf,
+    multi_trial_scores_tf,
+    config,
+    model_config,
+    db_configs,
+    expected_trials=None,
+    fail_on_reporting_errors=True,
+):
+    try:
+        config_df = config_to_df(
+            job_id,
+            run_time,
+            config,
+            model_config,
+            db_configs,
+        )
+        results = load_json(results_tf)
+        results_df = report.get_dataframe(results)
+        if results_df.empty:
+            raise EmptyEvalResultError(
+                "No matching evals were produced for this run. Check that the dataset, "
+                "dialect filters, and database configuration line up."
+            )
+        report.quick_summary(results_df)
+        scores = load_json(scores_tf)
+        if multi_trial_scores_tf:
+            multi_trial_scores = load_json(multi_trial_scores_tf)
+            if multi_trial_scores:
+                scores.extend(multi_trial_scores)
+    finally:
+        # k8s emptyDir /tmp does not auto cleanup, so always unlink temp files.
+        for temp_path in (results_tf, scores_tf, multi_trial_scores_tf):
+            if not temp_path:
+                continue
+            try:
+                pathlib.Path(temp_path).unlink(missing_ok=True)
+            except OSError as exc:
+                logging.warning(
+                    "Failed to unlink temp file %s: %s", temp_path, exc
+                )
 
     num_prompts = len(set(r.get("prompt_id")
                       for r in results if r.get("prompt_id")))
@@ -1047,20 +1595,34 @@ def _process_results(
     summary_scores_df["job_id"] = job_id
     summary_scores_df["run_time"] = run_time
 
-    # Store the reports in specified outputs
-    for reporter in reporters:
-        reporter.store(config_df, report.STORETYPE.CONFIGS)
-        reporter.store(results_df, report.STORETYPE.EVALS)
-        reporter.store(scores_df, report.STORETYPE.SCORES)
-        reporter.store(summary_scores_df, report.STORETYPE.SUMMARY)
-        if run_stats_df is not None:
-            reporter.store_run_stats(run_stats_df)
+    if reporters is None:
+        reporters, reporting_errors = _build_reporters(
+            config.get("reporting"), job_id, run_time
+        )
+    else:
+        reporting_errors = []
 
-    # k8s emptyDir /tmp does not auto cleanup, so we explicitly delete
-    pathlib.Path(results_tf).unlink()
-    pathlib.Path(scores_tf).unlink()
-    if multi_trial_scores_tf:
-        pathlib.Path(multi_trial_scores_tf).unlink()
+    # Store the reports in specified outputs, isolating per-reporter failures
+    # so healthy reporters still flush even if another reporter fails.
+    reporting_errors.extend(
+        _store_reports(
+            reporters,
+            config_df,
+            results_df,
+            scores_df,
+            summary_scores_df,
+            run_stats_df,
+        )
+    )
+
+    if fail_on_reporting_errors and reporting_errors:
+        if all(err.get("stage") == "config" for err in reporting_errors):
+            raise ReportingConfigError(
+                f"Invalid reporting config for job {job_id}: {reporting_errors}"
+            )
+        raise ReportingError(
+            f"Reporting failed for job {job_id}: {reporting_errors}"
+        )
 
     # Build summary dict from summary_scores_df
     summary = {"total": 0, "scores": {}}
@@ -1079,5 +1641,8 @@ def _process_results(
                 "p50": round(latencies.quantile(0.5), 2),
                 "p90": round(latencies.quantile(0.9), 2),
             }
+
+    if reporting_errors:
+        summary["reporting_errors"] = reporting_errors
 
     return summary

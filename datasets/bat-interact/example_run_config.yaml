@@ -23,7 +23,7 @@ orchestrator: 'dataagent'
 ############################################################
 # The YAML config for the model to be used for generation.
 model_config: datasets/model_configs/querydata_model.yaml
-vuser_model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+vuser_model_config: datasets/model_configs/gemini_4_neon_model.yaml
 
 # The prompt generator module id for prompt generation.
 prompt_generator: 'NOOPGenerator'
@@ -43,7 +43,7 @@ setup_directory: datasets/bat-interact/setup
 scorers:
   exact_match: null
   llmrater:
-    model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+    model_config: datasets/model_configs/gemini_4_neon_model.yaml
   returned_sql: null
   set_match: null
   executable_sql: null

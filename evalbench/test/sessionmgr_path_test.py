@@ -1,5 +1,6 @@
 """Tests for session ID and resource path validation."""
 
+import contextvars
 import errno
 import importlib
 import os
@@ -20,7 +21,7 @@ if _PROTO_DIR not in sys.path:
     sys.path.insert(0, _PROTO_DIR)
 
 from util import sessionmgr
-from util.sessionmgr import SessionManager, validate_session_id
+from util.sessionmgr import SessionManager, safe_script_path, validate_session_id
 
 
 @pytest.fixture
@@ -90,6 +91,133 @@ def test_rejects_symlink_escape(session_root, manager, tmp_path):
     with pytest.raises(ValueError):
         manager.write_resource_files("sid", [_resource("link/x")])
     assert not (tmp_path / "x").exists()
+
+
+def test_safe_script_path_accepts_files_inside_session_dir(session_root):
+    session_dir = session_root / "sid"
+    session_dir.mkdir()
+    script = session_dir / "scripts" / "setup.sh"
+    script.parent.mkdir()
+    script.write_text("#!/bin/bash\n")
+    assert safe_script_path(str(session_dir), str(script)) == os.path.realpath(
+        str(script)
+    )
+    # Path may not exist on disk yet during EvalConfig before resource writes.
+    pending = session_dir / "new_dir" / "teardown.sh"
+    assert safe_script_path(str(session_dir), str(pending)) == os.path.realpath(
+        str(pending)
+    )
+
+
+def test_safe_script_path_allows_symlink_above_session_dir(tmp_path):
+    real_root = tmp_path / "real_root"
+    real_root.mkdir()
+    link_root = tmp_path / "link_root"
+    os.symlink(real_root, link_root)
+    session_dir = link_root / "sid"
+    (real_root / "sid").mkdir()
+    script = session_dir / "setup.sh"
+    script.write_text("#!/bin/bash\n")
+    expected = os.path.realpath(str(script))
+    assert safe_script_path(str(session_dir), str(script)) == expected
+    # Also accept a script path already expressed via the canonical root.
+    canonical_script = real_root / "sid" / "setup.sh"
+    assert (
+        safe_script_path(str(session_dir), str(canonical_script)) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        None,
+        "",
+        "   ",
+        False,
+        0,
+        [],
+        {},
+        123,
+        ["setup.sh"],
+        True,
+        "setup.sh",
+        "../setup.sh",
+        "/etc/passwd",
+        "/bin/sh",
+    ],
+)
+def test_safe_script_path_rejects_invalid_or_outside_paths(
+    session_root, bad_path
+):
+    session_dir = session_root / "sid"
+    session_dir.mkdir()
+    with pytest.raises(ValueError):
+        safe_script_path(str(session_dir), bad_path)
+
+
+def test_safe_script_path_rejects_traversal_sibling_dir_and_nul(session_root):
+    session_dir = session_root / "sid"
+    session_dir.mkdir()
+    subdir = session_dir / "sub"
+    subdir.mkdir()
+    for bad in (
+        str(session_dir),
+        str(subdir),
+        f"{session_dir}/setup.sh\x00.txt",
+        f"{session_dir}/../other/evil.sh",
+        f"{session_dir}/sub/../../sid/setup.sh",
+        str(session_root / "sid_other" / "setup.sh"),
+    ):
+        with pytest.raises(ValueError):
+            safe_script_path(str(session_dir), bad)
+
+
+def test_safe_script_path_rejects_symlinks(session_root, tmp_path):
+    session_dir = session_root / "sid"
+    session_dir.mkdir()
+    outside_file = tmp_path / "outside.sh"
+    outside_file.write_text("#!/bin/bash\n")
+    inside_file = session_dir / "real.sh"
+    inside_file.write_text("#!/bin/bash\n")
+
+    ext_file_link = session_dir / "ext_link.sh"
+    os.symlink(outside_file, ext_file_link)
+    int_file_link = session_dir / "int_link.sh"
+    os.symlink(inside_file, int_file_link)
+    ext_dir_link = session_dir / "ext_dir"
+    os.symlink(tmp_path, ext_dir_link)
+    real_subdir = session_dir / "sub"
+    real_subdir.mkdir()
+    int_dir_link = session_dir / "int_dir"
+    os.symlink(real_subdir, int_dir_link)
+    dangling_link = session_dir / "dangling.sh"
+    os.symlink(session_dir / "missing.sh", dangling_link)
+
+    for linked in (
+        ext_file_link,
+        int_file_link,
+        ext_dir_link / "outside.sh",
+        int_dir_link / "setup.sh",
+        dangling_link,
+    ):
+        with pytest.raises(ValueError):
+            safe_script_path(str(session_dir), str(linked))
+
+    symlinked_session = session_root / "sym_sid"
+    os.symlink(session_dir, symlinked_session)
+    with pytest.raises(ValueError):
+        safe_script_path(str(symlinked_session), str(symlinked_session / "real.sh"))
+
+
+def test_safe_script_path_rejects_fifo(session_root):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo is unavailable on this platform")
+    session_dir = session_root / "sid"
+    session_dir.mkdir()
+    fifo_path = session_dir / "pipe.sh"
+    os.mkfifo(fifo_path)
+    with pytest.raises(ValueError):
+        safe_script_path(str(session_dir), str(fifo_path))
 
 
 def test_prune_removes_symlink_but_keeps_target(session_root, manager):
@@ -200,13 +328,66 @@ def _fail_makedirs(*args, **kwargs):
 ])
 def test_cli_generator_rejects_unsafe_config_session_id(
         monkeypatch, module_name, class_name):
-    # The client uploads the model config. Its session_id must not move
-    # fake_home out of the session directory.
+    # Server mode ignores config session_id and rejects unset or "default"
+    # RPC context values before creating any directories.
+    from util.context import rpc_id_var
+
     generator_class = getattr(importlib.import_module(module_name), class_name)
     monkeypatch.setattr(sys, "argv", ["/evalbench/eval_server.py"])
     monkeypatch.setattr(os, "makedirs", _fail_makedirs)
     with pytest.raises(ValueError):
-        generator_class({"session_id": "../victim"})
+        contextvars.Context().run(generator_class, {"session_id": "../victim"})
+    with pytest.raises(ValueError):
+        contextvars.Context().run(
+            generator_class, {"session_id": "a" * 32}
+        )
+
+    def _with_default():
+        rpc_id_var.set("default")
+        generator_class({"session_id": "a" * 32})
+
+    with pytest.raises(ValueError):
+        contextvars.Context().run(_with_default)
+
+
+@pytest.mark.parametrize("module_name, class_name", [
+    ("generators.models.gemini_cli", "GeminiCliGenerator"),
+    ("generators.models.claude_code", "ClaudeCodeGenerator"),
+    ("generators.models.codex_cli", "CodexCliGenerator"),
+    ("generators.models.agy_cli", "AgyCliGenerator"),
+])
+def test_cli_generator_ignores_config_session_id_in_server_mode(
+        monkeypatch, module_name, class_name):
+    # A caller can upload model_config.yaml with another tenant's session_id.
+    # In server mode, fake_home must always use rpc_id_var, never config.
+    from util.context import rpc_id_var
+
+    caller_sid = "caller_session_0123456789abcdef0"
+    victim_sid = "victim_session_fedcba98765432100"
+    created_paths = []
+
+    class _StopAfterMakedirs(Exception):
+        pass
+
+    def _record_makedirs(path, *args, **kwargs):
+        created_paths.append(path)
+        raise _StopAfterMakedirs()
+
+    generator_class = getattr(importlib.import_module(module_name), class_name)
+    monkeypatch.setattr(sys, "argv", ["/evalbench/eval_server.py"])
+    monkeypatch.setattr(os, "makedirs", _record_makedirs)
+
+    def _run():
+        rpc_id_var.set(caller_sid)
+        with pytest.raises(_StopAfterMakedirs):
+            generator_class({"session_id": victim_sid})
+
+    contextvars.Context().run(_run)
+    assert created_paths
+    assert created_paths[0] == os.path.join(
+        "/tmp_sessions", caller_sid, "fake_home"
+    )
+    assert victim_sid not in created_paths[0]
 
 
 async def _start_server():

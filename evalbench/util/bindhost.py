@@ -8,18 +8,17 @@ WILDCARD_HOST = "[::]"
 
 
 def resolve_bind_host(
-    localhost: bool, cloud_run: bool, env_host: Optional[str]
+    localhost: bool, env_host: Optional[str]
 ) -> str:
     """Returns the host for the gRPC port of the eval server.
 
     EVALBENCH_HOST has priority. With --localhost the server has no
-    authentication, so the default is the loopback interface. Cloud Run sends
-    requests to the container through its network interface, so the server
-    binds all interfaces there. The ALTS server also binds all interfaces.
+    authentication, so the default is the loopback interface. The ALTS server
+    binds all interfaces.
     """
     if env_host:
         return env_host
-    if localhost and not cloud_run:
+    if localhost:
         return LOOPBACK_HOST
     return WILDCARD_HOST
 

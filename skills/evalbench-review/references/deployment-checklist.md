@@ -21,7 +21,7 @@ tests will tell you.
 
 | Mode | Detected by | supervisord conf | Processes started |
 |---|---|---|---|
-| GKE | `KUBERNETES_SERVICE_HOST` is set | `supervisord_evalbench.conf` | `evalbench/eval_server.py` only |
+| GKE | `KUBERNETES_SERVICE_HOST` is set | `supervisord_evalbench.conf` | `evalbench/eval_server.py` + `exit_on_fatal` eventlistener (stops PID 1 on `PROCESS_STATE_FATAL`) |
 | Cloud Run | `CLOUD_RUN == "True"` | `supervisord_cloudrun.conf` | viewer frontend + `viewer/run_precompute.py` — **no gRPC eval server** |
 | Local / container | neither | `supervisord_combined.conf` | frontend + eval server + precompute, `PRECOMPUTE_INTERVAL=30` |
 
@@ -36,15 +36,15 @@ Consequences to check:
 - Code reachable only from the frontend still runs on GKE if it's imported at
   module load. Cloud Run has no eval server, so eval-server-only work silently
   never happens there.
-- `eval_server.py` serves with ALTS on `[::]` by default (GKE only), serves
-  without ALTS on `[::]` when `CLOUD_RUN` is set, and binds `127.0.0.1` with
-  `--localhost` unless `EVALBENCH_HOST` is set (`util/bindhost.py`, #722).
+- `eval_server.py` serves with ALTS on `[::]` by default (GKE only) and binds
+  `127.0.0.1` without ALTS with `--localhost`, unless `EVALBENCH_HOST` is set
+  (`util/bindhost.py`, #722). `CLOUD_RUN` does not affect `eval_server.py`.
   A container that publishes port `50051` and starts the server with
   `--localhost` must set `EVALBENCH_HOST=0.0.0.0`, and matching local/CI
   clients must set `EVALBENCH_INSECURE=true` (`#336`, `#629`).
-  `supervisord_combined.conf` starts `eval_server.py` without `--localhost` and
-  ignores `-e OPTION=--localhost`, so insecure local clients fail with ALTS
-  handshake errors (`Input frame length is out of range` or `Socket closed`).
+  `supervisord_combined.conf` starts `eval_server.py --localhost`, so the local
+  container serves gRPC without ALTS on `127.0.0.1`. `-e OPTION=--localhost`
+  has no effect.
 
 ## Does the image still build?
 
@@ -160,7 +160,7 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   `EVALBENCH_SERVER_CONTAINER: evalbench-test-eval` (#761). A change to
   `evalbench.yaml` that skips `evalbench-test.yaml` leaves the test environment
   diverged.
-- **Capacity.** Prod requests equal limits at **20 CPU / 80Gi**. Raising default
+- **Capacity.** Prod requests equal limits at **30 CPU / 112Gi**. Raising default
   `runners:` concurrency, per-scenario memory, or adding an in-memory cache is a
   capacity change against that ceiling — flag it explicitly.
 - **Singleton Deployment & HPA/PVC invariant.** `pvc.yaml` is `ReadWriteOnce`,
@@ -207,7 +207,7 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
 `us-central1-docker.pkg.dev/evalbench-dev/cr-images/eval_server:latest` (also
 updated by `.ci/release.cloudbuild.yaml`).
 
-- **4 CPU / 8Gi**, versus GKE's 20/80Gi. Work sized for the cluster OOMs here.
+- **4 CPU / 8Gi**, versus GKE's 30/112Gi. Work sized for the cluster OOMs here.
 - `--port=3000`, `CLOUD_RUN=True`, `min-instances=1`, `--no-cpu-throttling`,
   internal ingress on `cr-infra-vpc-network`.
 - GCS volume at `/tmp_session_files`; no PVC. The Cloud Run service account
@@ -225,12 +225,13 @@ updated by `.ci/release.cloudbuild.yaml`).
 
 ## Cloud Build pipelines (`.ci/*.cloudbuild.yaml`)
 
-Five Cloud Build pipelines gate and ship EvalBench:
+Six Cloud Build pipelines gate and ship EvalBench:
 
 | Pipeline | Role | What breaks it |
 |---|---|---|
 | `.ci/build.cloudbuild.yaml` | Main build & integration gate (push to `main`): `uv sync` + proto + full `pytest evalbench/test` (only CI job running `bigtable_test.py` and `spanner_test.py`), builds `:COMMIT_SHA` with `:build-cache`, runs a real eval with `datasets/bat/example_run_config.yaml`, verifies via `.ci/verify_build.py`. | Breaking `datasets/bat/example_run_config.yaml`, renaming/removing scorer keys it uses, or breaking `.ci/verify_build.py`. |
 | `.ci/harness.cloudbuild.yaml` | Agent harness smoke tests (`agy_cli`, `claude_code`, etc.) against `.ci/run_config.yaml` / `.ci/skills_run_config.yaml`, graded by `.ci/verify_harness.py`. | Breaking CLI invocation, skill install, or trajectory/output format expected by `.ci/verify_harness.py`. |
+| `.ci/harness-cache.cloudbuild.yaml` | Post-merge harness cache builder (push to `main`): builds `evalbench_service/Dockerfile` with `--cache-from` and pushes `evalbench-harness-ci:cache`. | Breaking `evalbench_service/Dockerfile` or changing the `:cache` tag path pulled by `.ci/harness.cloudbuild.yaml` and `.ci/nl2sql.cloudbuild.yaml`. |
 | `.ci/nl2sql.cloudbuild.yaml` | NL2SQL presubmit smoke eval (`QueryData` against `.ci/nl2sql_run_config.yaml`), graded by `.ci/verify_nl2sql.py`. | Breaking QueryData or NL2SQL orchestrator/scorer output format. |
 | `.ci/release.cloudbuild.yaml` | Automated weekly release pipeline (#629, #656): resolves `:COMMIT_SHA` built by the Build trigger, smoke-tests over gRPC with `--localhost` + `EVALBENCH_INSECURE=true`, tags `vYYYY.MM.DD.<sha>`, deploys to GKE with automatic rollback (ignoring `Terminating`/`Evicted` pods and scanning startup logs up to `"Server started"`), moves `:latest`, and deploys to Cloud Run. (Manual `make build && make push && make redeploy` still exists for ad-hoc pushes.) | Breaking ALTS vs. `--localhost` smoke tests, health probes (`/healthz`, `/readyz`), rollout readiness, or Cloud Run boot. |
 | `.ci/pypi.cloudbuild.yaml` | Triggered on `vX.Y.Z` tags from `release-please`: verifies tag matches `pyproject.toml` version, stages wheel/sdist to OSS Exit Gate Artifact Registry for PyPI publishing. | Version/tag mismatch, broken wheel/sdist metadata, or unpinned build tooling. |
@@ -252,9 +253,11 @@ Five Cloud Build pipelines gate and ship EvalBench:
   load `lib.sh` from `/release/ci` (which sets `HOME` inside `/release`), store
   `image_repo.txt` / `image_digest.txt` / `release_tag.txt` in `/release`, and
   never read `/workspace` again after `resolve-release`.
-- **Gate cache pushes and bound verification scripts (#634, #643).** Push
-  `:build-cache` or `:cache` tags only after verification steps pass, and add
-  explicit timeouts to verification scripts so hung checks fail cleanly.
+- **Isolate cache pushes and bound verification scripts (#634, #643, #806).**
+  Push `evalbench-harness-ci:cache` only from post-merge `main` builds
+  (`.ci/harness-cache.cloudbuild.yaml`) under a dedicated writer identity, keep
+  PR presubmits read-only on Artifact Registry, and add explicit timeouts to
+  verification scripts so hung checks fail cleanly.
 - **Downstream Cloud Build entrypoint contract.** External CI pipelines invoke
   the published image with `entrypoint: bash`, `cd /evalbench`, and
   `python3 evalbench/evalbench.py --experiment_config=/workspace/...`. Preserve
@@ -274,8 +277,9 @@ docker build -f evalbench_service/Dockerfile -t evalbench-review .
 kubectl apply --dry-run=client -f evalbench_service/k8s/<changed>.yaml   # client-side only
 ```
 
-Optional smoke test of the built image: `make container` (binds 3000/50051 and
-mounts `~/.config/gcloud`), or `make shell` for an interactive poke.
+Optional smoke test of the built image: `make container` (serves the UI on
+`3000` and gRPC without ALTS on `127.0.0.1:50051`, and mounts
+`~/.config/gcloud`), or `make shell` for an interactive poke.
 
 **Never run during a review:** `make deploy`, `deploy-test`, `deploy-corprun`,
 `push`, `push-test`, `push-corprun`, `undeploy*`, `redeploy*`, `run-*-job`, or

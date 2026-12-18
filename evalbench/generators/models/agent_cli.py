@@ -12,6 +12,8 @@ import os
 import shutil
 import stat
 import sys
+from util.context import rpc_id_var
+from util.sessionmgr import validate_session_id
 
 
 def write_owner_only_file(
@@ -103,6 +105,18 @@ class AgentCliGenerator(QueryGenerator):
             bool(sys.argv)
             and os.path.basename(sys.argv[0]) == "eval_server.py"
         )
+
+    @staticmethod
+    def _server_session_id() -> str:
+        """Returns the validated RPC session ID in server mode.
+
+        Server mode ignores any session_id inside client-uploaded model configs
+        and rejects unset or "default" RPC context values.
+        """
+        session_id = rpc_id_var.get(None)
+        if session_id == "default":
+            raise ValueError("Invalid session_id: 'default'")
+        return validate_session_id(session_id)
 
     def _setup_gcloud_credentials(self, env: dict, real_home: str, fake_home: str):
         """Makes gcloud credentials available to the sandboxed CLI.

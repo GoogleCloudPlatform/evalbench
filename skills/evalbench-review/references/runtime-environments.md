@@ -26,7 +26,7 @@ local Docker/Podman containers, and standard Cloud Build containers.
 
 | Component | Default mode | Insecure / non-ALTS override | Bind / dial behavior |
 |---|---|---|---|
-| `evalbench/eval_server.py` | ALTS (`grpc.alts_server_credentials()`) | `--localhost` flag or `CLOUD_RUN` env var | ALTS and `CLOUD_RUN` bind `[::]:$PORT`. `--localhost` without `CLOUD_RUN` binds `127.0.0.1:$PORT` (`util/bindhost.py`, #722). `EVALBENCH_HOST` overrides both. |
+| `evalbench/eval_server.py` | ALTS (`grpc.alts_server_credentials()`) | `--localhost` flag | ALTS binds `[::]:$PORT`. `--localhost` binds `127.0.0.1:$PORT` (`util/bindhost.py`, #722). `EVALBENCH_HOST` overrides both. |
 | `evalbench/client/eval_client.py` (`--endpoint=local`) | ALTS (`grpc.alts_channel_credentials()`) | `EVALBENCH_INSECURE=true` | Dials `$EVALBENCH_HOST:$PORT` (defaults `localhost:50051`). |
 | `evalbench/client/eval_client.py` (`--endpoint=<host>`) | TLS + Google OIDC ID token | None | Dials `<host>:443` with `composite_channel_credentials` (SSL + `fetch_id_token`). |
 
@@ -50,6 +50,20 @@ local Docker/Podman containers, and standard Cloud Build containers.
   complete. Keep HTTP `/healthz` and `/readyz` on port `8000` (`util/health.py`)
   for Kubernetes probes and TCP health checks on port `50051` for DirectPath.
   Flag any PR that replaces HTTP `:8000` probes with gRPC probes on `:50051`.
+- **Caller allowlist, script allowlist, and session owner.** On the ALTS server,
+  `SessionManagerInterceptor` checks the ALTS identity of the caller against
+  `EVALBENCH_ALLOWED_CALLERS` (`util/callerauth.py`), and then checks the
+  session owner. gRPC gives the identity only to the handler, so these checks
+  run in `_guarded_handler`, before the RPC method and before
+  `create_session()`. Flag any PR that creates a session or runs an RPC method
+  before these interceptor checks, that logs a rejection at ERROR (the release
+  gate fails on it), or that adds a streaming RPC method that is not an async
+  generator. Inside `EvalConfig` and `Eval`, `EvalServicer` also checks
+  `EVALBENCH_SCRIPT_ALLOWED_CALLERS` and confines
+  `set_up_script`/`tear_down_script` inside `session_dir` (`safe_script_path`).
+  Flag any PR that writes resources or runs scripts before these `EvalServicer`
+  checks. `--localhost` skips caller checks, while script path confinement
+  still applies in all server modes.
 - **Blocking the gRPC asyncio event loop (#682).** `eval_server.py` runs one
   asyncio loop that drives RPCs and the `/healthz` heartbeat. Long evaluations
   must run on dedicated pools in `util/eval_executor.py` (`get_eval_executor()`
@@ -145,7 +159,10 @@ GKE runs the gRPC eval server in three distinct pod shapes: production
 Jobs (`evalbench/container/`).
 
 - **Production vs. test securityContext disparity (#761).** `evalbench.yaml`
-  runs as `runAsUser: 0` with `readOnlyRootFilesystem: false`, 20 CPU / 80Gi,
+  runs as `runAsUser: 0` with `readOnlyRootFilesystem: false`, 30 CPU / 112Gi,
+  a 200Gi generic ephemeral disk (`standard-rwo`) at `/tmp/uv-cache` (resets on
+  Pod recreation, not in-place container restart; `entrypoint.sh` prunes
+  unreachable cache entries on GKE startup),
   the 1000Gi RWO SSD PVC at `/tmp_sessions`, and GCS Fuse at `/tmp_session_files`
   (requiring `gke-gcsfuse/volumes: "true"`). `evalbench-test.yaml` runs as
   non-root `runAsUser: 65532` with `readOnlyRootFilesystem: true`,
@@ -160,9 +177,11 @@ Jobs (`evalbench/container/`).
   evictions and kills in-flight DirectPath sessions.
 - **Release rollout pod filtering (#629, #656).** `.ci/release.cloudbuild.yaml`
   must ignore `Terminating` and `Evicted` pods when checking serving digests or
-  selecting a pod for `Ping`, and must stop startup log scanning at
-  `"Server started"` so post-startup client errors do not trigger false
-  rollbacks.
+  selecting a pod for the readiness check, and must stop startup log scanning
+  at `"Server started"` so post-startup client errors do not trigger false
+  rollbacks. The readiness check is `.ci/release/wait_for_ready.py`, which
+  reads `/readyz` in the pod. Do not replace it with a gRPC `Ping` from the
+  pod: a server that limits its callers rejects the identity of the pod.
 - **Per-case containerized execution (#734, #752–#781, `docs/containerized_evals.md`).**
   - Remote run configs may set only `containerization: true|false` (or
     `{enabled: true|false}`). `reject_server_owned_settings()` in
@@ -216,19 +235,21 @@ and local `make container` runs.
   workspace packages (including `viewer`) build during `docker build` with
   network access. Regenerate `uv.lock` on every `pyproject.toml` edit, and add
   an early `COPY` line for any new `[tool.uv.workspace]` member.
-- **`entrypoint.sh` branches and combined-mode ALTS caveat (#319).**
+- **`entrypoint.sh` branches and the local container (#319).**
   `entrypoint.sh` selects `supervisord_evalbench.conf` (GKE),
   `supervisord_cloudrun.conf` (Cloud Run, no gRPC server), or
   `supervisord_combined.conf` (local container). `supervisord_combined.conf`
-  starts `python evalbench/eval_server.py` without `--localhost` and ignores
-  `-e OPTION=--localhost`. Connecting an insecure local client to it fails with
-  ALTS handshake errors (`Input frame length is out of range` or
-  `Socket closed`). Local containers serving insecure gRPC must invoke
-  `eval_server.py --localhost` directly with `EVALBENCH_HOST=0.0.0.0` (as in
-  `.ci/release.cloudbuild.yaml`).
+  starts `python evalbench/eval_server.py --localhost`, because ALTS works only
+  on Google Cloud compute. The server has no authentication there, binds
+  `127.0.0.1`, and local clients must set `EVALBENCH_INSECURE=true`.
+  `-e OPTION=--localhost` has no effect. Never add `--localhost` to
+  `supervisord_evalbench.conf`: GKE must keep ALTS.
 - **Docker vs. Podman, host mounts, and `.dockerignore` (#449).** `Makefile`
-  falls back to Podman when Docker is absent. Docker runs with `--net=host`,
-  while Podman passes `--sysctl net.ipv6.conf.all.disable_ipv6=1`. Both mount
+  falls back to Podman when Docker is absent. Docker runs with `--net=host`, so
+  the `--localhost` server binds `127.0.0.1` of the host. Podman passes
+  `--sysctl net.ipv6.conf.all.disable_ipv6=1` and publishes the port, so
+  `make container` sets `EVALBENCH_HOST=0.0.0.0` in the container and publishes
+  `127.0.0.1:50051:50051` only. Both mount
   `~/.config/gcloud:/root/.config/gcloud` and
   `~/.gemini/antigravity-cli:/root/.gemini/antigravity-cli:ro`. Root containers
   writing into bind-mounted `~/.gemini` or `~/.config/gcloud` leave root-owned
