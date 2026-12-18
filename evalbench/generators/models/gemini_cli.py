@@ -8,6 +8,7 @@ import logging
 import re
 import shutil
 from typing import Optional, Union, Dict, List
+from util.safepath import contained_path
 
 # Quota and server errors in a Gemini "[API Error: ...]" message. A bare
 # "quota" does not match, because a missing quota project is a config error.
@@ -260,6 +261,75 @@ class GeminiCliGenerator(AgentCliGenerator):
 
         logging.info(f"NPM authentication updated successfully at {npmrc_file}")
 
+    @staticmethod
+    def _validate_skill_name(skill_name: str) -> str:
+        """Validates a string skill entry as a single directory name."""
+        if (
+            not isinstance(skill_name, str)
+            or not skill_name.strip()
+            or "\x00" in skill_name
+            or "/" in skill_name
+            or "\\" in skill_name
+            or skill_name in (".", "..")
+            or os.path.isabs(skill_name)
+            or os.path.basename(skill_name) != skill_name
+        ):
+            raise ValueError(f"Invalid skill name: {skill_name!r}")
+        return skill_name
+
+    def _resolve_string_skill_paths(
+        self, real_skills_dir: str, skill_name: str
+    ) -> tuple[str, str]:
+        """Resolves source and sandbox skill paths inside their base directories."""
+        self._validate_skill_name(skill_name)
+
+        for label, path in (
+            ("fake home", self.fake_home),
+            ("gemini directory", self.gemini_home),
+            ("skills directory", self.skills_dir),
+        ):
+            if os.path.islink(os.path.normpath(path)):
+                raise ValueError(f"Refusing to use symlinked {label}: {path!r}")
+        contained_path(
+            self.fake_home, os.path.relpath(self.skills_dir, self.fake_home)
+        )
+
+        raw_real_skill_path = os.path.join(
+            os.path.realpath(real_skills_dir), skill_name
+        )
+        if os.path.islink(raw_real_skill_path):
+            raise ValueError(
+                f"Refusing to copy symlinked skill path: {skill_name!r}"
+            )
+        real_skill_path = contained_path(real_skills_dir, skill_name)
+
+        raw_fake_skill_path = os.path.join(
+            os.path.realpath(self.skills_dir), skill_name
+        )
+        if os.path.islink(raw_fake_skill_path):
+            raise ValueError(
+                f"Refusing to replace symlinked skill path: {skill_name!r}"
+            )
+        fake_skill_path = contained_path(self.skills_dir, skill_name)
+
+        return real_skill_path, fake_skill_path
+
+    @staticmethod
+    def _validate_skill_tree(skill_root: str) -> None:
+        """Ensures symlinks inside a skill directory target regular files inside `skill_root`."""
+        real_root = os.path.realpath(skill_root)
+        for dirpath, dirnames, filenames in os.walk(real_root, followlinks=False):
+            for entry in (*dirnames, *filenames):
+                entry_path = os.path.join(dirpath, entry)
+                if not os.path.islink(entry_path):
+                    continue
+                rel_path = os.path.relpath(entry_path, real_root)
+                target_path = contained_path(real_root, rel_path)
+                if not os.path.isfile(target_path):
+                    raise ValueError(
+                        f"Skill directory contains non-file symlink target: {rel_path!r}"
+                    )
+
     def _setup_skills(self, skills: list):
         """Sets up skills by copying them or performing specified actions."""
         if not skills:
@@ -273,8 +343,11 @@ class GeminiCliGenerator(AgentCliGenerator):
         for skill_config in skills:
             if isinstance(skill_config, str):
                 skill_name = skill_config
-                real_skill_path = os.path.join(real_skills_dir, skill_name)
-                fake_skill_path = os.path.join(self.skills_dir, skill_name)
+                real_skill_path, fake_skill_path = (
+                    self._resolve_string_skill_paths(
+                        real_skills_dir, skill_name
+                    )
+                )
 
                 if not os.path.exists(real_skill_path):
                     logging.warning(
@@ -282,9 +355,17 @@ class GeminiCliGenerator(AgentCliGenerator):
                     )
                     continue
 
+                if real_skill_path == fake_skill_path:
+                    continue
+
+                self._validate_skill_tree(real_skill_path)
+
                 logging.info(f"Syncing skill: {skill_name}")
                 if os.path.exists(fake_skill_path):
-                    shutil.rmtree(fake_skill_path)
+                    if os.path.isdir(fake_skill_path):
+                        shutil.rmtree(fake_skill_path)
+                    else:
+                        os.unlink(fake_skill_path)
                 try:
                     shutil.copytree(real_skill_path, fake_skill_path)
                 except Exception as e:
