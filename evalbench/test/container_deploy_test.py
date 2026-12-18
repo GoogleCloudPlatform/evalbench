@@ -207,6 +207,9 @@ class TestServerDeploymentManifests(unittest.TestCase):
             env["EVALBENCH_WORKER_POOLS"]["value"],
             "evalbench-worker-pool-1,evalbench-worker-pool-2",
         )
+        self.assertEqual(
+            env["EVALBENCH_MAX_CONCURRENT_PER_POOL"]["value"], "150"
+        )
         # Keep the kill switch unset in manifests so redeploys never overwrite
         # an active `kubectl set env` rollback.
         self.assertNotIn("EVALBENCH_CONTAINERIZATION_ENABLED", env)

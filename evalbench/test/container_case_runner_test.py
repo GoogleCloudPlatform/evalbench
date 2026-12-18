@@ -22,7 +22,13 @@ import unittest
 
 import yaml
 
-from container.backend import RESULT_BEGIN, RESULT_END, extract_result_payload
+from container.backend import (
+    RESULT_BEGIN,
+    RESULT_CHUNK,
+    RESULT_CHUNK_BYTES,
+    RESULT_END,
+    extract_result_payload,
+)
 from container.spec import EvalCaseSpec
 
 _REPO_ROOT = os.path.dirname(
@@ -68,9 +74,40 @@ class TestEmit(unittest.TestCase):
         self.assertEqual(extract_result_payload(logs), payload)
 
     def test_the_markers_appear_only_where_the_runner_wrote_them(self):
-        _, logs = self._round_trip(f"{RESULT_BEGIN} {RESULT_END} ===")
+        _, logs = self._round_trip(
+            f"{RESULT_BEGIN} {RESULT_CHUNK} {RESULT_END} ==="
+        )
         self.assertEqual(logs.count(RESULT_BEGIN), 1)
         self.assertEqual(logs.count(RESULT_END), 1)
+        # Only emitted chunk lines carry RESULT_CHUNK; the prompt copy escaped.
+        chunk_lines = [
+            line for line in logs.splitlines() if line.startswith(RESULT_CHUNK)
+        ]
+        self.assertEqual(logs.count(RESULT_CHUNK), len(chunk_lines))
+
+    def test_large_payload_splits_into_bounded_chunks_and_survives_interleaving(
+        self,
+    ):
+        long_prompt = ("x=y " + RESULT_CHUNK + " ") * 400
+        payload, raw = self._round_trip(long_prompt)
+        chunk_lines = [
+            line for line in raw.splitlines() if line.startswith(RESULT_CHUNK)
+        ]
+        self.assertGreater(len(chunk_lines), 2)
+        for line in chunk_lines:
+            self.assertLessEqual(
+                len(line.encode("utf-8")),
+                len(RESULT_CHUNK) + RESULT_CHUNK_BYTES,
+            )
+        # Splice simulated stderr lines between every emitted stdout line.
+        interleaved = []
+        for idx, line in enumerate(raw.splitlines()):
+            interleaved.append(line)
+            interleaved.append(f"ERROR stderr traceback line {idx}: }}")
+        self.assertEqual(
+            extract_result_payload("\n".join(interleaved) + "\n"),
+            payload,
+        )
 
 
 class TestCaseRunnerSubprocess(unittest.TestCase):
@@ -158,8 +195,19 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
 
         begin = proc.stdout.index(RESULT_BEGIN) + len(RESULT_BEGIN)
         end = proc.stdout.index(RESULT_END)
-        # Everything between the sentinels must be exactly the JSON payload.
-        json.loads(proc.stdout[begin:end].strip())
+        # Every non-empty line between the sentinels must be a bounded
+        # RESULT_CHUNK line whose concatenation is the exact JSON payload.
+        chunk_lines = [
+            line for line in proc.stdout[begin:end].splitlines() if line
+        ]
+        self.assertTrue(chunk_lines)
+        for line in chunk_lines:
+            self.assertTrue(line.startswith(RESULT_CHUNK), line)
+            self.assertLessEqual(
+                len(line.encode("utf-8")),
+                len(RESULT_CHUNK) + RESULT_CHUNK_BYTES,
+            )
+        json.loads("".join(line[len(RESULT_CHUNK):] for line in chunk_lines))
         self.assertIn("case: running cuj_01", proc.stderr)
 
     def test_reports_a_bad_case_dir_as_a_payload_error_not_a_silent_crash(self):
