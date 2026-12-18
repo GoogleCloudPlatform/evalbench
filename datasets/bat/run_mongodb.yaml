@@ -18,7 +18,7 @@ query_types:
 ### Prompt and Generation Modules
 ############################################################
 # The YAML config for the model to be used for generation.
-model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+model_config: datasets/model_configs/gemini_4_neon_model.yaml
 # The prompt generator module id for prompt generation.
 prompt_generator: 'SQLGenBasePromptGenerator'
 #
