@@ -93,6 +93,31 @@ def validate_google_credentials_url(url) -> str:
     return url
 
 
+def validate_google_credentials_mcp_config(
+    server_config: dict,
+    url_keys: tuple[str, ...] = ("httpUrl", "url"),
+) -> None:
+    """Validates URL fields when an MCP config uses google_credentials auth.
+
+    Checks every non-None URL key in ``url_keys`` so that no alias can send a
+    Google access token to a host outside ``googleapis.com``. Raises
+    ``ValueError`` if any URL is invalid, or if a non-stdio config omits all
+    URL keys.
+    """
+    if server_config.get("authProviderType") != "google_credentials":
+        return
+    urls = [
+        server_config[key] for key in url_keys
+        if server_config.get(key) is not None
+    ]
+    if not urls:
+        if "command" in server_config:
+            return
+        validate_google_credentials_url(None)
+    for url in urls:
+        validate_google_credentials_url(url)
+
+
 def auth_headers(server_config: dict) -> dict | None:
     """Build request headers for an MCP server (configured headers + auth).
 

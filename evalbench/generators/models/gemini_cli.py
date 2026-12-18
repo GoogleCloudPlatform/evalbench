@@ -1,3 +1,4 @@
+from . import mcp_client
 from .agent_cli import AgentCliGenerator
 from .tool_naming import canonicalize_gemini_tool_name
 import subprocess
@@ -401,6 +402,10 @@ class GeminiCliGenerator(AgentCliGenerator):
                 del current_settings["mcpServers"][server]
 
         for server_name, config in mcp_servers_config.items():
+            # Gemini CLI sends Google credentials to httpUrl or url directly.
+            mcp_client.validate_google_credentials_mcp_config(
+                config, url_keys=("httpUrl", "url")
+            )
             current_settings["mcpServers"][server_name] = config
 
         with open(settings_path, "w") as f:

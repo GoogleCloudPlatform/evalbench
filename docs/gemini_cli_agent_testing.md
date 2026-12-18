@@ -316,7 +316,7 @@ setup:
 
 #### How It Works
 
-1. **Setup Phase**: `GeminiCliGenerator._setup_mcp_servers()` writes the MCP server configuration into `settings.json` in a sandboxed fake home directory (`.venv/fake_home/.gemini/settings.json`).
+1. **Setup Phase**: `GeminiCliGenerator._setup_mcp_servers()` writes the MCP server configuration into `settings.json` in a sandboxed fake home directory (`.venv/fake_home/.gemini/settings.json`). For `authProviderType: google_credentials`, the URL must be `https` on a host below `googleapis.com`. EvalBench stops with an error for any other URL, so that the token does not go to a third party.
 2. **Verification**: By default, EvalBench verifies each MCP server by running Gemini CLI and asking it to list loaded tools. If no MCP-specific tools are found, the run fails with a `RuntimeError`. This ensures the server is reachable before evaluation begins.
 3. **Execution**: During evaluation, Gemini CLI connects to the configured MCP server(s) and uses the exposed tools to complete tasks.
 
