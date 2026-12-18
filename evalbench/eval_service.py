@@ -1538,6 +1538,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 try:
                     await read_task
                 except asyncio.CancelledError:
+                    # Expected during stream cleanup after cancelling read_task.
                     pass
             AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
             logging.info(

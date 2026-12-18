@@ -357,7 +357,11 @@ class _RestrictedMcpTransport(httpx.AsyncBaseTransport):
                     try:
                         await resp.stream.aclose()
                     except Exception:
-                        pass
+                        # Best-effort stream close so redirect rejection always wins.
+                        logging.debug(
+                            "Failed to close redirected MCP response stream",
+                            exc_info=True,
+                        )
                 raise McpToolsNotPermittedError(
                     f"HTTP redirects (status {resp.status}) are not permitted "
                     "for MCP tool sources on eval_server"
@@ -403,17 +407,6 @@ def _make_restricted_httpx_client_factory(
         return httpx.AsyncClient(**kwargs)
 
     return _factory
-
-
-def _restricted_httpx_client_factory(
-    headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
-) -> httpx.AsyncClient:
-    """Creates an httpx.AsyncClient with SSRF pinning, no redirects, and trust_env=False."""
-    return _make_restricted_httpx_client_factory()(
-        headers=headers, timeout=timeout, auth=auth
-    )
 
 
 class McpToolsGenerator(QueryGenerator):

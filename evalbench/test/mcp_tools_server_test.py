@@ -1,6 +1,5 @@
 """Tests for McpToolsGenerator server restrictions, SSRF guard, and gRPC error mapping."""
 
-import asyncio
 import builtins
 import json
 import logging
@@ -46,7 +45,6 @@ from generators.models.mcp_tools import (  # noqa: E402
 from util import config as config_mod  # noqa: E402
 from util import netguard  # noqa: E402
 from util import sessionmgr  # noqa: E402
-from util.context import rpc_id_var  # noqa: E402
 
 
 def _gai(ip: str, port: int = 443, family: int | None = None):
@@ -810,6 +808,14 @@ class OrchestratorWarningLoggingTest(unittest.TestCase):
             any("rejected endpoint" in r.getMessage() for r in warning_records)
         )
         self.assertTrue(all(r.exc_info is None for r in warning_records))
+
+    def test_filtered_endpoints_rejects_non_dict_entry(self):
+        orch = McpReadabilityOrchestrator.__new__(McpReadabilityOrchestrator)
+        orch.endpoint_type_filter = {"PROD"}
+        orch.endpoints = ["not-a-mapping"]
+
+        with self.assertRaises(McpToolsInvalidConfigError):
+            orch._filtered_endpoints()
 
 
 async def _empty_stream():

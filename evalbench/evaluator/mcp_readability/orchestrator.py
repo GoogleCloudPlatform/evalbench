@@ -121,7 +121,19 @@ class McpReadabilityOrchestrator(Orchestrator):
         if not endpoints_config:
             raise ValueError("mcp_readability requires 'endpoints_config'")
         parsed = load_yaml_config(endpoints_config) or {}
-        self.endpoints = parsed.get("endpoints") or []
+        if not isinstance(parsed, dict):
+            raise McpToolsInvalidConfigError(
+                "mcp_readability: endpoints_config must be a mapping"
+            )
+        raw_endpoints = parsed.get("endpoints")
+        if raw_endpoints is None:
+            self.endpoints = []
+        elif not isinstance(raw_endpoints, list):
+            raise McpToolsInvalidConfigError(
+                "mcp_readability: 'endpoints' must be a list"
+            )
+        else:
+            self.endpoints = raw_endpoints
         if not self.endpoints:
             logging.warning(
                 "mcp_readability: no endpoints found in %s", endpoints_config
@@ -347,6 +359,10 @@ class McpReadabilityOrchestrator(Orchestrator):
             return list(self.endpoints)
         kept = []
         for ep in self.endpoints:
+            if not isinstance(ep, dict):
+                raise McpToolsInvalidConfigError(
+                    "mcp_readability: each endpoint entry must be a mapping"
+                )
             if _validate_endpoint_type(ep.get("endpoint_type")) in (
                 self.endpoint_type_filter
             ):
