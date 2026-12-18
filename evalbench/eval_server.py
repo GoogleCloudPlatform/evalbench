@@ -62,6 +62,13 @@ _LOCALHOST = flags.DEFINE_bool(
     "GCP, so this is useful for local testing. Set EVALBENCH_HOST to bind "
     "another interface.",
 )
+_ALLOW_LOCAL_DEA_ENV = flags.DEFINE_bool(
+    "allow_local_dea_env",
+    False,
+    "Allow DataEngineeringAgentGenerator model_env='local' on this server. "
+    "Disabled by default so client configs cannot target local ports on "
+    "the eval server.",
+)
 
 PORT = os.getenv("PORT", 50051)
 # Each inbound message on any EvalService RPC may be up to 32 MiB
@@ -102,7 +109,11 @@ async def _serve():
             ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
         ],
     )
-    servicer = EvalServicer(caller_policy=caller_policy)
+    servicer = (
+        EvalServicer(caller_policy=caller_policy, allow_local_dea_env=True)
+        if _ALLOW_LOCAL_DEA_ENV.value
+        else EvalServicer(caller_policy=caller_policy)
+    )
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,
