@@ -1,3 +1,4 @@
+from . import mcp_client
 from .agent_cli import AgentCliGenerator
 from .tool_naming import canonicalize_agy_tool_name, parse_agy_mcp_tool_call
 import subprocess
@@ -813,6 +814,10 @@ class AgyCliGenerator(AgentCliGenerator):
         ``authProviderType``, ``oauth.scopes``, and stdio fields pass through
         natively.
         """
+        # agy sends Google credentials to serverUrl, url, or httpUrl directly.
+        mcp_client.validate_google_credentials_mcp_config(
+            config, url_keys=("httpUrl", "url", "serverUrl")
+        )
         if "httpUrl" in config and "serverUrl" not in config:
             config["serverUrl"] = config.pop("httpUrl")
         return config
