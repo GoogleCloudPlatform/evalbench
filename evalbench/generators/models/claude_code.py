@@ -986,8 +986,9 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         else:
             command = [cli]
 
-        # -p "prompt" for non-interactive single-prompt mode
-        command.extend(["-p", cli_cmd.prompt])
+        # -p for non-interactive single-prompt mode. The prompt is the last
+        # argument (see below).
+        command.append("-p")
 
         # Auto-accept all tool uses (like --yolo in Gemini CLI)
         command.append("--dangerously-skip-permissions")
@@ -1017,6 +1018,9 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             for tool in allowed_tools:
                 command.extend(["--allowedTools", tool])
 
+        # `--` ends the options. Without it, the CLI reads a prompt that
+        # starts with `-` as an option.
+        command.extend(["--", cli_cmd.prompt])
         logging.info(f"Running Claude Code CLI: {' '.join(command)}")
 
         result, tool_durations = self._execute_cli_streaming(
