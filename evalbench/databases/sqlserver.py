@@ -10,6 +10,7 @@ from util.auth import get_adc_user_email
 from .util import (
     rows_to_dicts,
     get_db_secret,
+    validate_rollback_queries,
     with_cache_execute,
     DatabaseSchema,
 )
@@ -127,6 +128,10 @@ class SQLServerDB(DB):
     ) -> Tuple[Any, Any, Any]:
         if query.strip() == "":
             return None, None, None
+        if rollback:
+            error = validate_rollback_queries(query, eval_query)
+            if error:
+                return [], [], error
         if not use_cache or not self.cache_client or eval_query:
             return self._execute(query, eval_query, rollback)
         return with_cache_execute(
@@ -134,6 +139,7 @@ class SQLServerDB(DB):
             self._cache_scope(),
             self._execute,
             self.cache_client,
+            rollback=rollback,
         )
 
     def _execute(
@@ -142,6 +148,11 @@ class SQLServerDB(DB):
         eval_query: Optional[str] = None,
         rollback=False,
     ) -> Tuple[Any, Any, Any]:
+        if rollback:
+            error = validate_rollback_queries(query, eval_query)
+            if error:
+                return [], [], error
+
         def _run_execute(query: str, eval_query: Optional[str] = None, rollback=False):
             result: List = []
             eval_result: List = []

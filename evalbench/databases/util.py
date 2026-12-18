@@ -1,6 +1,7 @@
 from google.cloud import secretmanager_v1
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 import sqlparse
+from sqlparse import tokens as sqlparse_tokens
 import logging
 import hashlib
 import json
@@ -141,13 +142,336 @@ def rows_to_dicts(columns, rows) -> list[dict]:
 # "rows-v2:" keeps the columns that share a name (see rows_to_dicts).
 CACHE_KEY_PREFIX = "rows-v2:"
 
+_ROLLBACK_DISALLOWED_KEYWORDS = frozenset({
+    "ABORT",
+    "COMMIT",
+    "END",
+    "ROLLBACK",
+    "BEGIN",
+    "START",
+    "SAVEPOINT",
+    "RELEASE",
+    "PREPARE",
+    "DEALLOCATE",
+    "EXEC",
+    "EXECUTE",
+    "DO",
+    "CALL",
+    "IF",
+    "WHILE",
+    "XA",
+    "LOCK",
+    "UNLOCK",
+    "USE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "UNDROP",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "PRAGMA",
+    "REINDEX",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REPAIR",
+    "CACHE",
+    "CHECK",
+    "IMPORT",
+    "INSTALL",
+    "UNINSTALL",
+    "FLUSH",
+    "RESET",
+    "EXPORT",
+    "LOAD",
+})
+
+# Keywords disallowed even mid-statement at top level (outside literals,
+# quoted identifiers, qualified `.col`, and `AS col`), closing semicolon-free
+# multi-statement batches such as T-SQL on SQLServerDB.
+_ROLLBACK_DISALLOWED_EMBEDDED_KEYWORDS = frozenset({
+    "ABORT",
+    "COMMIT",
+    "ROLLBACK",
+    "BEGIN",
+    "SAVEPOINT",
+    "PREPARE",
+    "DEALLOCATE",
+    "EXEC",
+    "EXECUTE",
+    "WHILE",
+    "XA",
+    "UNLOCK",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "UNDROP",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "PRAGMA",
+    "REINDEX",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REPAIR",
+    "FLUSH",
+})
+
+# Context-sensitive keywords disallowed mid-statement only when paired with a
+# statement-specific following keyword (avoids false positives on bare column
+# names such as `SELECT start, check FROM metrics`).
+_ROLLBACK_DISALLOWED_EMBEDDED_PAIRS = {
+    "CACHE": frozenset({"INDEX"}),
+    "CHECK": frozenset({"TABLE"}),
+    "EXPORT": frozenset({"DATA"}),
+    "IMPORT": frozenset({"TABLE"}),
+    "INSTALL": frozenset({"PLUGIN", "COMPONENT"}),
+    "LOAD": frozenset({"DATA", "XML", "INDEX"}),
+    "LOCK": frozenset({"TABLE", "TABLES"}),
+    "RELEASE": frozenset({"SAVEPOINT"}),
+    "START": frozenset({"TRANSACTION", "REPLICA", "SLAVE"}),
+    "UNINSTALL": frozenset({"PLUGIN", "COMPONENT"}),
+}
+
+_ROLLBACK_DISALLOWED_SET_TARGETS = frozenset({
+    "AUTOCOMMIT",
+    "IMPLICIT_TRANSACTIONS",
+    "PASSWORD",
+    "TRANSACTION",
+})
+
+_ROLLBACK_STATEMENT_STARTERS = frozenset({
+    "SELECT",
+    "WITH",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "REPLACE",
+    "SHOW",
+    "EXPLAIN",
+    "DESCRIBE",
+    "DESC",
+    "VALUES",
+})
+
+_ROLLBACK_EXPR_PREDECESSORS = frozenset({
+    "=",
+    ",",
+    "+",
+    "-",
+    "*",
+    "/",
+    "(",
+    "||",
+})
+
+
+def validate_rollback_query(query: Optional[str]) -> Optional[str]:
+    """Rejects transaction-control, DDL, and session-escape SQL when rollback=True."""
+    if not query or not query.strip():
+        return None
+    for statement in sqlparse.parse(query):
+        tokens = []
+        for tok in statement.flatten():
+            if tok.ttype in sqlparse_tokens.Comment:
+                if tok.value.lstrip().startswith("/*!"):
+                    return "Executable comments ('/*!') are not allowed when rollback=True."
+                continue
+            if tok.is_whitespace:
+                continue
+            tokens.append(tok)
+
+        at_stmt_start = True
+        paren_depth = 0
+        case_depth = 0
+        in_set = False
+        in_update_dml = False
+        seen_update_set = False
+        seen_conflict = False
+
+        for i, tok in enumerate(tokens):
+            val = tok.value
+            if val == ";":
+                at_stmt_start = True
+                paren_depth = 0
+                case_depth = 0
+                in_set = False
+                in_update_dml = False
+                seen_update_set = False
+                seen_conflict = False
+                continue
+
+            if at_stmt_start and val == "(":
+                continue
+
+            if val == "(":
+                paren_depth += 1
+                continue
+            if val == ")":
+                paren_depth = max(0, paren_depth - 1)
+                continue
+
+            # sqlparse classifies double-quoted identifiers as Literal.String.Symbol.
+            is_double_quoted = tok.ttype == sqlparse_tokens.Literal.String.Symbol
+            is_literal = (
+                tok.ttype in sqlparse_tokens.Literal and not is_double_quoted
+            )
+            if is_literal:
+                at_stmt_start = False
+                continue
+
+            is_quoted_ident = is_double_quoted or (
+                bool(val) and val[0] in ("`", "[", '"', "'")
+            )
+            is_qualified = (
+                i >= 2
+                and tokens[i - 1].value == "."
+                and (
+                    tokens[i - 2].ttype not in sqlparse_tokens.Literal
+                    or tokens[i - 2].ttype == sqlparse_tokens.Literal.String.Symbol
+                )
+            )
+            prev_kw = tokens[i - 1].value.upper() if i > 0 else ""
+            next_kw = (
+                tokens[i + 1].value.upper() if i + 1 < len(tokens) else ""
+            )
+            is_alias = prev_kw == "AS"
+            kw = val.upper()
+
+            if at_stmt_start:
+                at_stmt_start = False
+                if not is_quoted_ident and kw in _ROLLBACK_DISALLOWED_KEYWORDS:
+                    return (
+                        f"Statement '{kw}' is not allowed when rollback=True."
+                    )
+                if not is_quoted_ident and kw == "SET":
+                    in_set = True
+                elif not is_quoted_ident and kw == "UPDATE":
+                    in_update_dml = True
+                continue
+
+            if not is_quoted_ident and not is_qualified and not is_alias:
+                if kw == "CASE":
+                    case_depth += 1
+                    continue
+                if kw == "END":
+                    if case_depth > 0:
+                        case_depth -= 1
+                        continue
+                    if paren_depth == 0:
+                        return "Statement 'END' is not allowed when rollback=True."
+                    continue
+
+            if paren_depth > 0:
+                continue
+
+            is_stmt_starter = (
+                not is_quoted_ident
+                and not is_qualified
+                and not is_alias
+                and kw in _ROLLBACK_STATEMENT_STARTERS
+                and next_kw != "("
+                and prev_kw not in _ROLLBACK_EXPR_PREDECESSORS
+            )
+            if in_set and is_stmt_starter:
+                in_set = False
+
+            if in_set:
+                if (
+                    not is_quoted_ident
+                    and not is_qualified
+                    and kw == "DEFAULT"
+                    and next_kw == "ROLE"
+                ):
+                    return (
+                        "SET 'DEFAULT ROLE' is not allowed when rollback=True."
+                    )
+                ident = kw.strip("`\"[]@")
+                if ident in _ROLLBACK_DISALLOWED_SET_TARGETS:
+                    return (
+                        f"SET '{ident}' is not allowed when rollback=True."
+                    )
+
+            if is_quoted_ident or is_qualified or is_alias:
+                continue
+
+            if kw == "CONFLICT" and prev_kw == "ON":
+                seen_conflict = True
+                continue
+
+            if kw == "UPDATE" and prev_kw not in ("FOR", "OF", "KEY"):
+                in_set = False
+                in_update_dml = True
+                seen_update_set = False
+                continue
+
+            if is_stmt_starter:
+                in_update_dml = False
+                seen_update_set = False
+                seen_conflict = False
+                continue
+
+            if kw in _ROLLBACK_DISALLOWED_EMBEDDED_KEYWORDS:
+                return (
+                    f"Statement '{kw}' is not allowed when rollback=True."
+                )
+            if (
+                kw in _ROLLBACK_DISALLOWED_EMBEDDED_PAIRS
+                and next_kw in _ROLLBACK_DISALLOWED_EMBEDDED_PAIRS[kw]
+            ):
+                return (
+                    f"Statement '{kw} {next_kw}' is not allowed when rollback=True."
+                )
+            if kw == "USE" and next_kw not in ("INDEX", "KEY", "FROM", ",", ")"):
+                return "Statement 'USE' is not allowed when rollback=True."
+            if kw == "IF" and next_kw != "(":
+                return "Statement 'IF' is not allowed when rollback=True."
+            if kw == "DO":
+                if seen_conflict:
+                    seen_conflict = False
+                else:
+                    return "Statement 'DO' is not allowed when rollback=True."
+            if kw == "SET":
+                if in_update_dml and not seen_update_set:
+                    seen_update_set = True
+                elif (
+                    prev_kw not in ("CHARACTER", "FROM", "JOIN")
+                    and next_kw not in ("FROM", ",", ")")
+                ):
+                    in_set = True
+    return None
+
+
+def validate_rollback_queries(*queries: Optional[str]) -> Optional[str]:
+    """Validates one or more SQL query strings for rollback=True execution."""
+    for query in queries:
+        error = validate_rollback_query(query)
+        if error:
+            return error
+    return None
+
 
 def with_cache_execute(
     query: str,
     cache_scope,
     execution_method,
     cache_client: Any,
+    rollback: bool = False,
 ) -> Tuple[Any, Any, Any]:
+    if rollback:
+        error = validate_rollback_query(query)
+        if error:
+            return [], None, error
+
     try:
         # Format the query for consistency
         query = sqlparse.format(query, reindent=True, keyword_case="upper")
@@ -176,7 +500,10 @@ def with_cache_execute(
         logging.warning(f"Failed to retrieve query from cache: {e}")
 
     # Execute the query using the internal execute method
-    result, _, error = execution_method(query)
+    if rollback:
+        result, _, error = execution_method(query, rollback=True)
+    else:
+        result, _, error = execution_method(query)
 
     # If successful, store the result in the cache
     if not error:

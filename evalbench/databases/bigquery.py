@@ -2,7 +2,11 @@ from google.cloud import bigquery
 import logging
 import re
 from .db import DB
-from .util import with_cache_execute, DatabaseSchema
+from .util import (
+    validate_rollback_queries,
+    with_cache_execute,
+    DatabaseSchema,
+)
 from util.rate_limit import rate_limit, ResourceExhaustedError
 from typing import List, Optional, Tuple, Any, Dict
 import json
@@ -48,28 +52,52 @@ class BQDB(DB):
         for command in commands:
             self.execute(command)
 
+    def _substitute_dataset(self, query: Optional[str]) -> Optional[str]:
+        if query is None:
+            return None
+        return query.replace("{{dataset}}", self.db_name)
+
+    def _validate_rollback(
+        self, query: str, eval_query: Optional[str] = None
+    ) -> Optional[str]:
+        return validate_rollback_queries(
+            self._substitute_dataset(query),
+            self._substitute_dataset(eval_query),
+        )
+
     def execute(
         self, query: str, eval_query: Optional[str] = None, use_cache=False, rollback=False
     ) -> Tuple[Any, Any, Any]:
         if query.strip() == "":
             return None, None, None
+        if rollback:
+            error = self._validate_rollback(query, eval_query)
+            if error:
+                return [], [], error
         if not use_cache or not self.cache_client or eval_query:
             return self._execute(query, eval_query, rollback)
         return with_cache_execute(
-            query, f"{self.project_id}.{self.db_name}", self._execute, self.cache_client
+            query,
+            f"{self.project_id}.{self.db_name}",
+            self._execute,
+            self.cache_client,
+            rollback=rollback,
         )
 
     def _execute(
         self, query: str, eval_query: Optional[str] = None, rollback=False
     ) -> Tuple[Any, Any, Any]:
+        if rollback:
+            error = self._validate_rollback(query, eval_query)
+            if error:
+                return [], [], error
+
         def _run_execute(query: str, eval_query: Optional[str] = None, rollback=False):
             result: List = []
             eval_result: List = []
             error = None
-            query_replaced = query.replace("{{dataset}}", self.db_name)
-            if eval_query is not None:
-                eval_query_replaced = eval_query.replace(
-                    "{{dataset}}", self.db_name)
+            query_replaced = self._substitute_dataset(query)
+            eval_query_replaced = self._substitute_dataset(eval_query)
             try:
                 if rollback:
                     try:
