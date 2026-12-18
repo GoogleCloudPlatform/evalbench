@@ -35,6 +35,10 @@ import threading
 
 from evaluator.orchestrator import Orchestrator
 from generators.models import get_generator
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from scorers.mcp_readability.fingerprint import tool_fingerprints
 from scorers.mcp_readability.registry import SCORER_REGISTRY
 from scorers.mcp_readability.scoring import EndpointContext
@@ -243,6 +247,10 @@ class McpReadabilityOrchestrator(Orchestrator):
 
         Any failure propagates (fail-fast); the run aborts and nothing persists.
         """
+        if not isinstance(endpoint, dict):
+            raise McpToolsInvalidConfigError(
+                "mcp_readability: each endpoint entry must be a mapping"
+            )
         product_name = endpoint.get("product_name", "")
         endpoint_type = _validate_endpoint_type(endpoint.get("endpoint_type"))
         endpoint_url = self._endpoint_ref(endpoint)
@@ -286,6 +294,14 @@ class McpReadabilityOrchestrator(Orchestrator):
                         "comparison_error": None,
                     }
                 )
+        except (McpToolsNotPermittedError, McpToolsInvalidConfigError) as e:
+            logging.warning(
+                "mcp_readability: rejected endpoint %s (%s): %s",
+                product_name,
+                endpoint_url,
+                e,
+            )
+            raise
         except Exception:
             logging.exception(
                 "mcp_readability: check failed for %s (%s); aborting run.",
@@ -307,8 +323,16 @@ class McpReadabilityOrchestrator(Orchestrator):
         the score-row id. Falls back to the file ``path`` for offline sources
         (which have no ``url``) so distinct endpoints don't collapse to "".
         """
-        src = endpoint.get("tools_source") or {}
-        return src.get("url") or src.get("path") or ""
+        src = endpoint.get("tools_source")
+        if not isinstance(src, dict):
+            return ""
+        url = src.get("url")
+        if isinstance(url, str) and url:
+            return url
+        path = src.get("path")
+        if isinstance(path, str) and path:
+            return path
+        return ""
 
     @staticmethod
     def _dump_temp_json(rows) -> str:
