@@ -1,0 +1,779 @@
+"""Unit and gRPC integration tests for dataset_config session confinement."""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import grpc
+import yaml
+
+_EVALBENCH_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO_ROOT = os.path.dirname(_EVALBENCH_DIR)
+_PROTO_DIR = os.path.join(_EVALBENCH_DIR, "evalproto")
+for _path in (_EVALBENCH_DIR, _PROTO_DIR):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import eval_service  # noqa: E402
+from client.eval_client import (  # noqa: E402
+    EvalbenchClient,
+    build_eval_config_request,
+)
+from dataset import dataset as dataset_mod  # noqa: E402
+from evalproto import (  # noqa: E402
+    eval_config_pb2,
+    eval_connect_pb2,
+    eval_request_pb2,
+    eval_service_pb2_grpc,
+)
+from generators.models.agent_grpc_proxy import (  # noqa: E402
+    AGENT_GRPC_PROXY_QUEUES,
+)
+from generators.models.grpc_proxy import PROXY_QUEUES  # noqa: E402
+from util import config as config_mod  # noqa: E402
+from util import get_SessionManager  # noqa: E402
+from util import sessionmgr  # noqa: E402
+
+
+def _has_error_or_traceback(records) -> bool:
+    for record in records:
+        if record.levelno >= 40 or record.exc_info is not None:
+            return True
+        if "Traceback (most recent call last)" in record.getMessage():
+            return True
+    return False
+
+
+async def _start_server():
+    server = grpc.aio.server(
+        interceptors=[
+            eval_service.SessionManagerInterceptor("SessionManagerInterceptor")
+        ]
+    )
+    eval_service_pb2_grpc.add_EvalServiceServicer_to_server(
+        eval_service.EvalServicer(), server
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    return server, channel, eval_service_pb2_grpc.EvalServiceStub(channel), port
+
+
+def _bird_interact_line(selected_database: str) -> str:
+    return json.dumps({
+        "instance_id": "inst-1",
+        "category": "Query",
+        "selected_database": selected_database,
+        "amb_user_query": "Show rows",
+        "difficulty_tier": "Simple",
+        "user_query_ambiguity": {"critical_ambiguity": []},
+        "knowledge_ambiguity": [],
+    })
+
+
+class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.session_root = os.path.join(self.tmp, "sessions")
+        self.outside = os.path.join(self.tmp, "outside")
+        os.makedirs(self.session_root)
+        os.makedirs(self.outside)
+
+        self.victim_secret = "SYNTHETIC_VICTIM_TOKEN_VALUE"
+        self.victim_file = os.path.join(self.outside, "victim_auth.json")
+        with open(self.victim_file, "w", encoding="utf-8") as f:
+            json.dump({"token": self.victim_secret}, f)
+
+        self.sibling_dir = os.path.join(self.session_root, "victim_session")
+        os.makedirs(self.sibling_dir)
+        self.sibling_file = os.path.join(self.sibling_dir, "auth.json")
+        with open(self.sibling_file, "w", encoding="utf-8") as f:
+            json.dump({"token": self.victim_secret}, f)
+
+        self._patches = [
+            patch.object(sessionmgr, "SESSION_RESOURCES_PATH", self.session_root),
+            patch.object(config_mod, "SESSION_RESOURCES_PATH", self.session_root),
+            patch.object(eval_service, "SESSION_RESOURCES_PATH", self.session_root),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.server, self.channel, self.stub, self.port = await _start_server()
+        self.sessions_to_clean: list[str] = []
+
+    async def asyncTearDown(self):
+        await self.channel.close()
+        await self.server.stop(grace=0)
+        mgr = get_SessionManager()
+        for sid in self.sessions_to_clean:
+            mgr.delete_session(sid)
+            mgr.prune_resource_files(sid)
+            PROXY_QUEUES.pop(sid, None)
+            AGENT_GRPC_PROXY_QUEUES.pop(sid, None)
+
+    def _sid(self, name: str) -> str:
+        self.sessions_to_clean.append(name)
+        return name
+
+    async def _eval_config(self, sid: str, cfg, resources=()):
+        yaml_bytes = (
+            cfg
+            if isinstance(cfg, bytes)
+            else yaml.safe_dump(cfg).encode("utf-8")
+        )
+        req = eval_config_pb2.EvalConfigRequest(
+            yaml_config=yaml_bytes,
+            resources=[
+                eval_config_pb2.Google3Resources(address=addr, content=data)
+                for addr, data in resources
+            ],
+        )
+        return await self.stub.EvalConfig(
+            req, metadata=[("client-rpc-id", sid)]
+        )
+
+    async def _list_inputs(self, sid: str):
+        items = []
+        async for item in self.stub.ListEvalInputs(
+            eval_request_pb2.EvalInputRequest(),
+            metadata=[("client-rpc-id", sid)],
+        ):
+            items.append(item)
+        return items
+
+    async def test_eval_config_rejects_escaping_and_malformed_dataset_paths(self):
+        sid = self._sid("bad_dataset_paths")
+        session_dir = os.path.join(self.session_root, sid)
+        bad_configs = [
+            ("outside_abs", {"dataset_config": self.victim_file, "dataset_format": "dea-format"}),
+            ("sibling_session", {"dataset_config": self.sibling_file, "dataset_format": "dea-format"}),
+            ("server_relative", {"dataset_config": ".ci/release/release_smoke.evalset.json"}),
+            ("parent_traversal", {"dataset_config": f"{session_dir}/../victim_session/auth.json"}),
+            ("google3_traversal", {"dataset_config": "google3/../../victim_session/auth.json"}),
+            ("leading_double_slash", {"dataset_config": f"//{session_dir.lstrip('/')}/ds.json"}),
+            ("int_fd", {"dataset_config": 3, "dataset_format": "dea-format"}),
+            ("zero_int", {"dataset_config": 0}),
+            ("bool_false", {"dataset_config": False}),
+            ("bool_true", {"dataset_config": True}),
+            ("list_val", {"dataset_config": ["a.json"]}),
+            ("dict_missing_prompts_file", {"dataset_config": {}}),
+            ("dict_other_key", {"dataset_config": {"other": self.victim_file}}),
+            ("dict_prompts_file_outside", {"dataset_config": {"prompts_file": self.victim_file}}),
+            ("dict_prompts_file_int", {"dataset_config": {"prompts_file": 3}}),
+            ("dict_prompts_file_empty", {"dataset_config": {"prompts_file": ""}}),
+            (
+                "bird_missing_dataset_dir",
+                {"dataset_config": "google3/p.jsonl", "dataset_format": "bird-interact-format"},
+            ),
+            (
+                "bird_outside_dataset_dir",
+                {
+                    "dataset_config": "google3/p.jsonl",
+                    "dataset_format": "bird-interact-format",
+                    "dataset_directory": self.outside,
+                },
+            ),
+            ("non_dict_str_yaml", b"just-a-string\n"),
+            ("non_dict_list_yaml", b"- item1\n- item2\n"),
+            ("non_dict_empty_yaml", b""),
+        ]
+
+        for label, cfg in bad_configs:
+            with self.subTest(case=label):
+                case_sid = self._sid(f"bad_{label}")
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await self._eval_config(case_sid, cfg)
+                self.assertEqual(
+                    err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+                )
+                self.assertFalse(
+                    _has_error_or_traceback(logs.records), logs.output
+                )
+                self.assertNotIn(self.victim_secret, err.exception.details())
+                self.assertNotIn(self.victim_secret, "\n".join(logs.output))
+
+    async def test_allows_none_empty_and_omitted_dataset_config(self):
+        for label, cfg in (
+            ("omitted", {"experiment_name": "datasetless"}),
+            ("none", {"dataset_config": None}),
+            ("empty", {"dataset_config": ""}),
+        ):
+            with self.subTest(case=label):
+                sid = self._sid(f"empty_{label}")
+                resp = await self._eval_config(sid, cfg)
+                self.assertEqual(resp.response, "ack")
+                items = await self._list_inputs(sid)
+                self.assertEqual(items, [])
+
+    async def test_list_eval_inputs_missing_config_returns_failed_precondition(self):
+        sid = self._sid("unconfigured_list")
+        # Calling ListEvalInputs before EvalConfig must return FAILED_PRECONDITION.
+        with self.assertRaises(grpc.aio.AioRpcError) as err:
+            await self._list_inputs(sid)
+        self.assertEqual(
+            err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION
+        )
+        self.assertIn("Session not configured", err.exception.details())
+
+    async def test_accepts_internal_double_slash_two_step_and_prompts_file(self):
+        dea_bytes = json.dumps({
+            "scenarios": [{"id": "s1", "prompt": "hi"}]
+        }).encode("utf-8")
+
+        # 1. Internal double slash (google3//tmp/...)
+        sid_slash = self._sid("internal_double_slash")
+        await self._eval_config(
+            sid_slash,
+            {
+                "dataset_config": "google3//tmp/dea.json",
+                "dataset_format": "dea-format",
+            },
+            resources=[("google3//tmp/dea.json", dea_bytes)],
+        )
+        items = await self._list_inputs(sid_slash)
+        self.assertEqual(len(items), 1)
+        self.assertIn("s1", items[0].payload)
+
+        # 2. Two-step EvalConfig upload (resources in step 1, config in step 2)
+        sid_two_step = self._sid("two_step_upload")
+        await self._eval_config(
+            sid_two_step,
+            {},
+            resources=[("google3/shared/dea.json", dea_bytes)],
+        )
+        await self._eval_config(
+            sid_two_step,
+            {
+                "dataset_config": "google3/shared/dea.json",
+                "dataset_format": "dea-format",
+            },
+            resources=[],
+        )
+        items = await self._list_inputs(sid_two_step)
+        self.assertEqual(len(items), 1)
+        self.assertIn("s1", items[0].payload)
+
+        # 3. Dict dataset_config with prompts_file
+        sid_dict = self._sid("dict_prompts_file")
+        await self._eval_config(
+            sid_dict,
+            {
+                "dataset_config": {"prompts_file": "google3/nested/dea.json"},
+                "dataset_format": "dea-format",
+            },
+            resources=[("google3/nested/dea.json", dea_bytes)],
+        )
+        items = await self._list_inputs(sid_dict)
+        self.assertEqual(len(items), 1)
+        self.assertIn("s1", items[0].payload)
+
+    async def test_list_eval_inputs_rejects_post_config_symlinks_hardlinks_fifos(self):
+        dea_bytes = json.dumps({"scenarios": [{"id": "ok"}]}).encode("utf-8")
+
+        def _swap_external_symlink(session_dir, ds_path):
+            os.unlink(ds_path)
+            os.symlink(self.victim_file, ds_path)
+
+        def _swap_internal_symlink(session_dir, ds_path):
+            other = os.path.join(session_dir, "other.json")
+            with open(other, "w", encoding="utf-8") as f:
+                f.write('{"scenarios": [{"id": "other"}]}')
+            os.unlink(ds_path)
+            os.symlink(other, ds_path)
+
+        def _swap_dir_symlink(session_dir, ds_path):
+            parent = os.path.dirname(ds_path)
+            shutil.rmtree(parent)
+            os.symlink(self.outside, parent)
+
+        def _swap_hardlink(session_dir, ds_path):
+            os.unlink(ds_path)
+            os.link(self.victim_file, ds_path)
+
+        def _swap_fifo(session_dir, ds_path):
+            os.unlink(ds_path)
+            os.mkfifo(ds_path)
+
+        def _delete_file(session_dir, ds_path):
+            os.unlink(ds_path)
+
+        tamper_cases = [
+            ("ext_symlink", _swap_external_symlink),
+            ("int_symlink", _swap_internal_symlink),
+            ("dir_symlink", _swap_dir_symlink),
+            ("hardlink", _swap_hardlink),
+            ("missing_file", _delete_file),
+        ]
+        if hasattr(os, "mkfifo"):
+            tamper_cases.append(("fifo", _swap_fifo))
+
+        for label, tamper in tamper_cases:
+            with self.subTest(case=label):
+                sid = self._sid(f"race_{label}")
+                await self._eval_config(
+                    sid,
+                    {
+                        "dataset_config": "google3/sub/ds.json",
+                        "dataset_format": "dea-format",
+                    },
+                    resources=[("google3/sub/ds.json", dea_bytes)],
+                )
+                session_dir = os.path.join(self.session_root, sid)
+                ds_path = os.path.join(session_dir, "google3", "sub", "ds.json")
+                tamper(session_dir, ds_path)
+
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await self._list_inputs(sid)
+                self.assertEqual(
+                    err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+                )
+                self.assertFalse(
+                    _has_error_or_traceback(logs.records), logs.output
+                )
+                self.assertNotIn(self.victim_secret, err.exception.details())
+                self.assertNotIn(self.victim_secret, "\n".join(logs.output))
+
+    async def test_unknown_dataset_format_rejects_without_opening_file(self):
+        sid = self._sid("unknown_format")
+        await self._eval_config(
+            sid,
+            {
+                "dataset_config": "google3/ds.json",
+                "dataset_format": "not-a-real-format",
+            },
+            resources=[("google3/ds.json", b'{"scenarios": []}')],
+        )
+        with patch.object(
+            dataset_mod,
+            "_read_dataset_text",
+            side_effect=AssertionError("Must not open file for unknown format"),
+        ):
+            with self.assertLogs("absl", level="WARNING") as logs:
+                with self.assertRaises(grpc.aio.AioRpcError) as err:
+                    await self._list_inputs(sid)
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
+
+    async def test_bird_interact_confinement_and_selected_database(self):
+        # Valid confined bird-interact dataset with schema and kb.
+        sid = self._sid("bird_valid")
+        prompts = (_bird_interact_line("mydb") + "\n").encode("utf-8")
+        schema = b"CREATE TABLE t (id INT);\n"
+        kb = (json.dumps({"id": 1, "text": "fact"}) + "\n").encode("utf-8")
+        await self._eval_config(
+            sid,
+            {
+                "dataset_config": "google3/bird/prompts.jsonl",
+                "dataset_directory": "google3/bird",
+                "dataset_format": "bird-interact-format",
+            },
+            resources=[
+                ("google3/bird/prompts.jsonl", prompts),
+                ("google3/bird/mydb/mydb_schema.txt", schema),
+                ("google3/bird/mydb/mydb_kb.jsonl", kb),
+            ],
+        )
+        session = get_SessionManager().get_session(sid)
+        cfg = session["config"]
+        loaded = eval_service._load_client_dataset(
+            cfg["dataset_config"],
+            cfg,
+            session_dir=os.path.join(self.session_root, sid),
+        )
+        self.assertEqual(len(loaded["dql"]), 1)
+        payload = loaded["dql"][0].payload
+        self.assertIn("CREATE TABLE t", payload["schema"])
+        self.assertIn("fact", payload["knowledge"])
+
+        # Missing optional schema/kb still returns empty strings.
+        opt_sid = self._sid("bird_optional_schema")
+        await self._eval_config(
+            opt_sid,
+            {
+                "dataset_config": "google3/bird/prompts.jsonl",
+                "dataset_directory": "google3/bird",
+                "dataset_format": "bird-interact-format",
+            },
+            resources=[("google3/bird/prompts.jsonl", prompts)],
+        )
+        opt_cfg = get_SessionManager().get_session(opt_sid)["config"]
+        opt_loaded = eval_service._load_client_dataset(
+            opt_cfg["dataset_config"],
+            opt_cfg,
+            session_dir=os.path.join(self.session_root, opt_sid),
+        )
+        self.assertEqual(opt_loaded["dql"][0].payload["schema"], "")
+        self.assertEqual(opt_loaded["dql"][0].payload["knowledge"], "")
+
+        # Traversal selected_database must fail with INVALID_ARGUMENT.
+        for bad_db in ("../outside", "../../etc", "/etc", "a/b", "..", "."):
+            with self.subTest(bad_db=bad_db):
+                bad_sid = self._sid(f"bird_bad_{abs(hash(bad_db))}")
+                await self._eval_config(
+                    bad_sid,
+                    {
+                        "dataset_config": "google3/bird/prompts.jsonl",
+                        "dataset_directory": "google3/bird",
+                        "dataset_format": "bird-interact-format",
+                    },
+                    resources=[
+                        (
+                            "google3/bird/prompts.jsonl",
+                            (_bird_interact_line(bad_db) + "\n").encode("utf-8"),
+                        ),
+                    ],
+                )
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await self._list_inputs(bad_sid)
+                self.assertEqual(
+                    err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+                )
+                self.assertFalse(
+                    _has_error_or_traceback(logs.records), logs.output
+                )
+
+        # Symlinked schema and hardlinked kb inside dataset_directory must fail
+        # (never silently return "").
+        sym_sid = self._sid("bird_sym_schema")
+        await self._eval_config(
+            sym_sid,
+            {
+                "dataset_config": "google3/bird/prompts.jsonl",
+                "dataset_directory": "google3/bird",
+                "dataset_format": "bird-interact-format",
+            },
+            resources=[
+                ("google3/bird/prompts.jsonl", prompts),
+                ("google3/bird/mydb/mydb_schema.txt", schema),
+                ("google3/bird/mydb/mydb_kb.jsonl", kb),
+            ],
+        )
+        schema_disk = os.path.join(
+            self.session_root,
+            sym_sid,
+            "google3",
+            "bird",
+            "mydb",
+            "mydb_schema.txt",
+        )
+        os.unlink(schema_disk)
+        os.symlink(self.victim_file, schema_disk)
+        with self.assertLogs("absl", level="WARNING") as logs:
+            with self.assertRaises(grpc.aio.AioRpcError) as err:
+                await self._list_inputs(sym_sid)
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
+
+        # Restore schema, replace kb with hardlink to victim file.
+        os.unlink(schema_disk)
+        with open(schema_disk, "wb") as f:
+            f.write(schema)
+        kb_disk = os.path.join(
+            self.session_root,
+            sym_sid,
+            "google3",
+            "bird",
+            "mydb",
+            "mydb_kb.jsonl",
+        )
+        os.unlink(kb_disk)
+        os.link(self.victim_file, kb_disk)
+        with self.assertLogs("absl", level="WARNING") as logs:
+            with self.assertRaises(grpc.aio.AioRpcError) as err:
+                await self._list_inputs(sym_sid)
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
+
+    async def test_all_dataset_formats_load_confined_and_reject_escapes(self):
+        format_cases = [
+            (
+                "evalbench-standard-format",
+                {},
+                json.dumps([{
+                    "id": 1,
+                    "nl_prompt": "SELECT 1",
+                    "query_type": "dql",
+                    "database": "db1",
+                    "dialects": ["sqlite"],
+                    "golden_sql": {"sqlite": ["SELECT 1"]},
+                }]),
+            ),
+            (
+                "bird-standard-format",
+                {"dialects": ["sqlite"]},
+                json.dumps([{
+                    "question_id": 1,
+                    "question": "Count rows",
+                    "evidence": "",
+                    "db_id": "db1",
+                    "difficulty": "simple",
+                    "SQL": "SELECT 1",
+                }]),
+            ),
+            (
+                "gemini-cli-format",
+                {},
+                json.dumps({"id": "1", "scenarios": [{"id": "s1"}]}),
+            ),
+            (
+                "agent-format",
+                {},
+                json.dumps({"id": "1", "scenarios": [{"id": "s1"}]}),
+            ),
+            (
+                "dataset-quality-format",
+                {},
+                json.dumps({"id": "1", "scenarios": [{"id": "s1"}]}),
+            ),
+            (
+                "cortado-format",
+                {},
+                json.dumps({"scenarios": [{"id": "s1"}]}),
+            ),
+            (
+                "dea-format",
+                {},
+                json.dumps({"scenarios": [{"id": "s1"}]}),
+            ),
+        ]
+        for fmt, extra_cfg, content in format_cases:
+            with self.subTest(dataset_format=fmt):
+                sid = self._sid(f"fmt_{fmt.replace('-', '_')}")
+                await self._eval_config(
+                    sid,
+                    {
+                        "dataset_config": "google3/ds.json",
+                        "dataset_format": fmt,
+                        **extra_cfg,
+                    },
+                    resources=[("google3/ds.json", content.encode("utf-8"))],
+                )
+                items = await self._list_inputs(sid)
+                self.assertEqual(len(items), 1)
+
+                # Mutating session config to point outside must still fail.
+                session = get_SessionManager().get_session(sid)
+                session["config"]["dataset_config"] = self.victim_file
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await self._list_inputs(sid)
+                self.assertEqual(
+                    err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+                )
+                self.assertFalse(
+                    _has_error_or_traceback(logs.records), logs.output
+                )
+
+    async def test_interact_and_agent_interact_reject_tampered_dataset_and_clean_queues(self):
+        # Interact RPC
+        interact_sid = self._sid("interact_tampered")
+        model_yaml = b"generator: grpc_proxy\n"
+        ds_bytes = json.dumps({"scenarios": [{"id": "s1"}]}).encode("utf-8")
+        await self.stub.Connect(
+            eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+            metadata=[("client-rpc-id", interact_sid)],
+        )
+        await self._eval_config(
+            interact_sid,
+            {
+                "model_config": "model.yaml",
+                "dataset_config": "ds.json",
+                "dataset_format": "dea-format",
+            },
+            resources=[("model.yaml", model_yaml), ("ds.json", ds_bytes)],
+        )
+        ds_path = os.path.join(self.session_root, interact_sid, "ds.json")
+        os.unlink(ds_path)
+        os.symlink(self.victim_file, ds_path)
+
+        with self.assertLogs("absl", level="WARNING") as logs:
+            call = self.stub.Interact(metadata=[("client-rpc-id", interact_sid)])
+            await call.done_writing()
+            with self.assertRaises(grpc.aio.AioRpcError) as err:
+                async for _ in call:
+                    pass
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
+        self.assertNotIn(interact_sid, PROXY_QUEUES)
+
+        # AgentInteract RPC: rejected dataset must not leak AGENT_GRPC_PROXY_QUEUES.
+        agent_sid = self._sid("agent_interact_tampered")
+        agent_model_yaml = b"generator: agent_grpc_proxy\n"
+        await self.stub.Connect(
+            eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+            metadata=[("client-rpc-id", agent_sid)],
+        )
+        await self._eval_config(
+            agent_sid,
+            {
+                "model_config": "model.yaml",
+                "dataset_config": "ds.json",
+                "dataset_format": "agent-format",
+            },
+            resources=[("model.yaml", agent_model_yaml), ("ds.json", ds_bytes)],
+        )
+        agent_ds_path = os.path.join(self.session_root, agent_sid, "ds.json")
+        os.unlink(agent_ds_path)
+        os.symlink(self.victim_file, agent_ds_path)
+
+        with self.assertLogs("absl", level="WARNING") as logs:
+            call = self.stub.AgentInteract(
+                metadata=[("client-rpc-id", agent_sid)]
+            )
+            await call.done_writing()
+            with self.assertRaises(grpc.aio.AioRpcError) as err:
+                async for _ in call:
+                    pass
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
+        self.assertNotIn(agent_sid, AGENT_GRPC_PROXY_QUEUES)
+
+    async def test_eval_client_uploads_relative_absolute_and_release_smoke_datasets(self):
+        # 1. Release smoke config (relative path from repo root)
+        smoke_cfg_path = os.path.join(
+            _REPO_ROOT, ".ci", "release", "release_smoke_config.yaml"
+        )
+        orig_cwd = os.getcwd()
+        os.chdir(_REPO_ROOT)
+        try:
+            smoke_req = build_eval_config_request(smoke_cfg_path)
+            addresses = [r.address for r in smoke_req.resources]
+            self.assertEqual(
+                addresses, [".ci/release/release_smoke.evalset.json"]
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "EVALBENCH_HOST": "127.0.0.1",
+                    "PORT": str(self.port),
+                    "EVALBENCH_INSECURE": "true",
+                },
+            ):
+                client = EvalbenchClient("local")
+                self.addCleanup(
+                    lambda: get_SessionManager().delete_session(
+                        dict(client.metadata)["client-rpc-id"]
+                    )
+                )
+                try:
+                    resp = await client.set_evalconfig(smoke_cfg_path)
+                    self.assertEqual(resp.response, "ack")
+                    items = [item async for item in client.get_evalinputs()]
+                    self.assertGreater(len(items), 0)
+                finally:
+                    await client.channel.close()
+        finally:
+            os.chdir(orig_cwd)
+
+        # 2. Absolute dataset_config path mapped to safe relative address
+        abs_ds = os.path.join(self.outside, "local_abs_dea.json")
+        with open(abs_ds, "w", encoding="utf-8") as f:
+            json.dump({"scenarios": [{"id": "abs-case"}]}, f)
+        abs_cfg = os.path.join(self.outside, "abs_run.yaml")
+        with open(abs_cfg, "w", encoding="utf-8") as f:
+            yaml.safe_dump(
+                {"dataset_config": abs_ds, "dataset_format": "dea-format"}, f
+            )
+        abs_req = build_eval_config_request(abs_cfg)
+        self.assertEqual(len(abs_req.resources), 1)
+        self.assertFalse(os.path.isabs(abs_req.resources[0].address))
+        self.assertNotIn("..", abs_req.resources[0].address)
+
+        sid_abs = self._sid("client_abs_upload")
+        resp = await self.stub.EvalConfig(
+            abs_req, metadata=[("client-rpc-id", sid_abs)]
+        )
+        self.assertEqual(resp.response, "ack")
+        items = await self._list_inputs(sid_abs)
+        self.assertEqual(len(items), 1)
+        self.assertIn("abs-case", items[0].payload)
+
+        # 3. Parent-relative path and dict prompts_file
+        nested_cfg_dir = os.path.join(self.outside, "configs")
+        os.makedirs(nested_cfg_dir)
+        parent_cfg = os.path.join(nested_cfg_dir, "parent_run.yaml")
+        with open(parent_cfg, "w", encoding="utf-8") as f:
+            yaml.safe_dump(
+                {
+                    "dataset_config": {
+                        "prompts_file": "../local_abs_dea.json"
+                    },
+                    "dataset_format": "dea-format",
+                },
+                f,
+            )
+        parent_req = build_eval_config_request(parent_cfg)
+        self.assertEqual(len(parent_req.resources), 1)
+        self.assertNotIn("..", parent_req.resources[0].address)
+        sid_parent = self._sid("client_parent_upload")
+        resp = await self.stub.EvalConfig(
+            parent_req, metadata=[("client-rpc-id", sid_parent)]
+        )
+        self.assertEqual(resp.response, "ack")
+        items = await self._list_inputs(sid_parent)
+        self.assertEqual(len(items), 1)
+        self.assertIn("abs-case", items[0].payload)
+
+        # 4. bird-interact dataset_directory upload via eval_client
+        bird_dir = os.path.join(self.outside, "bird_local")
+        os.makedirs(os.path.join(bird_dir, "db1"))
+        bird_prompts = os.path.join(bird_dir, "prompts.jsonl")
+        with open(bird_prompts, "w", encoding="utf-8") as f:
+            f.write(_bird_interact_line("db1") + "\n")
+        with open(
+            os.path.join(bird_dir, "db1", "db1_schema.txt"), "w", encoding="utf-8"
+        ) as f:
+            f.write("CREATE TABLE uploaded_tbl (x INT);\n")
+        bird_cfg = os.path.join(self.outside, "bird_run.yaml")
+        with open(bird_cfg, "w", encoding="utf-8") as f:
+            yaml.safe_dump(
+                {
+                    "dataset_config": bird_prompts,
+                    "dataset_directory": bird_dir,
+                    "dataset_format": "bird-interact-format",
+                },
+                f,
+            )
+        bird_req = build_eval_config_request(bird_cfg)
+        sid_bird = self._sid("client_bird_upload")
+        resp = await self.stub.EvalConfig(
+            bird_req, metadata=[("client-rpc-id", sid_bird)]
+        )
+        self.assertEqual(resp.response, "ack")
+        bird_session_cfg = get_SessionManager().get_session(sid_bird)["config"]
+        bird_loaded = eval_service._load_client_dataset(
+            bird_session_cfg["dataset_config"],
+            bird_session_cfg,
+            session_dir=os.path.join(self.session_root, sid_bird),
+        )
+        self.assertEqual(len(bird_loaded["dql"]), 1)
+        self.assertIn("uploaded_tbl", bird_loaded["dql"][0].payload["schema"])
+
+    def test_local_cli_load_dataset_from_json_remains_unconfined(self):
+        # Local CLI callers omit session_dir and keep full local path support.
+        local_ds = os.path.join(self.outside, "cli_dea.json")
+        with open(local_ds, "w", encoding="utf-8") as f:
+            json.dump({"scenarios": [{"id": "local-cli"}]}, f)
+        loaded = dataset_mod.load_dataset_from_json(
+            local_ds, {"dataset_format": "dea-format"}
+        )
+        self.assertEqual(len(loaded["dea-format"]), 1)
+        # Integer paths are still rejected even without session_dir.
+        with self.assertRaises(ValueError):
+            dataset_mod.load_dataset_from_json(
+                3, {"dataset_format": "dea-format"}
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
