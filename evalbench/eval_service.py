@@ -37,6 +37,7 @@ from util.config import with_agent_version, with_containerization_override
 from util.config import get_script_timeout
 from util import callerauth
 from util import class_loader
+from util import netguard
 from util import get_SessionManager
 from util.scriptrunner import (
     run_script,
@@ -79,6 +80,7 @@ from util.service import (
     get_dataset_from_request,
 )
 from generators.models import gcp_data_engineering_agent
+from generators.models import mcp_tools
 from generators.models.grpc_proxy import PROXY_QUEUES
 from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 
@@ -611,6 +613,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         server_script_timeout_seconds()
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
+        netguard.restrict_mcp_tools()
         # Client-supplied configs must not target local HTTP ports on the
         # server unless the operator explicitly opted in at startup.
         gcp_data_engineering_agent.configure_server_local_model_env(
@@ -967,6 +970,24 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
+        except mcp_tools.McpToolsNotPermittedError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning("Eval rejected MCP tools source: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except mcp_tools.McpToolsInvalidConfigError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning("Eval rejected invalid MCP tools config: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except SlotWaitTimedOut as e:
             if set_up_ran:
                 await _run_tear_down_script_off_loop(
@@ -1080,8 +1101,21 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         if num_evals and int(num_evals) > 0:
             dataset = dataset[:int(num_evals)]
 
-        orchestrator = get_orchestrator(
-            config, db_configs, setup_config, report_progress=True)
+        try:
+            orchestrator = get_orchestrator(
+                config, db_configs, setup_config, report_progress=True)
+        except mcp_tools.McpToolsNotPermittedError as e:
+            logging.warning("Interact rejected MCP tools source: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
+        except mcp_tools.McpToolsInvalidConfigError as e:
+            logging.warning(
+                "Interact rejected invalid MCP tools config: %s", e
+            )
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
         executor = get_eval_executor()
         ctx = contextvars.copy_context()
 
@@ -1124,6 +1158,30 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         "Evaluator task finished for session %s.", session_id)
                     try:
                         eval_task.result()  # Propagate exceptions
+                    except mcp_tools.McpToolsNotPermittedError as e:
+                        logging.warning(
+                            "Interact rejected MCP tools source: %s", e
+                        )
+                        read_task.cancel()
+                        try:
+                            await read_task
+                        except asyncio.CancelledError:
+                            logging.debug("Read task cancelled as expected.")
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
+                    except mcp_tools.McpToolsInvalidConfigError as e:
+                        logging.warning(
+                            "Interact rejected invalid MCP tools config: %s", e
+                        )
+                        read_task.cancel()
+                        try:
+                            await read_task
+                        except asyncio.CancelledError:
+                            logging.debug("Read task cancelled as expected.")
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
                     except Exception as e:
                         logging.error(
                             "Orchestrator/Evaluator task failed: %s", e, exc_info=True)
@@ -1279,14 +1337,29 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         if num_evals and int(num_evals) > 0:
             dataset = dataset[:int(num_evals)]
 
-        orchestrator = get_orchestrator(
-            config, db_configs, setup_config, report_progress=True
-        )
-        executor = get_eval_executor()
-        ctx = contextvars.copy_context()
-
         read_task = None
         try:
+            try:
+                orchestrator = get_orchestrator(
+                    config, db_configs, setup_config, report_progress=True
+                )
+            except mcp_tools.McpToolsNotPermittedError as e:
+                logging.warning(
+                    "AgentInteract rejected MCP tools source: %s", e
+                )
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(str(e))
+                return
+            except mcp_tools.McpToolsInvalidConfigError as e:
+                logging.warning(
+                    "AgentInteract rejected invalid MCP tools config: %s", e
+                )
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return
+            executor = get_eval_executor()
+            ctx = contextvars.copy_context()
+
             def _cleanup_on_drop(ctx):
                 if session_id in AGENT_GRPC_PROXY_QUEUES:
                     AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
@@ -1359,6 +1432,21 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except mcp_tools.McpToolsNotPermittedError as e:
+                        logging.warning(
+                            "AgentInteract rejected MCP tools source: %s", e
+                        )
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
+                    except mcp_tools.McpToolsInvalidConfigError as e:
+                        logging.warning(
+                            "AgentInteract rejected invalid MCP tools config: %s",
+                            e,
+                        )
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
                     except ReportingConfigError as e:
                         logging.warning(
                             "AgentInteract rejected invalid reporting config: %s",
@@ -1447,6 +1535,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         finally:
             if read_task is not None and not read_task.done():
                 read_task.cancel()
+                try:
+                    await read_task
+                except asyncio.CancelledError:
+                    # Expected during stream cleanup after cancelling read_task.
+                    pass
             AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
             logging.info(
                 "Cleaned up agent proxy queues for session %s",

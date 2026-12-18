@@ -13,7 +13,11 @@ from unittest.mock import patch
 
 from mcp import types as mcp_types
 
-from generators.models.mcp_tools import McpToolsError, McpToolsGenerator
+from generators.models.mcp_tools import (
+    McpToolsError,
+    McpToolsGenerator,
+    McpToolsInvalidConfigError,
+)
 
 
 _TOOLS_SPEC = {
@@ -105,6 +109,90 @@ class McpToolsGeneratorTest(unittest.TestCase):
             self.gen.sanitize_url("https://x.dev/mcp/"),
             "https://x.dev/mcp",
         )
+
+    def test_sanitize_url_case_insensitive_scheme_and_exact_localhost(self):
+        self.assertEqual(
+            self.gen.sanitize_url("HTTPS://Example.COM/mcp/"),
+            "https://Example.COM/mcp",
+        )
+        self.assertEqual(
+            self.gen.sanitize_url("HTTP://localhost:8080"),
+            "http://localhost:8080/mcp",
+        )
+        self.assertEqual(
+            self.gen.sanitize_url("localhost"),
+            "http://localhost/mcp",
+        )
+        # Substring 'localhost' must not downgrade to http://.
+        self.assertEqual(
+            self.gen.sanitize_url("localhost.example.com"),
+            "https://localhost.example.com/mcp",
+        )
+        self.assertEqual(
+            self.gen.sanitize_url("example.com/localhost"),
+            "https://example.com/localhost/mcp",
+        )
+
+    def test_sanitize_url_rejects_bad_schemes_controls_and_types(self):
+        bad_urls = [
+            "",
+            "   ",
+            None,
+            123,
+            ["https://example.com"],
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "ftp://example.com/mcp",
+            "javascript:alert(1)",
+            "http:example.com",
+            "//example.com/mcp",
+            "https:///mcp",
+            "https://example.com:0/mcp",
+            "https://example.com:99999/mcp",
+            "https://example.com:abc/mcp",
+            "https://example.com/mcp\r\nX-Injected: 1",
+            "https://example.com/\x00mcp",
+            "https://example.com/\tmcp",
+            "https://example.com/\x7fmcp",
+            "https://example.com /mcp",
+            "https://example.com\\@internal/mcp",
+        ]
+        for bad in bad_urls:
+            with self.subTest(url=bad):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    self.gen.sanitize_url(bad)
+
+    def test_invalid_source_types_and_shapes_raise_invalid_config(self):
+        for bad_endpoint in (
+            "not-a-dict",
+            {"tools_source": "http"},
+            {"tools_source": ["http"]},
+            {"tools_source": {"type": 123}},
+            {"tools_source": {"type": True}},
+            {"tools_source": {"type": ["http"]}},
+            {"tools_source": {"type": "http", "url": 123}},
+        ):
+            with self.subTest(endpoint=bad_endpoint):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    self.gen.fetch_tools(bad_endpoint)
+
+    def test_invalid_timeout_values_raise_invalid_config(self):
+        for bad_timeout in (
+            True,
+            False,
+            None,
+            "30",
+            0,
+            -1,
+            -0.1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            [],
+        ):
+            with self.subTest(timeout=bad_timeout):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    McpToolsGenerator({"timeout": bad_timeout})
 
     # ---- http source (mocked, no network) -----------------------------
     def test_http_source_uses_tools_source_url(self):
