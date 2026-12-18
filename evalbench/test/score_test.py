@@ -252,6 +252,40 @@ class TestScoreModule(unittest.TestCase):
             self.assertEqual(len(instances), 1)
             self.assertIsInstance(instances[0], ExactMatcher)
 
+    @patch("scorers.dataformcloudscorer.dataform_v1beta1.DataformClient")
+    @patch(
+        "scorers.dataformcloudscorer.google.auth.default",
+        return_value=(MagicMock(), "p"),
+    )
+    def test_get_scorer_instance_wires_dataform_cloud_repo(
+        self, _mock_auth, _mock_client
+    ):
+        """Verify score.py propagates job_id and static dataform_repository."""
+        base_cfg = {"gcp_project_id": "p", "gcp_region": "l", "timeout_seconds": 60}
+        eval_item = {"id": 1, "job_id": "job-99"}
+
+        # Dynamic mode: derives evalbench-{job_id} from eval_output_item["job_id"].
+        dynamic_instances = score.get_scorer_instance(
+            "dataform_cloud_compile", base_cfg, {}, eval_item, {}
+        )
+        self.assertEqual(
+            dynamic_instances[0].allowed_repository_ids, {"evalbench-job-99"}
+        )
+
+        # Static + dynamic config in local mode: allows both evalbench-{job_id}
+        # (when setup scripts override static config) and the static repo.
+        static_instances = score.get_scorer_instance(
+            "dataform_cloud_run",
+            base_cfg,
+            {"dataform_repository": "team-static-repo"},
+            eval_item,
+            {},
+        )
+        self.assertEqual(
+            static_instances[0].allowed_repository_ids,
+            {"evalbench-job-99", "team-static-repo"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
