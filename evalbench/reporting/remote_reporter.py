@@ -22,9 +22,11 @@ class RemoteReporter(Reporter):
         reporting_config: dict[str, Any] | None,
         job_id: str,
         run_time: Any,
+        session_id: str | None = None,
     ):
         super().__init__(reporting_config, job_id, run_time)
         self.reporter_name = reporter_name
+        self.session_id = session_id
         self.config = dict(reporting_config) if isinstance(reporting_config, dict) else {}
         self.timeout_seconds = float(self.config.get("timeout_seconds", 300.0))
         self.database = str(self.config.get("database", ""))
@@ -37,17 +39,18 @@ class RemoteReporter(Reporter):
     def store(self, results: pd.DataFrame, store_type: Any) -> None:
         type_name = getattr(store_type, "name", str(store_type))
 
-        session_id = rpc_id_var.get()
-        if session_id not in AGENT_GRPC_PROXY_QUEUES:
+        session_id = self.session_id or rpc_id_var.get(None)
+        queues = AGENT_GRPC_PROXY_QUEUES.get(session_id) if session_id else None
+        if queues is None:
             logger.warning(
-                "RemoteReporter: session_id %s not in AGENT_GRPC_PROXY_QUEUES, "
+                "RemoteReporter: session_id %r not in AGENT_GRPC_PROXY_QUEUES, "
                 "skipping delegated reporting for %s",
                 session_id,
                 type_name,
             )
             return
 
-        inboxes, out_queue = AGENT_GRPC_PROXY_QUEUES[session_id]
+        inboxes, out_queue = queues
         correlation_id = str(uuid.uuid4())
         inbox: queue.Queue[eval_agent_pb2.AgentStreamMessage] = queue.Queue()
         inboxes[correlation_id] = inbox

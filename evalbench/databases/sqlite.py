@@ -49,6 +49,12 @@ class SQLiteDB(DB):
         self.engine = sqlalchemy.create_engine(
             "sqlite:///", **get_engine_args())
 
+    def _cache_scope(self) -> Tuple[str, ...]:
+        resolved_path = os.path.realpath(
+            self._get_connection_path(self.db_path, self.db_name)
+        )
+        return (str(self.db_type), resolved_path, str(self.username))
+
     def close_connections(self):
         try:
             self.engine.dispose()

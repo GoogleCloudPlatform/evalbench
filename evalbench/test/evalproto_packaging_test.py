@@ -40,7 +40,7 @@ def test_databases_import_without_eager_connector():
     import evalbench.databases.postgres as postgres
 
     assert postgres._CONNECTOR is None
-    assert alloydb._CONNECTOR is None
+    assert not alloydb._CONNECTORS
 
 
 def test_reporting_import_without_eager_remote_reporter():

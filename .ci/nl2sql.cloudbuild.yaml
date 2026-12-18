@@ -34,7 +34,7 @@ steps:
       - 'CLOUD_SQL_POSTGRES_USER=${_CLOUD_SQL_POSTGRES_USER}'
     secretEnv: &eval_secrets ['CLOUD_SQL_POSTGRES_PASSWORD']
 
-  # Read-only reuse of the verify-harnesses layer cache.
+  # Read-only reuse of the post-merge harness layer cache.
   - id: pull-cache
     name: 'gcr.io/cloud-builders/docker'
     entrypoint: 'bash'

@@ -333,8 +333,20 @@ def _vertex_generator(tmp_path, monkeypatch, server_mode):
         "generators.models.claude_code.SESSIONS_ROOT", str(tmp_path / "sessions"))
     argv0 = "/evalbench/evalbench/eval_server.py" if server_mode else "pytest"
     monkeypatch.setattr(sys, "argv", [argv0])
-    return ClaudeCodeGenerator(
-        {"model": "claude-opus-4-6", "use_vertex": True, "session_id": "s1"})
+    from util.context import rpc_id_var
+
+    token = (
+        rpc_id_var.set("claude_vertex_session_0123456789")
+        if server_mode
+        else None
+    )
+    try:
+        return ClaudeCodeGenerator(
+            {"model": "claude-opus-4-6", "use_vertex": True}
+        )
+    finally:
+        if token is not None:
+            rpc_id_var.reset(token)
 
 
 def test_eval_server_does_not_copy_host_gcloud_config(
