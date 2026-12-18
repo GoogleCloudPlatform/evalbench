@@ -14,6 +14,111 @@ _SHELL_QUERY_RE = re.compile(
 )
 
 
+_MONGODB_WRITE_STAGES = frozenset({"$out", "$merge"})
+_MONGODB_READ_ONLY_JSON_COMMANDS = frozenset({"find", "count", "aggregate"})
+_MONGODB_MUTATING_JSON_COMMANDS = frozenset({"insertMany", "dropCollection"})
+
+
+def _pipeline_has_write_stage(obj: Any) -> Optional[str]:
+    """Recursively checks an aggregation pipeline for mutating stages ($out, $merge)."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in _MONGODB_WRITE_STAGES:
+                return key
+            nested = _pipeline_has_write_stage(value)
+            if nested:
+                return nested
+    elif isinstance(obj, list):
+        for item in obj:
+            nested = _pipeline_has_write_stage(item)
+            if nested:
+                return nested
+    return None
+
+
+def _validate_mongodb_json_obj(query_obj: Any) -> Optional[str]:
+    if isinstance(query_obj, list):
+        for item in query_obj:
+            if not isinstance(item, dict):
+                return (
+                    "MongoDB batch entries must be read-only command objects "
+                    "when rollback=True."
+                )
+            err = _validate_mongodb_json_obj(item)
+            if err:
+                return err
+        return None
+
+    if not isinstance(query_obj, dict):
+        return "MongoDB query must be a read-only JSON object when rollback=True."
+
+    for mutating_cmd in _MONGODB_MUTATING_JSON_COMMANDS:
+        if mutating_cmd in query_obj:
+            return (
+                f"MongoDB write operation '{mutating_cmd}' is not allowed when "
+                "rollback=True (MongoDB does not support transaction rollback)."
+            )
+
+    if "aggregate" in query_obj:
+        pipeline = query_obj.get("pipeline", [])
+        if not isinstance(pipeline, list):
+            return "MongoDB aggregate pipeline must be a list when rollback=True."
+        write_stage = _pipeline_has_write_stage(pipeline)
+        if write_stage:
+            return (
+                f"MongoDB aggregate stage '{write_stage}' is not allowed when "
+                "rollback=True (MongoDB does not support transaction rollback)."
+            )
+
+    if any(cmd in query_obj for cmd in _MONGODB_READ_ONLY_JSON_COMMANDS):
+        return None
+
+    return (
+        "Unsupported or mutating MongoDB command is not allowed when "
+        "rollback=True."
+    )
+
+
+def _validate_mongodb_rollback_query(query_str: Optional[str]) -> Optional[str]:
+    """Rejects mutating MongoDB commands when rollback=True."""
+    if not query_str or not query_str.strip():
+        return None
+    stripped = query_str.strip()
+
+    if stripped.startswith("db."):
+        m = _SHELL_QUERY_RE.match(stripped)
+        if not m:
+            return (
+                "Unsupported or mutating MongoDB shell query is not allowed "
+                "when rollback=True."
+            )
+        method = m.group(2)
+        if method == "aggregate":
+            try:
+                open_paren = stripped.index("(")
+                close_paren = stripped.rindex(")")
+                args_str = stripped[open_paren + 1: close_paren].strip()
+                pipeline = json.loads(args_str)
+            except (ValueError, json.JSONDecodeError) as exc:
+                return f"Invalid JSON in MongoDB shell aggregate when rollback=True: {exc}"
+            if not isinstance(pipeline, list):
+                return "MongoDB aggregate pipeline must be a list when rollback=True."
+            write_stage = _pipeline_has_write_stage(pipeline)
+            if write_stage:
+                return (
+                    f"MongoDB aggregate stage '{write_stage}' is not allowed when "
+                    "rollback=True (MongoDB does not support transaction rollback)."
+                )
+        return None
+
+    try:
+        query_obj = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return f"Invalid JSON MongoDB query when rollback=True: {exc}"
+
+    return _validate_mongodb_json_obj(query_obj)
+
+
 class MongoDB(DB):
     def __init__(self, db_config):
         super().__init__(db_config)
@@ -50,6 +155,17 @@ class MongoDB(DB):
         for command in commands:
             self.execute(command)
 
+    def _validate_rollback(
+        self, query: str, eval_query: Optional[str] = None
+    ) -> Optional[str]:
+        if getattr(self, "firestore_client", None):
+            return None
+        for q in (query, eval_query):
+            error = _validate_mongodb_rollback_query(q)
+            if error:
+                return error
+        return None
+
     def execute(
         self,
         query: str,
@@ -59,8 +175,12 @@ class MongoDB(DB):
     ) -> Tuple[Any, Any, Any]:
         if query.strip() == "":
             return None, None, None
+        if rollback:
+            error = self._validate_rollback(query, eval_query)
+            if error:
+                return None, None, error
 
-        return self._execute(query, eval_query)
+        return self._execute(query, eval_query, rollback=rollback)
 
     # ------------------------------------------------------------------
     # Shell-style query: db.<collection>.aggregate([...])
@@ -200,8 +320,16 @@ class MongoDB(DB):
             return [], str(e)
 
     def _execute(
-        self, query: str, eval_query: Optional[str] = None
+        self,
+        query: str,
+        eval_query: Optional[str] = None,
+        rollback: bool = False,
     ) -> Tuple[Any, Any, Any]:
+        if rollback:
+            error = self._validate_rollback(query, eval_query)
+            if error:
+                return None, None, error
+
         result, error = self._execute_query(query)
         if error:
             return None, None, error

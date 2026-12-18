@@ -150,7 +150,9 @@ class PGDB(DB):
         if query.strip() == "":
             return None, None, None
         if rollback:
-            error = validate_rollback_queries(query, eval_query)
+            error = validate_rollback_queries(
+                query, eval_query, dialect="postgres"
+            )
             if error:
                 return [], [], error
         if not use_cache or not self.cache_client or eval_query:
@@ -161,13 +163,16 @@ class PGDB(DB):
             self._execute,
             self.cache_client,
             rollback=rollback,
+            dialect="postgres",
         )
 
     def _execute(
         self, query: str, eval_query: Optional[str] = None, rollback=False
     ) -> Tuple[Any, Any, Any]:
         if rollback:
-            error = validate_rollback_queries(query, eval_query)
+            error = validate_rollback_queries(
+                query, eval_query, dialect="postgres"
+            )
             if error:
                 return [], [], error
 

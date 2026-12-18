@@ -116,11 +116,18 @@ class SpannerDB(DB):
                             raise RuntimeError(
                                 f"Error in batch statement: {stmt}\nError: {error}")
 
+    def _rollback_dialect(self) -> str:
+        if getattr(self, "dialect_enum", None) == DatabaseDialect.POSTGRESQL:
+            return "postgres"
+        return "spanner"
+
     def execute(self, query, eval_query=None, use_cache=False, rollback=False):
         if query.strip() == "":
             return None, None, None
         if rollback:
-            error = validate_rollback_queries(query, eval_query)
+            error = validate_rollback_queries(
+                query, eval_query, dialect=self._rollback_dialect()
+            )
             if error:
                 return [], [], error
 
@@ -156,7 +163,9 @@ class SpannerDB(DB):
 
     def _execute(self, query, eval_query=None, rollback=False):
         if rollback:
-            error = validate_rollback_queries(query, eval_query)
+            error = validate_rollback_queries(
+                query, eval_query, dialect=self._rollback_dialect()
+            )
             if error:
                 return [], [], error
 

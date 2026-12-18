@@ -129,7 +129,9 @@ class SQLServerDB(DB):
         if query.strip() == "":
             return None, None, None
         if rollback:
-            error = validate_rollback_queries(query, eval_query)
+            error = validate_rollback_queries(
+                query, eval_query, dialect="tsql"
+            )
             if error:
                 return [], [], error
         if not use_cache or not self.cache_client or eval_query:
@@ -140,6 +142,7 @@ class SQLServerDB(DB):
             self._execute,
             self.cache_client,
             rollback=rollback,
+            dialect="tsql",
         )
 
     def _execute(
@@ -149,7 +152,9 @@ class SQLServerDB(DB):
         rollback=False,
     ) -> Tuple[Any, Any, Any]:
         if rollback:
-            error = validate_rollback_queries(query, eval_query)
+            error = validate_rollback_queries(
+                query, eval_query, dialect="tsql"
+            )
             if error:
                 return [], [], error
 

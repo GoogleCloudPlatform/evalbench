@@ -63,6 +63,7 @@ class BQDB(DB):
         return validate_rollback_queries(
             self._substitute_dataset(query),
             self._substitute_dataset(eval_query),
+            dialect="bigquery",
         )
 
     def execute(
@@ -77,11 +78,12 @@ class BQDB(DB):
         if not use_cache or not self.cache_client or eval_query:
             return self._execute(query, eval_query, rollback)
         return with_cache_execute(
-            query,
+            (self._substitute_dataset(query) or query) if rollback else query,
             f"{self.project_id}.{self.db_name}",
             self._execute,
             self.cache_client,
             rollback=rollback,
+            dialect="bigquery",
         )
 
     def _execute(
