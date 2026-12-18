@@ -220,7 +220,7 @@ Contains the test cases.
 ```
 
 ### 4. BigQuery Reporting (Centralized Metrics)
-To upload metrics directly to Google BigQuery (via streaming inserts, `tabledata.insertAll`, into `configs`, `results`, `scores`, `summary`, and `run_stats`) and create Looker Studio dashboard links, configure the `bigquery` key in your `reporting` section (see [run-config.md](docs/configs/run-config.md#5-reporting-configurations) for batching, truncation, and retry details):
+To upload metrics directly to Google BigQuery (defaulting to streaming inserts, `tabledata.insertAll`, into `configs`, `results`, `scores`, `summary`, and `run_stats`, or optional batch load jobs via `write_mode: 'load'`) and create Looker Studio dashboard links, configure the `bigquery` key in your `reporting` section (see [run-config.md](docs/configs/run-config.md#5-reporting-configurations) for permissions including `bigquery.jobs.create`, mode trade-offs, batching, truncation, and retry details):
 
 ```yaml
 reporting:
@@ -228,7 +228,8 @@ reporting:
     gcp_project_id: 'your-gcp-project-id'
     dataset_id: 'evalbench' # Optional, defaults to 'evalbench'
     dataset_location: 'US' # Optional, defaults to 'US'
-    chunk_size: 500 # Optional, max rows per streaming batch
+    chunk_size: 500 # Optional, positive integer chunk/batch row limit
+    write_mode: 'streaming' # Optional: 'streaming' (default) or 'load' (requires bigquery.jobs.create)
 ```
 
 ---
