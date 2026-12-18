@@ -1,5 +1,6 @@
 """Fixtures for all tests in this directory."""
 
+import os
 import sys
 
 import pytest
@@ -39,3 +40,15 @@ def _restore_dea_local_env_restriction():
     if mod is not None:
         mod._local_env_restricted = restricted
         mod._local_env_allowed_by_flag = allowed_by_flag
+
+
+@pytest.fixture(autouse=True)
+def _default_non_root_euid(monkeypatch):
+    """Simulates a non-root process by default in unit tests.
+
+    Cloud Build's unit-tests step runs pytest inside a root python container
+    without the ``claudeuser`` account. Tests that exercise root privilege
+    dropping override ``os.geteuid`` explicitly.
+    """
+    if hasattr(os, "geteuid"):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
