@@ -1,0 +1,22 @@
+# Each scenario or trial runs in a separate GKE Job. The eval server owns
+# the worker pools, image and service account. See docs/containerized_evals.md.
+dataset_config: datasets/gemini-cli-tools/gemini-cli-sandbox.evalset.json
+dataset_format: gemini-cli-format
+orchestrator: geminicli
+model_config: datasets/model_configs/gemini_cli_vertex_model.yaml
+# This case runs one turn. Use a simulated user model for multi-turn cases.
+simulated_user_model_config: datasets/model_configs/noop_agent_model.yaml
+containerization: true
+eval_case_timeout: 30m
+
+scorers:
+  trajectory_matcher:
+    # Include Gemini CLI's built-in write_file tool in the score.
+    filter_native_tools: false
+  turn_count: {}
+  end_to_end_latency: {}
+  token_consumption: {}
+
+reporting:
+  csv:
+    output_directory: results

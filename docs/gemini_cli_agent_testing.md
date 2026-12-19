@@ -141,17 +141,20 @@ Three YAML/JSON files work together to define an evaluation run:
 
 ### 1. Run Configuration
 
-The top-level config that ties everything together. For Gemini CLI, set `orchestrator: geminicli` and `dataset_format: gemini-cli-format`.
+For Gemini CLI, use `orchestrator: geminicli` with `dataset_format: gemini-cli-format`, or `orchestrator: agent` with `dataset_format: agent-format`.
 
 | Key | Required | Description |
 |-----|----------|-------------|
 | `dataset_config` | Yes | Path to the evalset JSON file |
-| `dataset_format` | Yes | Must be `gemini-cli-format` |
-| `orchestrator` | Yes | Must be `geminicli` |
+| `dataset_format` | Yes | `gemini-cli-format` or `agent-format` |
+| `orchestrator` | Yes | `geminicli` or `agent` |
+| `containerization` | Optional | Set to `true` for one Kubernetes Job per scenario or trial on GKE. Defaults to `false`. |
 | `model_config` | Yes | Path to the Gemini CLI model config YAML |
 | `simulated_user_model_config` | Yes | Path to the model config for the simulated user LLM |
 | `scorers` | Yes | Dictionary of scorer configurations (see [Scorers](#scorers)) |
 | `reporting` | Optional | CSV and/or BigQuery output options |
+
+For batch runs on GKE, start with the [containerized Gemini CLI example](/datasets/gemini-cli-tools/example_run_containerized_config.yaml). See [containerized eval cases](/docs/containerized_evals.md) for worker setup and permissions.
 
 **Example** ([example_run_config.yaml](/datasets/gemini-cli-tools/example_run_config.yaml)):
 
@@ -250,7 +253,7 @@ The evalset JSON file defines the test scenarios. Each scenario represents an ag
 |-------|----------|-------------|
 | `id` | Yes | Unique identifier for the scenario |
 | `starting_prompt` | Yes | The first user message sent to Gemini CLI |
-| `conversation_plan` | Yes | Natural language instructions that guide the simulated user's behavior across turns. See [writing good conversation plans](/docs/configs/agentic-dataset-config.md#writing-good-conversation-plans). |
+| `conversation_plan` | Conditional | Guides the simulated user in multi-turn cases. Single-turn cases can omit it unless a scorer needs it. See [conversation plans](/docs/configs/agentic-dataset-config.md#writing-good-conversation-plans). |
 | `expected_trajectory` | Yes | Ordered list of tool names the agent is expected to call. Used by `trajectory_matcher` scorer. See [Tool name format](#tool-name-format) below. |
 | `max_turns` | Yes | Maximum number of conversation turns before the evaluation stops |
 | `env` | Optional | Per-scenario environment variables (merged with model config env) |
@@ -861,7 +864,7 @@ RuntimeError: MCP Server 'cloud-sql' failed verification
 
 ### Empty or Missing Results
 
-- Confirm `dataset_format` is set to `gemini-cli-format`.
+- Check that `dataset_format` is `gemini-cli-format` or `agent-format`.
 - Check that the evalset JSON has the correct `"scenarios"` key.
 - Verify the `model_config` path is correct relative to the repo root.
 
