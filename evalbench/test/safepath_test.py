@@ -564,7 +564,7 @@ class ReadConfinedTextTest(_TempDirTestCase):
                             read_confined_text(
                                 self.session, fifo, max_bytes=128
                             )
-                    except BaseException as exc:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         outcome.append(exc)
 
                 thread = threading.Thread(target=worker, daemon=True)

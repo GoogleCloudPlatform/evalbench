@@ -974,7 +974,7 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
     async def test_eval_config_rejects_escaping_model_and_simulated_user_configs(
         self,
     ):
-        import eval_service
+        from eval_service import set_session_configs
         from util import get_SessionManager
 
         cluster = self._cluster()
@@ -998,7 +998,7 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
 
         set_configs_spy = self._patch(
             "eval_service.set_session_configs",
-            wraps=eval_service.set_session_configs,
+            wraps=set_session_configs,
         )
 
         observed_details = set()
