@@ -98,7 +98,7 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 
 ## Run config reference
 
-Start from [datasets/claude-code-tools/example_run_containerized_config.yaml](/datasets/claude-code-tools/example_run_containerized_config.yaml).
+Start from [datasets/claude-code-tools/example_run_containerized_config.yaml](/datasets/claude-code-tools/example_run_containerized_config.yaml). Remote gRPC containerized runs must upload `model_config` and `simulated_user_model_config` as `EvalConfig` session resources (the stock `evalbench/client/eval_client.py` does not upload resources).
 
 ### Remote run config setting
 
@@ -153,7 +153,7 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
     EVALBENCH_CONTAINERIZATION_ENABLED=false
   ```
   To re-enable containerization, remove the variable with `EVALBENCH_CONTAINERIZATION_ENABLED-`. Leave this variable out of the Deployment manifest so future deploys do not overwrite an active rollback. Updating an environment variable restarts the singleton eval server pod (`replicas: 1`, `strategy: Recreate`) and terminates in-flight runs and case Jobs. Fallback runs record `containerization: false` and `containerization_disabled_by_env: true` in reported configs. `EvalConfig` and orchestrator validation still reject unsupported configs. Unrecognized values log an `ERROR` at server startup and fail containerized `Eval` RPCs with gRPC `INTERNAL` before `set_up_script` runs, while in-process RPCs continue to work.
-- **Unshippable local inputs:** Uploaded session directories, binary files, and files over 256 KiB fail up front with an error. `resolved_work_dir` is re-rooted to `/tmp/evalbench-work/<case_id>` without copying host files (a non-empty work dir logs a warning).
+- **Unshippable local inputs:** Uploaded session directories, binary files, and files over 256 KiB fail up front with an error. In server mode, out-of-session paths, symlinks, hard links, and non-regular files (such as FIFOs) are also rejected. `resolved_work_dir` is re-rooted to `/tmp/evalbench-work/<case_id>` without copying host files (a non-empty work dir logs a warning).
 
 ## Troubleshooting
 
