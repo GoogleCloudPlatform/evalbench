@@ -1,11 +1,12 @@
 import os
-import pathlib
 import re
 from threading import Thread, Lock
 import logging
 import time
 from absl import app
 import uuid
+
+from .safepath import safe_session_path
 
 SESSION_RESOURCES_PATH = "/tmp_sessions/"
 
@@ -42,64 +43,14 @@ def safe_resource_path(session_id, address) -> str:
 def safe_script_path(session_dir: str, script_path: object) -> str:
     """Returns the canonical script path if it stays inside `session_dir`.
 
-    Raises ValueError if `script_path` is not a non-empty string, contains NUL
-    bytes or traversal segments, is not an absolute path inside `session_dir`,
-    traverses or points to a symlink inside `session_dir`, or resolves to a
-    non-regular file (such as a directory or FIFO).
+    Raises SessionPathConfinementError (a ValueError subclass) if
+    `script_path` is not a non-empty string, contains NUL bytes or traversal
+    segments, is not an absolute path inside `session_dir`, ends with a
+    directory separator, traverses or points to a symlink inside
+    `session_dir`, or resolves to a non-regular file (such as a directory or
+    FIFO).
     """
-    if (
-        not isinstance(script_path, str)
-        or not script_path.strip()
-        or "\x00" in script_path
-    ):
-        raise ValueError(f"Invalid script path: {script_path!r}")
-    if not os.path.isabs(script_path):
-        raise ValueError(
-            f"Script path must be inside session directory: {script_path!r}"
-        )
-    if ".." in pathlib.PurePath(script_path).parts:
-        raise ValueError(
-            f"Script path must not contain '..': {script_path!r}"
-        )
-    norm_base = os.path.normpath(os.path.abspath(session_dir))
-    if os.path.islink(norm_base):
-        raise ValueError(
-            f"Session directory must not be a symlink: {session_dir!r}"
-        )
-    real_base = os.path.realpath(norm_base)
-    norm_path = os.path.normpath(script_path)
-    if os.path.commonpath([norm_base, norm_path]) == norm_base:
-        rel = os.path.relpath(norm_path, norm_base)
-    elif os.path.commonpath([real_base, norm_path]) == real_base:
-        rel = os.path.relpath(norm_path, real_base)
-    else:
-        raise ValueError(
-            f"Script path escapes session directory: {script_path!r}"
-        )
-    if rel in (".", "") or ".." in pathlib.PurePath(rel).parts:
-        raise ValueError(
-            f"Script path escapes session directory: {script_path!r}"
-        )
-    current = real_base
-    for part in pathlib.PurePath(rel).parts:
-        current = os.path.join(current, part)
-        if os.path.islink(current):
-            raise ValueError(
-                f"Script path must not traverse a symlink: {script_path!r}"
-            )
-    real_path = os.path.realpath(current)
-    if (
-        real_path == real_base
-        or os.path.commonpath([real_base, real_path]) != real_base
-    ):
-        raise ValueError(
-            f"Script path escapes session directory: {script_path!r}"
-        )
-    if os.path.lexists(real_path) and not os.path.isfile(real_path):
-        raise ValueError(
-            f"Script path must be a regular file: {script_path!r}"
-        )
-    return real_path
+    return safe_session_path(session_dir, script_path)
 
 
 def _check_path_conflicts(session_id, paths):
