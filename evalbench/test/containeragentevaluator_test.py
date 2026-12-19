@@ -197,10 +197,10 @@ class _EvaluatorTestBase(unittest.TestCase):
 class TestGeneratorValidation(_EvaluatorTestBase):
 
     def test_rejects_unsupported_generator(self):
-        path = os.path.join(self.tmp, "gemini.yaml")
+        path = os.path.join(self.tmp, "codex.yaml")
         with open(path, "w") as f:
-            yaml.safe_dump({"generator": "gemini_cli"}, f)
-        with self.assertRaisesRegex(ValueError, "gemini_cli"):
+            yaml.safe_dump({"generator": "codex_cli"}, f)
+        with self.assertRaisesRegex(ValueError, "codex_cli"):
             ContainerAgentEvaluator(
                 {"model_config": path}, self.containerization, FakeBackend(
                     self.containerization))
