@@ -1465,14 +1465,15 @@ class TestProductionBehaviour(_EvaluatorTestBase):
                 evaluator._session_dir()
 
     def test_session_dir_uses_session_resources_path(self):
+        sid = "sess-99-0123456789abcdef"
         evaluator, _ = self._evaluator(
-            config={**self.config, "session_id": "sess-99"})
+            config={**self.config, "session_id": sid})
         with unittest.mock.patch("sys.argv", ["eval_server.py"]), \
                 unittest.mock.patch(
                     "evaluator.containeragentevaluator.SESSION_RESOURCES_PATH",
                     "/custom_sessions/"):
             self.assertEqual(
-                evaluator._session_dir(), "/custom_sessions/sess-99")
+                evaluator._session_dir(), f"/custom_sessions/{sid}")
 
 
 class TestSlotWaitTimeout(_EvaluatorTestBase):
@@ -1774,10 +1775,10 @@ class TestEvalServiceWiring(unittest.TestCase):
         orchestrator.expected_trials = {}
         orchestrator.incomplete_reason = None
 
-        token = rpc_id_var.set("sess-42")
+        token = rpc_id_var.set("sess-42-0123456789abcdef")
         try:
             with unittest.mock.patch.object(
-                eval_service.SESSIONMANAGER, "get_session",
+                eval_service.SESSIONMANAGER, "acquire_execution_lock",
                 return_value={"streaming_eval": False},
             ), unittest.mock.patch.object(
                 eval_service, "load_session_configs",
