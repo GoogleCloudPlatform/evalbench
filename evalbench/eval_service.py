@@ -39,6 +39,7 @@ from util import callerauth
 from util import class_loader
 from util import netguard
 from util import secretauth
+from util.dataform_workspace import enforce_dynamic_dataform_repositories
 from util import get_SessionManager
 from util.scriptrunner import (
     run_script,
@@ -1154,6 +1155,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         ):
             secretauth.SecretPolicy.from_env()
             secretauth.restrict_secret_access()
+        enforce_dynamic_dataform_repositories()
         # Client-supplied configs must not target local HTTP ports on the
         # server unless the operator explicitly opted in at startup.
         gcp_data_engineering_agent.configure_server_local_model_env(

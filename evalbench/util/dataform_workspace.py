@@ -5,7 +5,6 @@ import logging
 import os
 import pathlib
 import re
-import sys
 import zipfile
 
 from google.api_core import exceptions as api_exceptions
@@ -20,9 +19,23 @@ _WORKSPACE_RE = re.compile(
 )
 
 
+_ENFORCE_DYNAMIC_REPOSITORIES = False
+
+
+def enforce_dynamic_dataform_repositories() -> None:
+    """Locks Dataform workspace and cloud scorer operations to per-job repos.
+
+    Called at startup by `eval_server.py`, `EvalServicer.__init__`, and
+    containerized `case_runner.py` so untrusted client configs cannot override
+    Dataform repositories.
+    """
+    global _ENFORCE_DYNAMIC_REPOSITORIES
+    _ENFORCE_DYNAMIC_REPOSITORIES = True
+
+
 def is_eval_server_process() -> bool:
-    """Returns True when running under the shared eval_server.py process."""
-    return bool(sys.argv) and os.path.basename(sys.argv[0]) == "eval_server.py"
+    """Returns True when dynamic per-job Dataform repository enforcement is enabled."""
+    return _ENFORCE_DYNAMIC_REPOSITORIES
 
 
 def validate_eval_workspace_uri(

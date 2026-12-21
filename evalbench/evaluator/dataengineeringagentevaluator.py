@@ -3,7 +3,6 @@ import datetime
 import json
 import logging
 import os
-import re
 from typing import Any, List
 
 from dataset.dataengineeringagentinput import EvalDeaRequest
@@ -25,10 +24,6 @@ from util.dataform_workspace import (
     DataformWorkspaceManager,
     is_eval_server_process,
     validate_eval_workspace_uri,
-)
-
-_WORKSPACE_RE = re.compile(
-    r"^projects/[^/]+/locations/[^/]+/repositories/([^/]+)/workspaces/([^/]+)$"
 )
 
 # Module-level logger

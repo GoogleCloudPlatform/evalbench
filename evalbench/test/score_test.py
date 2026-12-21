@@ -286,6 +286,17 @@ class TestScoreModule(unittest.TestCase):
             {"evalbench-job-99", "team-static-repo"},
         )
 
+        # Runtime eval_output_item["job_id"] must override any client-supplied
+        # job_id in scorer_config.
+        tampered_cfg = {**base_cfg, "job_id": "victim-job"}
+        overridden_instances = score.get_scorer_instance(
+            "dataform_cloud_compile", tampered_cfg, {}, eval_item, {}
+        )
+        self.assertEqual(
+            overridden_instances[0].allowed_repository_ids,
+            {"evalbench-job-99"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,7 @@ def _build_instances(
         config["product_name"] = experiment_config.get("product_name")
 
     if issubclass(scorer_cls, dataformcloudscorer.DataformCloudBaseScorer):
-        if not config.get("job_id") and eval_output_item:
+        if eval_output_item:
             job_id = eval_output_item.get("job_id")
             if job_id:
                 config["job_id"] = job_id

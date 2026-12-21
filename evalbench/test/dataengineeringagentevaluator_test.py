@@ -181,8 +181,46 @@ def test_finalize_scenario_hands_off_job_id_to_cloud_scorer(
                 }
             }
         },
+        {
+            "scorers": {
+                "combined_bypass": {
+                    "type": "dataform_cloud_compile",
+                    "dataform_cloud_compile": {"timeout_seconds": 60},
+                    "repository_id": "finance-etl",
+                }
+            }
+        },
+        {
+            "scorers": {
+                "dataform_cloud_compile": {"job_id": "victim-job"}
+            }
+        },
+        {
+            "scorers": {
+                "named_df": {
+                    "dataform_cloud_run": {"job_id": "victim-job"}
+                }
+            }
+        },
     ],
 )
 def test_eval_service_rejects_static_dataform_overrides(bad_config):
     with pytest.raises(ValueError, match="cannot set"):
         eval_service._reject_static_dataform_overrides(bad_config)
+
+
+def test_apply_eval_config_rejects_dataform_overrides_from_yaml():
+    request = MagicMock()
+    request.resources = []
+    request.yaml_config = (
+        b"scorers:\n"
+        b"  custom_df:\n"
+        b"    type: dataform_cloud_compile\n"
+        b"    dataform_cloud_compile:\n"
+        b"      timeout_seconds: 60\n"
+        b"    repository_id: finance-etl\n"
+    )
+    with pytest.raises(
+        eval_service._InvalidEvalConfigError, match="cannot set"
+    ):
+        eval_service._apply_eval_config(request, "session-test-1")
