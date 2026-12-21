@@ -5,6 +5,8 @@ dataset_config: datasets/claude-code-tools/claude-code.evalset.json
 dataset_format: agent-format
 
 orchestrator: agent
+# Remote gRPC containerized runs must upload `model_config` and
+# `simulated_user_model_config` as `EvalConfig` session resources.
 model_config: datasets/model_configs/claude_code_model.yaml
 simulated_user_model_config: datasets/model_configs/gemini_4_neon_model.yaml
 
