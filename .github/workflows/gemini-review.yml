@@ -21,6 +21,10 @@ name: 'Gemini Review'
 
 on:
   workflow_call:
+    outputs:
+      timed_out:
+        description: 'Whether the review command exceeded its deadline'
+        value: ${{ jobs.review.outputs.timed_out }}
     inputs:
       additional_context:
         type: 'string'
@@ -46,7 +50,9 @@ defaults:
 jobs:
   review:
     runs-on: 'ubuntu-latest'
-    timeout-minutes: 15
+    timeout-minutes: 30
+    outputs:
+      timed_out: ${{ steps.antigravity_pr_review.outputs.timed_out }}
     permissions:
       contents: 'read'
       id-token: 'write'
@@ -103,5 +109,12 @@ jobs:
           GOOGLE_CLOUD_LOCATION: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
         run: |-
           set -euo pipefail
-          uv run --no-project --python 3.11 --with "google-antigravity==0.1.24" \
-            python .github/scripts/antigravity_pr_review.py
+          # Fail before GitHub cancels the job so dispatch can notify the PR.
+          status=0
+          timeout --kill-after=30s 25m uv run --no-project --python 3.11 --with "google-antigravity==0.1.24" \
+            python .github/scripts/antigravity_pr_review.py || status=$?
+          if [[ "$status" == 124 ]]; then
+            echo 'timed_out=true' >> "$GITHUB_OUTPUT"
+            echo '::error::EvalBench review exceeded the 25-minute deadline.'
+          fi
+          exit "$status"
