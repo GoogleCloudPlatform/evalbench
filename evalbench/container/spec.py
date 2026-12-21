@@ -318,11 +318,12 @@ class EvalCaseSpec:
         for name in list(model_files):
             model_files[name] = shipper.ship_yaml(model_files[name])
         if shipper.unshippable:
-            exc_cls = (
-                SessionPathConfinementError
-                if shipper.has_confinement_error
-                else ValueError
-            )
+            if shipper.has_confinement_error:
+                exc_cls = SessionPathConfinementError
+            elif shipper.has_size_error:
+                exc_cls = ConfinedFileTooLargeError
+            else:
+                exc_cls = ValueError
             raise exc_cls(
                 f"Containerized case {case_id} references session resources "
                 f"that cannot be shipped to its container: "
@@ -573,6 +574,7 @@ class _ResourceShipper:
         self.files: dict[str, str] = {}
         self.unshippable: list[str] = []
         self.has_confinement_error = False
+        self.has_size_error = False
         self._shipped: dict[str, str] = {}
         roots = list(SESSION_ROOTS)
         if allowed_root is not None:
@@ -704,6 +706,7 @@ class _ResourceShipper:
             self.unshippable.append(f"{path} (directory)")
             return path
         except ConfinedFileTooLargeError:
+            self.has_size_error = True
             self.unshippable.append(
                 f"{path} (exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes)"
             )

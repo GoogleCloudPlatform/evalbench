@@ -1742,8 +1742,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             logging.warning(
                 "AgentInteract rejected confined path or resource: %s", e
             )
-            if AGENT_GRPC_PROXY_QUEUES.get(session_id) is queue_entry:
-                AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return

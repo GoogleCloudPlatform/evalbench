@@ -777,7 +777,8 @@ class TestSessionConfinement(unittest.TestCase):
             self.session, "big.txt", "a" * (MAX_SHIPPED_RESOURCE_BYTES + 1)
         )
         with self.assertRaisesRegex(
-            ValueError, rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes"
+            ConfinedFileTooLargeError,
+            rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
         ) as ctx:
             self._build(
                 {"model_config": self.model, "g": own_big},
@@ -798,7 +799,8 @@ class TestSessionConfinement(unittest.TestCase):
 
         with patch("util.safepath.os.fstat", side_effect=zero_size_fstat):
             with self.assertRaisesRegex(
-                ValueError, rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes"
+                ConfinedFileTooLargeError,
+                rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
             ) as ctx:
                 self._build(
                     {"model_config": self.model, "z": own_big},
