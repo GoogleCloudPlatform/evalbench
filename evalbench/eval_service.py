@@ -36,6 +36,7 @@ from util.config import with_agent_version, with_containerization_override
 from util.config import get_script_timeout
 from util import callerauth
 from util import class_loader
+from util import secretauth
 from util import get_SessionManager
 from util.scriptrunner import (
     run_script,
@@ -861,6 +862,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
         enable_server_session_confinement()
+        if caller_policy is not None or bool(
+            os.environ.get(secretauth.SECRET_CHECK_SETTING, "").strip()
+        ):
+            secretauth.SecretPolicy.from_env()
+            secretauth.restrict_secret_access()
         # Client-supplied configs must not target local HTTP ports on the
         # server unless the operator explicitly opted in at startup.
         gcp_data_engineering_agent.configure_server_local_model_env(
@@ -1266,6 +1272,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
+        except secretauth.SecretNotPermittedError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning(f"Eval rejected a secret request: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except gcp_data_engineering_agent.LocalModelEnvNotPermittedError as e:
             if set_up_ran:
                 await _run_tear_down_script_off_loop(
@@ -1477,6 +1492,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except secretauth.SecretNotPermittedError as e:
+            logging.warning("Interact rejected a secret request: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         finally:
             confined_session_dir_var.reset(token)
         executor = get_eval_executor()
@@ -1531,6 +1551,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         )
                         read_task.cancel()
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except secretauth.SecretNotPermittedError as e:
+                        logging.warning(
+                            "Interact rejected a secret request: %s", e
+                        )
+                        read_task.cancel()
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
                     except Exception as e:
@@ -1745,6 +1773,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except secretauth.SecretNotPermittedError as e:
+            logging.warning("AgentInteract rejected a secret request: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         finally:
             confined_session_dir_var.reset(token)
         executor = get_eval_executor()
@@ -1835,6 +1868,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             e,
                         )
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except secretauth.SecretNotPermittedError as e:
+                        logging.warning(
+                            "AgentInteract rejected a secret request: %s", e
+                        )
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
                     except ReportingConfigError as e:

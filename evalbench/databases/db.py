@@ -1,9 +1,66 @@
 from abc import ABC, abstractmethod
+import logging
 from typing import Any, Optional, Tuple, List
 from threading import Semaphore
 from util.config import generate_key
-from .util import get_cache_client, get_db_secret, DatabaseSchema, Table, Column
+from .util import (
+    Column,
+    DatabaseSchema,
+    SecretNotPermittedError,
+    Table,
+    get_cache_client,
+    get_db_secret,
+    is_cloud_sql_connection_name,
+)
 from sqlalchemy.engine.base import Connection
+
+# Managed connectors that always authenticate over GCP-managed mTLS channels.
+_MANAGED_SECRET_DB_TYPES = frozenset({"alloydb", "sqlserver"})
+# Connectors that support Cloud SQL mTLS or direct host connections.
+_CLOUD_SQL_SECRET_DB_TYPES = frozenset({"postgres", "mysql"})
+# Connectors that never transmit `self.password` over the wire.
+_NOOP_PASSWORD_DB_TYPES = frozenset({
+    "sqlite",
+    "bigquery",
+    "bigtable",
+    "spanner",
+    "mongodb",
+})
+
+
+def _resolve_db_password(db_config: dict) -> Optional[str]:
+    """Resolves `password` or guards `secret_manager_path` before fetching."""
+    if "password" in db_config and db_config["password"]:
+        return db_config["password"]
+    secret_path = db_config.get("secret_manager_path")
+    if not secret_path:
+        return None
+
+    db_type = db_config.get("db_type")
+    if db_type in _NOOP_PASSWORD_DB_TYPES:
+        logging.debug(
+            "Skipping secret_manager_path for db_type '%s': password is not "
+            "sent over the wire.",
+            db_type,
+        )
+        return None
+    if db_type in _MANAGED_SECRET_DB_TYPES:
+        return get_db_secret(secret_path)
+    if db_type in _CLOUD_SQL_SECRET_DB_TYPES:
+        use_cloud_sql = db_config.get("use_cloud_sql")
+        db_path = db_config.get("database_path")
+        if use_cloud_sql is True or (
+            use_cloud_sql is None and is_cloud_sql_connection_name(db_path)
+        ):
+            return get_db_secret(secret_path)
+        raise SecretNotPermittedError(
+            f"secret_manager_path for db_type '{db_type}' requires the Cloud "
+            "SQL connector (use_cloud_sql=True or a valid "
+            "project:region:instance database_path)."
+        )
+    raise SecretNotPermittedError(
+        f"secret_manager_path is not permitted for db_type '{db_type}'."
+    )
 
 
 class DB(ABC):
@@ -15,13 +72,7 @@ class DB(ABC):
         self.username = db_config.get("user_name") or ""
         if self.db_type == "sqlite":
             self.extension = db_config.get("extension") or ".db"
-        if "password" in db_config and db_config["password"]:
-            self.password = db_config["password"]
-        elif "secret_manager_path" in db_config and db_config["secret_manager_path"]:
-            self.password = get_db_secret(db_config["secret_manager_path"])
-        else:
-            # no password
-            self.password = None
+        self.password = _resolve_db_password(db_config)
 
         # Setup the concurrency requirements
         self.execs_per_minute = db_config["max_executions_per_minute"]

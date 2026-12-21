@@ -52,6 +52,7 @@ import util
 from util import bindhost
 from util import callerauth
 from util import health
+from util import secretauth
 from util.config import disable_yaml_env_expansion
 from evalproto import eval_service_pb2_grpc
 
@@ -89,9 +90,24 @@ async def _serve():
     # caller policy. Settings that give no usable policy stop the start here.
     use_alts = not _LOCALHOST.value
     caller_policy = callerauth.CallerPolicy.from_env() if use_alts else None
+    host = bindhost.resolve_bind_host(
+        localhost=_LOCALHOST.value,
+        env_host=os.getenv("EVALBENCH_HOST"),
+    )
+    restrict_secrets = (
+        use_alts
+        or not bindhost.is_loopback(host)
+        or bool(os.getenv(secretauth.SECRET_CHECK_SETTING, "").strip())
+    )
+    secret_policy = (
+        secretauth.SecretPolicy.from_env() if restrict_secrets else None
+    )
+    if restrict_secrets:
+        secretauth.restrict_secret_access()
 
-    # Import eval_service after caller policy validation so invalid settings
-    # exit before loading heavy dependencies and reach supervisord FATAL.
+    # Import eval_service after caller and secret policy validation so invalid
+    # settings exit before loading heavy dependencies and reach supervisord
+    # FATAL.
     from eval_service import EvalServicer
     from eval_service import SessionManagerInterceptor
 
@@ -116,10 +132,14 @@ async def _serve():
         else EvalServicer(caller_policy=caller_policy)
     )
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
-    host = bindhost.resolve_bind_host(
-        localhost=_LOCALHOST.value,
-        env_host=os.getenv("EVALBENCH_HOST"),
-    )
+    if secret_policy is not None:
+        logging.info(
+            "Secret check: %s. Permitted DB secrets: %s. "
+            "Permitted model secrets: %s",
+            secretauth.ENFORCE if secret_policy.enforce else secretauth.LOG,
+            ", ".join(sorted(secret_policy.allowed_db_secrets)) or "none",
+            ", ".join(sorted(secret_policy.allowed_model_secrets)) or "none",
+        )
     if not use_alts:
         logging.info("Using localhost server insecure credentials per flag")
         if not bindhost.is_loopback(host):

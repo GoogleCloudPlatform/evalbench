@@ -1,4 +1,7 @@
+import logging
+import re
 import threading
+from typing import Any
 
 from .db import DB
 from .postgres import PGDB
@@ -8,34 +11,75 @@ from google.cloud.alloydb.connector import Connector as AlloyDBConnector
 from google.cloud.alloydb.connector import IPTypes as AlloyDBIPTypes
 
 _DEFAULT_API_ENDPOINT = "alloydb.googleapis.com"
-_CONNECTORS: dict[str, AlloyDBConnector] = {}
+_CONNECTOR = None
 _CONNECTOR_LOCK = threading.Lock()
 _SUPPORTED_IP_TYPES = ", ".join(t.name for t in AlloyDBIPTypes)
 
+# Permitted AlloyDB Admin API hostnames (matching query_data_api.py's host
+# discipline). Only bare hostnames or https://<host>[/] are accepted so
+# client-supplied api_endpoint cannot redirect ADC tokens or DB credentials to
+# an arbitrary host.
+_ALLOWED_API_ENDPOINT_RE = re.compile(
+    r"\A(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*"
+    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-)?"
+    r"alloydb(?:\.sandbox)?\.googleapis\.com\Z",
+    re.ASCII,
+)
 
-def _normalize_api_endpoint(raw_endpoint) -> str:
-    """Normalizes an AlloyDB API endpoint for connector and cache keying."""
-    if not raw_endpoint:
+
+def _validate_api_endpoint(raw_endpoint: Any) -> str:
+    """Validates and normalizes an AlloyDB API endpoint hostname.
+
+    Treats missing, None, or empty/whitespace strings as unset and returns the
+    default production endpoint. Explicit values must be bare hostnames or
+    `https://<host>[/]` matching `*.alloydb(.sandbox).googleapis.com`.
+    """
+    if raw_endpoint is None:
         return _DEFAULT_API_ENDPOINT
-    endpoint = str(raw_endpoint).strip()
-    for prefix in ("https://", "http://"):
-        if endpoint.lower().startswith(prefix):
-            endpoint = endpoint[len(prefix):]
-            break
-    endpoint = endpoint.rstrip("/")
-    return endpoint or _DEFAULT_API_ENDPOINT
+    if not isinstance(raw_endpoint, str):
+        raise ValueError(
+            f"Invalid AlloyDB api_endpoint {raw_endpoint!r}: must be a string."
+        )
+    endpoint = raw_endpoint.strip()
+    if not endpoint:
+        return _DEFAULT_API_ENDPOINT
+    lower = endpoint.lower()
+    if lower.startswith("https://"):
+        lower = lower[len("https://"):]
+        if lower.endswith("/"):
+            lower = lower[:-1]
+    elif lower.startswith("http://"):
+        raise ValueError(
+            f"Invalid AlloyDB api_endpoint {raw_endpoint!r}: plaintext http:// "
+            "is not permitted."
+        )
+    if not _ALLOWED_API_ENDPOINT_RE.fullmatch(lower):
+        raise ValueError(
+            f"Invalid AlloyDB api_endpoint {raw_endpoint!r}: must be a "
+            "*.alloydb.googleapis.com or *.alloydb.sandbox.googleapis.com "
+            "hostname."
+        )
+    return lower
+
+
+def _normalize_api_endpoint(raw_endpoint: Any) -> str:
+    """Normalizes and validates an AlloyDB API endpoint."""
+    return _validate_api_endpoint(raw_endpoint)
 
 
 def get_connector(api_endpoint: str | None = None):
     # Built on first use: the constructor resolves ADC, which would make
     # importing evalbench fail on machines without credentials.
-    endpoint = _normalize_api_endpoint(api_endpoint)
+    endpoint = _validate_api_endpoint(api_endpoint)
+    if endpoint != _DEFAULT_API_ENDPOINT:
+        return AlloyDBConnector(alloydb_api_endpoint=endpoint)
+    global _CONNECTOR
     with _CONNECTOR_LOCK:
-        connector = _CONNECTORS.get(endpoint)
-        if connector is None:
-            connector = AlloyDBConnector(alloydb_api_endpoint=endpoint)
-            _CONNECTORS[endpoint] = connector
-        return connector
+        if _CONNECTOR is None:
+            _CONNECTOR = AlloyDBConnector(
+                alloydb_api_endpoint=_DEFAULT_API_ENDPOINT
+            )
+        return _CONNECTOR
 
 
 def _resolve_ip_type(raw_ip_type) -> AlloyDBIPTypes:
@@ -65,15 +109,21 @@ class AlloyDB(PGDB):
         default Google Cloud SQL connection mechanism.
         """
         self.ip_type = _resolve_ip_type(db_config.get("ip_type"))
+        self.api_endpoint = _validate_api_endpoint(
+            db_config.get("api_endpoint")
+        )
         self.nl_config = db_config.get("nl_config") or ""
         super().__init__(db_config)
 
-        self.api_endpoint = _normalize_api_endpoint(
-            db_config.get("api_endpoint")
-        )
+        # Keep a per-instance connector for non-default validated endpoints so
+        # we never mutate a shared connector or grow an unbounded module cache
+        # of background event loops and daemon threads.
+        self._connector_lock = threading.Lock()
+        self._owns_connector = self.api_endpoint != _DEFAULT_API_ENDPOINT
+        self.connector: AlloyDBConnector | None = None
 
         def get_conn_alloydb():
-            return get_connector(self.api_endpoint).connect(
+            return self._get_connector().connect(
                 self.db_path,
                 "pg8000",
                 user=self.username,
@@ -98,6 +148,31 @@ class AlloyDB(PGDB):
         self.engine = sqlalchemy.create_engine(
             "postgresql+pg8000://", **get_engine_args_alloydb()
         )
+
+    def _get_connector(self) -> AlloyDBConnector:
+        if not self._owns_connector:
+            return get_connector()
+        with self._connector_lock:
+            if self.connector is None:
+                self.connector = AlloyDBConnector(
+                    alloydb_api_endpoint=self.api_endpoint
+                )
+            return self.connector
+
+    def close_connections(self):
+        super().close_connections()
+        if getattr(self, "_owns_connector", False):
+            with self._connector_lock:
+                connector = self.connector
+                self.connector = None
+            if connector is not None:
+                try:
+                    connector.close()
+                except Exception:
+                    logging.warning(
+                        "Failed to close AlloyDB connector. This may leave a "
+                        "background event loop running."
+                    )
 
     def _cache_scope(self) -> tuple[str, ...]:
         return (

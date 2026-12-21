@@ -275,7 +275,9 @@ Minimal example ([codex-cli.evalset.json](../datasets/codex-cli-tools/codex-cli.
 Codex CLI uses an OpenAI API key. The generator resolves it in this order, then writes it to `~/.codex/auth.json` (the same file `codex login --api-key` produces) so `codex exec` picks it up:
 
 1. **`openai_api_key_secret`** in the model config — a Google Secret Manager resource path. Bare form `projects/<num>/secrets/<NAME>/versions/<N>` or `secret_manager://projects/...` URL form. Requires a numeric version (no `latest`).
-2. **`env.OPENAI_API_KEY`** in the model config, or **`OPENAI_API_KEY`** in the shell env. If the value itself looks like a Secret Manager path, it's resolved transparently.
+2. **`env.OPENAI_API_KEY`** in the model config, or **`OPENAI_API_KEY`** in the shell env (local CLI runs only). Server and container runs do not fall back to the host process's `OPENAI_API_KEY`. If the value itself looks like a Secret Manager path, it is resolved transparently.
+
+When a Secret Manager path supplies `OPENAI_API_KEY`, client overrides of `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` are rejected. In `setup.config`, keys must match `^[A-Za-z0-9_-]+$`, and `model_providers`, `model_provider`, `base_url`, `chatgpt_base_url`, and `profiles` are blocked.
 
 ```yaml
 # Option 1: Secret Manager (recommended for shared / CI environments)

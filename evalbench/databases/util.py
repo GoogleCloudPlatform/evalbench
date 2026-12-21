@@ -8,7 +8,28 @@ import pickle
 import redis
 import re
 from dataclasses import dataclass, field
+from util.gcp import validate_gcp_location, validate_gcp_project_id
 from util.safe_pickle import safe_pickle_loads
+from util.secretauth import (
+    ALLOWED_DB_SECRETS_SETTING,
+    ALLOWED_MODEL_SECRETS_SETTING,
+    ENFORCE,
+    LOG,
+    PURPOSE_DB,
+    PURPOSE_MODEL,
+    SECRET_CHECK_SETTING,
+    SecretNotPermittedError,
+    SecretPolicy,
+    check_secret_access,
+    is_secret_access_restricted,
+    is_valid_secret_manager_path,
+    parse_secret_manager_path,
+    restrict_secret_access,
+)
+
+# Cloud SQL instance IDs start with a lowercase letter and use lowercase
+# letters, digits, or hyphens (up to 98 characters).
+_CLOUD_SQL_INSTANCE_RE = re.compile(r"\A[a-z][a-z0-9-]{0,97}\Z", re.ASCII)
 
 # CLIENT is initialized lazily to avoid blocking network calls during module import,
 # which can cause hangs in restricted environments like Cloud Build.
@@ -49,27 +70,54 @@ class DatabaseSchema:
     views: list[View] = field(default_factory=list)
 
 
-def _is_db_secret_path(secret: str) -> bool:
-    pattern = r"^projects/[^/]+/secrets/[^/]+/versions/\d+$"
-    return bool(re.match(pattern, secret))
+def is_cloud_sql_connection_name(db_path: Any) -> bool:
+    """Returns True if `db_path` is a valid Cloud SQL `project:region:instance`.
+
+    Uses `rsplit(":", 2)` so domain-scoped project IDs such as
+    `example.com:my-project:us-central1:my-instance` parse cleanly.
+    """
+    if not isinstance(db_path, str):
+        return False
+    parts = db_path.rsplit(":", 2)
+    if len(parts) != 3:
+        return False
+    project, region, instance = parts
+    try:
+        validate_gcp_project_id(project)
+        validate_gcp_location(region)
+    except ValueError:
+        return False
+    return bool(_CLOUD_SQL_INSTANCE_RE.fullmatch(instance))
 
 
-def access_secret(secret_path: str) -> str:
+def _is_db_secret_path(secret: Any) -> bool:
+    return is_valid_secret_manager_path(secret)
+
+
+def access_secret(secret_path: str, *, purpose: str = PURPOSE_DB) -> str:
     """Returns the decoded UTF-8 payload of a Secret Manager version.
 
-    Caller is responsible for validating the resource path shape.
+    Validates the Secret Manager resource path strictly and enforces the
+    purpose-split allowlist when restricted mode is enabled.
     """
-    request = secretmanager_v1.AccessSecretVersionRequest(name=secret_path)
+    validated_path = check_secret_access(secret_path, purpose=purpose)
+    request = secretmanager_v1.AccessSecretVersionRequest(name=validated_path)
     response = get_client().access_secret_version(request=request)
     return response.payload.data.decode("utf-8")
 
 
-def get_db_secret(secret):
+def get_db_secret(secret: Any, *, purpose: str = PURPOSE_DB) -> str:
+    """Fetches a Secret Manager secret after strict path and policy checks."""
     if not _is_db_secret_path(secret):
         raise ValueError(
             "secret manager path not parsable. Could not recover password for DB."
         )
-    return access_secret(secret)
+    return access_secret(secret, purpose=purpose)
+
+
+def get_model_secret(secret: Any) -> str:
+    """Fetches a Secret Manager secret authorized for model configs."""
+    return get_db_secret(secret, purpose=PURPOSE_MODEL)
 
 
 def generate_ddl(data, db_name, comments_data=None):

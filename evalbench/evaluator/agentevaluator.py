@@ -20,6 +20,7 @@ from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from evaluator.trialsnapshot import TrialSnapshot, check_resettable
 from util.safepath import contained_path
+from util.secretauth import SecretNotPermittedError
 from work.agentscorework import AgentScoreWork
 from scorers.score import construction_error_metric_name
 import json
@@ -242,6 +243,8 @@ class AgentEvaluator:
                 self.agentrunner.futures[first_future:]):
             try:
                 item = future.result()
+            except SecretNotPermittedError:
+                raise
             except Exception as e:
                 logging.exception(f"Agent eval case failed: {e}")
                 continue
@@ -409,6 +412,8 @@ class AgentEvaluator:
                         parsed = self.generator.parse_response(result.stdout)
                         if parsed.get("session_id"):
                             session_id = parsed["session_id"]
+                except SecretNotPermittedError:
+                    raise
                 except Exception as e:
                     logging.error(f'CLI execution failed: {e}')
                     result = subprocess.CompletedProcess(

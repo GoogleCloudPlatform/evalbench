@@ -23,6 +23,7 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
+from util.secretauth import SecretNotPermittedError
 
 
 class InteractOrchestrator(Orchestrator):
@@ -143,7 +144,7 @@ class InteractOrchestrator(Orchestrator):
         try:
             # Setup the core connection just once (for all query types in database)
             core_db = databases.get_database(db_config, database)
-        except CustomClassNotPermittedError:
+        except (CustomClassNotPermittedError, SecretNotPermittedError):
             raise
         except Exception as e:
             skip_database(sub_datasets[dialect]
@@ -176,6 +177,8 @@ class InteractOrchestrator(Orchestrator):
                     min(self.sqlexec_runners, sub_dataset_len),
                 )
                 record_successful_setup(progress_reporting)
+            except (CustomClassNotPermittedError, SecretNotPermittedError):
+                raise
             except Exception as e:
                 logging.error(
                     f"Skipping {query_type} queries as DB {database} "

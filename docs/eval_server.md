@@ -59,6 +59,31 @@ This allowlist helps stop accidental leaks, such as `env` or `set -x` output in 
 
 To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_ENV_VARS` to a comma-separated list of variable names. Credential and script-specific variables stay opt-in. If your scripts rely on omitted variables such as `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, or `EVAL_DATAFORM_SETUP_ENV_FILES_DIR`, add them to `EVALBENCH_SCRIPT_ENV_VARS`. Local CLI runs (`evalbench.py`) keep their full environment unchanged.
 
+## Limit Secret Manager access
+
+Database configs (`secret_manager_path`) and Codex CLI model configs (`openai_api_key_secret` or `env.OPENAI_API_KEY`) can read secrets from Google Cloud Secret Manager using the server's GCP identity. Restrict which Secret Manager resources the server can read with these environment variables:
+
+| **Setting** | **Description** |
+| ----------- | --------------- |
+| `EVALBENCH_ALLOWED_DB_SECRETS` | Comma-separated Secret Manager entries permitted for database connectors. Each entry must be `projects/<project>/`, `projects/<project>/secrets/<secret>`, or `projects/<project>/secrets/<secret>/versions/<version>`. Empty by default. |
+| `EVALBENCH_ALLOWED_MODEL_SECRETS` | Comma-separated Secret Manager entries permitted for model generators, using the same entry formats as `EVALBENCH_ALLOWED_DB_SECRETS`. Empty by default. |
+| `EVALBENCH_SECRET_CHECK` | `log` (default): logs a `WARNING` for unlisted paths and does not reject them. <br> `enforce`: rejects unlisted paths with `PERMISSION_DENIED`. |
+
+Key rules:
+
+- Entries match on slash boundaries and compare literal project strings. A GCP project ID and project number for the same project are distinct strings, so list the exact form that configs use.
+- Empty allowlists are valid in `enforce` mode and deny all Secret Manager lookups for that purpose.
+- Keeping DB and model allowlists separate prevents model generators from reading database credentials.
+- The server validates `EVALBENCH_SECRET_CHECK` and both allowlists at startup before importing `eval_service`. Invalid values stop startup so `supervisord` enters `FATAL`.
+- Allowlist checks activate on ALTS servers, on `--localhost` servers bound to a non-loopback `EVALBENCH_HOST`, on any server with `EVALBENCH_SECRET_CHECK` set, and in per-case container pods. `DEFAULT_INHERITED_ENV` forwards all three variables to case pods unless a custom `inherit_env` overrides the default.
+- In Kubernetes, store these variables in the existing `evalbench-caller-policy` Secret (not a ConfigMap) and apply deployment updates with `kubectl patch` and a pod restart.
+
+Additional sink guards apply in all modes:
+
+- `secret_manager_path` is permitted only for `postgres` and `mysql` with the Cloud SQL connector (`use_cloud_sql: true` or a valid `project:region:instance` `database_path`), `alloydb`, and `sqlserver`. Connectors that do not send `self.password` over the wire (`sqlite`, `bigquery`, `bigtable`, `spanner`, and `mongodb`) skip fetching `secret_manager_path`. `alloydb_omni` and other database types fail with `PERMISSION_DENIED`.
+- AlloyDB `api_endpoint` accepts only bare hostnames or `https://` URLs matching `*.alloydb.googleapis.com` or `*.alloydb.sandbox.googleapis.com`.
+- Codex CLI blocks client `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` environment overrides when a Secret Manager path supplies `OPENAI_API_KEY`. It also blocks `model_providers`, `model_provider`, `base_url`, `chatgpt_base_url`, `profiles`, and non-bare keys in `setup.config`. In server and container modes, Codex CLI does not fall back to the host process's `OPENAI_API_KEY`.
+
 ## Local server
 
 A server started with `--localhost` does not use ALTS and checks no caller. Setup and teardown scripts stay enabled only when the client uploads them as `EvalConfig` resources. Server-local relative script paths fail with `INVALID_ARGUMENT`, and `evalbench/client/eval_client.py` cannot upload scripts yet. By default, it accepts connections from the same machine only.
