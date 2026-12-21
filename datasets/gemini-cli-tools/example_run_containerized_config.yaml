@@ -3,6 +3,8 @@
 dataset_config: datasets/gemini-cli-tools/gemini-cli-sandbox.evalset.json
 dataset_format: gemini-cli-format
 orchestrator: geminicli
+# Remote gRPC containerized runs must upload `model_config` and
+# `simulated_user_model_config` as `EvalConfig` session resources.
 model_config: datasets/model_configs/gemini_cli_vertex_model.yaml
 # This case runs one turn. Use a simulated user model for multi-turn cases.
 simulated_user_model_config: datasets/model_configs/noop_agent_model.yaml
