@@ -316,7 +316,10 @@ def test_parse_review_output_modes_and_loud_failure():
     parsed_fallback = review_mod.parse_review_output(None, fallback_text=fenced)
     assert parsed_fallback.classification == ".github/workflows/"
 
-    with pytest.raises(RuntimeError, match="Failed to parse structured ReviewOutput"):
+    with pytest.raises(review_mod.EmptyReviewError):
+        review_mod.parse_review_output("   ", "  ")
+
+    with pytest.raises(RuntimeError, match="no JSON object in agent text"):
         review_mod.parse_review_output(None, fallback_text="not json at all")
 
 
@@ -530,7 +533,16 @@ def test_get_file_contents_empty_file_and_out_of_range_start_line():
         assert "exceeds file length 2" in result
 
 
-def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "responses, expected_error",
+    [
+        ([], None),
+        (["  "], None),
+        (["", ""], "Empty response"),
+        (["not JSON"], "no JSON object"),
+    ],
+)
+def test_run_from_env_retries_only_empty_reviews(monkeypatch, tmp_path, responses, expected_error):
     summary_file = tmp_path / "step_summary.md"
     monkeypatch.setenv("REPOSITORY", "GoogleCloudPlatform/evalbench")
     monkeypatch.setenv("PULL_REQUEST_NUMBER", "748")
@@ -575,6 +587,9 @@ def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_pa
 
     async def fake_run_agent(**kwargs):
         observed_env_has_token.append("GITHUB_TOKEN" in review_mod.os.environ)
+        attempt = len(observed_env_has_token)
+        if attempt <= len(responses):
+            return review_mod.parse_review_output(None, responses[attempt - 1])
         return fake_review
 
     def fake_create_review(self, pr_number, payload):
@@ -587,10 +602,16 @@ def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_pa
         mock.patch.object(review_mod.GitHubClient, "create_pull_request_review", fake_create_review),
         mock.patch.object(review_mod, "run_review_agent", side_effect=fake_run_agent),
     ):
+        if expected_error:
+            with pytest.raises(RuntimeError, match=expected_error):
+                asyncio.run(review_mod.run_from_env())
+            assert observed_env_has_token == [False] * len(responses)
+            assert not submitted_payloads
+            return
         exit_code = asyncio.run(review_mod.run_from_env())
 
     assert exit_code == 0
-    assert observed_env_has_token == [False]
+    assert observed_env_has_token == [False] * (1 + len(responses))
     assert len(submitted_payloads) == 1
     assert submitted_payloads[0][0] == 748
     assert submitted_payloads[0][1]["commit_id"] == "live_sha_2222"
