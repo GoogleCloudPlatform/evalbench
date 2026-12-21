@@ -7,9 +7,8 @@ server pod, it packages each scenario (or each trial when `num_trials > 1`) as
 an `EvalCaseSpec`, dispatches it to a container on a worker pool (round-robin),
 and collects the rows the container produced.
 
-Only Claude Code is supported today: it is the generator whose sandbox
-(a shared `fake_home`, `--fork-session` to keep concurrent scenarios from
-colliding) benefits most from real per-case isolation.
+Claude Code and Gemini CLI each get a fresh sandbox home per case. All
+turns of a scenario run in the same container so the CLI can resume its session.
 """
 
 from typing import Any, Optional
@@ -58,7 +57,7 @@ from util.eval_executor import size_from_env
 from util.sessionmgr import SESSION_RESOURCES_PATH, validate_session_id
 from work.agentscorework import AgentScoreWork
 
-SUPPORTED_GENERATORS = frozenset({"claude_code"})
+SUPPORTED_GENERATORS = frozenset({"claude_code", "gemini_cli"})
 
 # Max concurrent threads for server-side scoring of completed case rows.
 _SERVER_SCORING_MAX_WORKERS = 10
@@ -151,10 +150,8 @@ class ContainerAgentEvaluator:
     def _validate_generator(config: dict) -> str:
         """Checks the model config names a supported generator.
 
-        Reads the YAML rather than instantiating the generator: constructing
-        `ClaudeCodeGenerator` sets up a sandbox home, copies credentials and
-        starts MCP servers, all of which belong in the case container, not the
-        orchestrator.
+        Read the YAML without constructing the generator. Sandbox and MCP
+        setup belong in the case container, not on the eval server.
         """
         model_config_path = config.get("model_config")
         if not isinstance(model_config_path, str):
