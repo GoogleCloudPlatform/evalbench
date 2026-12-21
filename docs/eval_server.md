@@ -49,17 +49,13 @@ In all server modes (ALTS and `--localhost`):
 
 In server mode (both ALTS and `--localhost`), upload setup and teardown scripts as `EvalConfig` resources. Server-local relative script paths no longer work in server mode. The server checks `set_up_script` and `tear_down_script` paths on both `EvalConfig` and `Eval`. Each path must resolve inside the session directory with no symlinks or `..` traversal, or the RPC fails with `INVALID_ARGUMENT`.
 
-`evalbench/client/eval_client.py` uploads local dataset files (`dataset_config`, `dataset_config.prompts_file`, and `dataset_directory`), not setup or teardown scripts yet. Configs that set `set_up_script` or `tear_down_script` fail with `INVALID_ARGUMENT` when sent with `eval_client.py`.
+`evalbench/client/eval_client.py` uploads local dataset files, not setup or teardown scripts yet. Configs that set `set_up_script` or `tear_down_script` fail with `INVALID_ARGUMENT` when sent with `eval_client.py`.
 
 ## Dataset path rules
 
-In server mode (both ALTS and `--localhost`), upload dataset files as `EvalConfig` resources. Server-local relative or absolute dataset paths outside the caller's session directory fail with `INVALID_ARGUMENT`.
+In server mode (both ALTS and `--localhost`), upload dataset files as `EvalConfig` resources. Dataset paths (`dataset_config`, `dataset_config.prompts_file`, and `bird-interact-format` `dataset_directory`) must stay inside the session directory with no symlinks or `..` traversal. Dataset files must be regular files up to 32 MiB with no hard links. Server-local or invalid paths fail with `INVALID_ARGUMENT`.
 
-- `EvalConfig` validates `dataset_config`, `dataset_config.prompts_file`, and `bird-interact-format` `dataset_directory` against the caller's session directory.
-- `ListEvalInputs`, `Interact`, and `AgentInteract` re-validate those paths (plus `selected_database` for `bird-interact-format`) and read dataset files with `dir_fd`, `O_NOFOLLOW`, and `O_NONBLOCK` up to 32 MiB.
-- Paths with `..` traversal, leading `//`, symlinks, hard links, or non-regular files (such as directories or FIFOs) fail with `INVALID_ARGUMENT`.
-- If a client invokes `ListEvalInputs`, `Interact`, or `AgentInteract` before `EvalConfig`, the server returns `FAILED_PRECONDITION` (`Session not configured`).
-- `evalbench/client/eval_client.py` uploads local dataset files from the run config. It rewrites absolute or parent-relative paths to safe relative resource addresses. Local CLI runs (`evalbench.py`) stay unchanged.
+`evalbench/client/eval_client.py` uploads local dataset files from the run config automatically. Local CLI runs (`evalbench.py`) stay unchanged.
 
 ## Script environment variables
 
@@ -71,4 +67,4 @@ To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_
 
 ## Local server
 
-A server started with `--localhost` does not use ALTS and checks no caller. Setup and teardown scripts and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources). Server-local paths fail with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset files, but cannot upload scripts yet. By default, it accepts connections from the same machine only.
+A server started with `--localhost` does not use ALTS and checks no caller. Setup scripts, teardown scripts, and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources), or the RPC fails with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset files, not scripts yet. By default, it accepts connections from the same machine only.
