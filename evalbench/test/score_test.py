@@ -252,6 +252,7 @@ class TestScoreModule(unittest.TestCase):
             self.assertEqual(len(instances), 1)
             self.assertIsInstance(instances[0], ExactMatcher)
 
+    @patch("util.dataform_workspace._ENFORCE_DYNAMIC_REPOSITORIES", False)
     @patch("scorers.dataformcloudscorer.dataform_v1beta1.DataformClient")
     @patch(
         "scorers.dataformcloudscorer.google.auth.default",

@@ -10,6 +10,14 @@ import eval_service
 from evaluator.dataengineeringagentevaluator import (
     DataEngineeringAgentEvaluator,
 )
+from util import dataform_workspace
+
+
+@pytest.fixture(autouse=True)
+def _reset_server_mode_flag(monkeypatch):
+    monkeypatch.setattr(
+        dataform_workspace, "_ENFORCE_DYNAMIC_REPOSITORIES", False
+    )
 
 
 def _make_evaluator(config: dict) -> DataEngineeringAgentEvaluator:

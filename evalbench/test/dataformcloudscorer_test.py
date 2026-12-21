@@ -9,6 +9,14 @@ from scorers.dataformcloudscorer import (
     DataformCloudCompileScorer,
     DataformCloudRunScorer,
 )
+from util import dataform_workspace
+
+
+@pytest.fixture(autouse=True)
+def _reset_server_mode_flag(monkeypatch):
+    monkeypatch.setattr(
+        dataform_workspace, "_ENFORCE_DYNAMIC_REPOSITORIES", False
+    )
 
 
 @pytest.fixture(name="mock_dataform_client")
