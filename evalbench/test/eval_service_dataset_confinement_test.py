@@ -90,7 +90,9 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         with open(self.victim_file, "w", encoding="utf-8") as f:
             json.dump({"token": self.victim_secret}, f)
 
-        self.sibling_dir = os.path.join(self.session_root, "victim_session")
+        self.sibling_dir = os.path.join(
+            self.session_root, "victim_session_0123456789"
+        )
         os.makedirs(self.sibling_dir)
         self.sibling_file = os.path.join(self.sibling_dir, "auth.json")
         with open(self.sibling_file, "w", encoding="utf-8") as f:
@@ -119,8 +121,10 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             AGENT_GRPC_PROXY_QUEUES.pop(sid, None)
 
     def _sid(self, name: str) -> str:
-        self.sessions_to_clean.append(name)
-        return name
+        # Session IDs must be 16-128 characters under sessionmgr.validate_session_id.
+        sid = f"dsconf_{name}_0123456789"[:64]
+        self.sessions_to_clean.append(sid)
+        return sid
 
     async def _eval_config(self, sid: str, cfg, resources=()):
         yaml_bytes = (
@@ -155,8 +159,8 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             ("outside_abs", {"dataset_config": self.victim_file, "dataset_format": "dea-format"}),
             ("sibling_session", {"dataset_config": self.sibling_file, "dataset_format": "dea-format"}),
             ("server_relative", {"dataset_config": ".ci/release/release_smoke.evalset.json"}),
-            ("parent_traversal", {"dataset_config": f"{session_dir}/../victim_session/auth.json"}),
-            ("google3_traversal", {"dataset_config": "google3/../../victim_session/auth.json"}),
+            ("parent_traversal", {"dataset_config": f"{session_dir}/../victim_session_0123456789/auth.json"}),
+            ("google3_traversal", {"dataset_config": "google3/../../victim_session_0123456789/auth.json"}),
             ("leading_double_slash", {"dataset_config": f"//{session_dir.lstrip('/')}/ds.json"}),
             ("int_fd", {"dataset_config": 3, "dataset_format": "dea-format"}),
             ("zero_int", {"dataset_config": 0}),
@@ -214,10 +218,23 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(items, [])
 
     async def test_list_eval_inputs_missing_config_returns_failed_precondition(self):
-        sid = self._sid("unconfigured_list")
-        # Calling ListEvalInputs before EvalConfig must return FAILED_PRECONDITION.
+        # 1. Absent session (no prior Ping/Connect/EvalConfig)
+        absent_sid = self._sid("unconfigured_absent")
         with self.assertRaises(grpc.aio.AioRpcError) as err:
-            await self._list_inputs(sid)
+            await self._list_inputs(absent_sid)
+        self.assertEqual(
+            err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION
+        )
+        self.assertIn("Session not configured", err.exception.details())
+
+        # 2. Live session created by Ping without EvalConfig
+        ping_sid = self._sid("unconfigured_ping_only")
+        await self.stub.Ping(
+            eval_request_pb2.PingRequest(),
+            metadata=[("client-rpc-id", ping_sid)],
+        )
+        with self.assertRaises(grpc.aio.AioRpcError) as err:
+            await self._list_inputs(ping_sid)
         self.assertEqual(
             err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION
         )
@@ -413,6 +430,27 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(opt_loaded["dql"][0].payload["schema"], "")
         self.assertEqual(opt_loaded["dql"][0].payload["knowledge"], "")
+
+        # Regular file passed as dataset_directory must fail with INVALID_ARGUMENT.
+        file_dir_sid = self._sid("bird_file_as_dir")
+        await self._eval_config(
+            file_dir_sid,
+            {},
+            resources=[("google3/not_a_dir.txt", b"plain file")],
+        )
+        with self.assertLogs("absl", level="WARNING") as logs:
+            with self.assertRaises(grpc.aio.AioRpcError) as err:
+                await self._eval_config(
+                    file_dir_sid,
+                    {
+                        "dataset_config": "google3/bird/prompts.jsonl",
+                        "dataset_directory": "google3/not_a_dir.txt",
+                        "dataset_format": "bird-interact-format",
+                    },
+                    resources=[("google3/bird/prompts.jsonl", prompts)],
+                )
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
 
         # Traversal selected_database must fail with INVALID_ARGUMENT.
         for bad_db in ("../outside", "../../etc", "/etc", "a/b", "..", "."):

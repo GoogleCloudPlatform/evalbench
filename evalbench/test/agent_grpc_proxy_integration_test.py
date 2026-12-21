@@ -20,7 +20,6 @@ if _PROTO_DIR not in sys.path:
     sys.path.insert(0, _PROTO_DIR)
 
 import eval_service
-from eval_service import EvalServicer, SessionManagerInterceptor
 from evalproto import (
     eval_agent_pb2,
     eval_config_pb2,
@@ -177,9 +176,11 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         }
 
         # 2. Start ephemeral in-process gRPC server on 127.0.0.1:0
-        interceptors = [SessionManagerInterceptor("SessionManagerInterceptor")]
+        interceptors = [
+            eval_service.SessionManagerInterceptor("SessionManagerInterceptor")
+        ]
         self.server = grpc.aio.server(interceptors=interceptors)
-        self.servicer = EvalServicer()
+        self.servicer = eval_service.EvalServicer()
         eval_service_pb2_grpc.add_EvalServiceServicer_to_server(self.servicer, self.server)
 
         port = self.server.add_insecure_port("127.0.0.1:0")

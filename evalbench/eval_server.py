@@ -3,7 +3,7 @@ import sys
 from absl import logging
 
 import logging as py_logging
-from util.context import rpc_id_var
+from util.context import enable_server_session_confinement, rpc_id_var
 
 
 # --- Logging Initialization (MUST happen before other imports) ---
@@ -83,6 +83,7 @@ async def _serve():
     """Starts the server."""
     logging.info("Starting server")
     disable_yaml_env_expansion()
+    enable_server_session_confinement()
 
     # Only ALTS gives the identity of a caller, so only the ALTS server has a
     # caller policy. Settings that give no usable policy stop the start here.

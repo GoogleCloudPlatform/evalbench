@@ -1,7 +1,10 @@
 """Tests for file names that come from a dataset or a client."""
 
+import errno
 import os
+import socket
 import sqlite3
+import stat
 import tempfile
 import threading
 import unittest
@@ -13,11 +16,17 @@ from container.spec import _collect_env_files
 from databases.sqlite import SQLiteDB
 from scorers.judges import hybrid_xa_judge
 from scorers.sqlite_bridge import get_sqlite_ground_truth
+from util import context
+from util import safepath
 from util.safepath import (
-    DEFAULT_MAX_CONFINED_READ_BYTES,
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
     contained_path,
+    open_confined_dir,
     read_confined_text,
     safe_session_path,
+    validate_session_dir,
 )
 
 
@@ -174,302 +183,697 @@ class SqliteDatabaseNameTest(_TempDirTestCase):
 
 class SafeSessionPathTest(_TempDirTestCase):
 
-    def test_accepts_existing_missing_and_internal_double_slash(self):
-        existing = os.path.join(self.base, "sub", "dataset.json")
-        os.makedirs(os.path.dirname(existing), exist_ok=True)
-        with open(existing, "w", encoding="utf-8") as f:
-            f.write("{}")
+    def setUp(self):
+        super().setUp()
+        self.session = os.path.join(self.tmp, "session-test-0001")
+        self.sibling = os.path.join(self.tmp, "session-test-0002")
+        os.makedirs(self.session)
+        os.makedirs(self.sibling)
 
-        self.assertEqual(
-            safe_session_path(self.base, existing),
-            os.path.realpath(existing),
+    def _write(self, path, content):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "wb" if isinstance(content, bytes) else "w"
+        with open(path, mode) as f:
+            f.write(content)
+        return path
+
+    def test_error_hierarchy(self):
+        self.assertTrue(issubclass(SessionPathConfinementError, ValueError))
+        self.assertTrue(
+            issubclass(SessionConfinementContextError, RuntimeError)
         )
-        pending = os.path.join(self.base, "google3", "new", "evalset.json")
-        self.assertEqual(
-            safe_session_path(self.base, pending),
-            os.path.realpath(pending),
+        self.assertFalse(
+            issubclass(SessionConfinementContextError, ValueError)
         )
-        internal_double_slash = f"{self.base}/google3//tmp/evalset.json"
+        self.assertTrue(issubclass(ConfinedFileTooLargeError, ValueError))
+        self.assertFalse(
+            issubclass(ConfinedFileTooLargeError, SessionPathConfinementError)
+        )
+
+    def test_validate_session_dir(self):
+        expected = os.path.normpath(os.path.abspath(self.session))
+        self.assertEqual(validate_session_dir(self.session), expected)
+        self.assertEqual(validate_session_dir(self.session + os.sep), expected)
         self.assertEqual(
-            safe_session_path(self.base, internal_double_slash),
-            os.path.join(os.path.realpath(self.base), "google3", "tmp", "evalset.json"),
+            validate_session_dir(os.path.join(self.session, ".")), expected
+        )
+        for bad in (
+            None,
+            "",
+            "   ",
+            123,
+            f"{self.session}\x00x",
+            f"/{self.session}",
+            "/",
+            f"{self.session}/bad\ud800dir",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SessionPathConfinementError):
+                    validate_session_dir(bad)
+
+    def test_accepts_valid_and_nonexistent_paths_inside_session(self):
+        real_session = os.path.realpath(self.session)
+        existing = self._write(os.path.join(self.session, "a.txt"), "ok")
+        self.assertEqual(
+            safe_session_path(self.session, existing),
+            os.path.join(real_session, "a.txt"),
+        )
+        # Dot segments and names starting with ".." (not equal to "..") pass.
+        dot_path = self._write(
+            os.path.join(self.session, "google3", "sim.txt"), "ok"
+        )
+        self.assertEqual(
+            safe_session_path(
+                self.session,
+                os.path.join(self.session, "google3", ".", "sim.txt"),
+            ),
+            os.path.realpath(dot_path),
+        )
+        hidden = self._write(os.path.join(self.session, "..hidden"), "ok")
+        self.assertEqual(
+            safe_session_path(self.session, hidden), os.path.realpath(hidden)
+        )
+        # Trailing slash on session_dir is normalized away.
+        self.assertEqual(
+            safe_session_path(self.session + os.sep, existing),
+            os.path.join(real_session, "a.txt"),
+        )
+        # Nonexistent target inside existing or not-yet-created session dir.
+        pending = os.path.join(self.session, "fake_home")
+        self.assertEqual(
+            safe_session_path(self.session, pending),
+            os.path.join(real_session, "fake_home"),
+        )
+        missing_session = os.path.join(self.tmp, "session-missing-0001")
+        missing_child = os.path.join(missing_session, "nested", "file.txt")
+        self.assertEqual(
+            safe_session_path(missing_session, missing_child),
+            os.path.realpath(missing_child),
         )
 
     def test_allows_symlink_above_session_dir(self):
         real_root = os.path.join(self.tmp, "real_root")
-        os.makedirs(os.path.join(real_root, "sid"))
         link_root = os.path.join(self.tmp, "link_root")
+        os.makedirs(real_root)
         os.symlink(real_root, link_root)
+        real_session = os.path.join(real_root, "session-test-0003")
+        link_session = os.path.join(link_root, "session-test-0003")
+        os.makedirs(real_session)
+        target = self._write(os.path.join(real_session, "cfg.yaml"), "a: 1\n")
+        expected = os.path.realpath(target)
+        self.assertEqual(
+            safe_session_path(
+                link_session, os.path.join(link_session, "cfg.yaml")
+            ),
+            expected,
+        )
+        self.assertEqual(
+            safe_session_path(link_session, target), expected
+        )
 
-        session_dir = os.path.join(link_root, "sid")
-        file_via_link = os.path.join(session_dir, "data.json")
-        file_via_real = os.path.join(real_root, "sid", "data.json")
-        with open(file_via_real, "w", encoding="utf-8") as f:
-            f.write("{}")
+    def test_rejects_invalid_session_dir(self):
+        regular_file = self._write(os.path.join(self.tmp, "not_a_dir"), "x")
+        for bad_base in (
+            None,
+            "",
+            "   ",
+            123,
+            f"{self.session}\x00x",
+            f"/{self.session}",
+            "/",
+            f"{self.session}/bad\ud800",
+            regular_file,
+        ):
+            with self.subTest(bad_base=bad_base):
+                with self.assertRaises(SessionPathConfinementError):
+                    safe_session_path(
+                        bad_base, os.path.join(self.session, "a.txt")
+                    )
 
-        expected = os.path.realpath(file_via_real)
-        self.assertEqual(safe_session_path(session_dir, file_via_link), expected)
-        self.assertEqual(safe_session_path(session_dir, file_via_real), expected)
-
-    def test_rejects_invalid_escaping_leading_double_slash_and_traversal(self):
-        sibling = os.path.join(self.tmp, "base_other", "a.json")
+    def test_rejects_invalid_traversal_sibling_double_slash_nul_and_trailing_sep(
+        self,
+    ):
+        self._write(os.path.join(self.session, "a.txt"), "ok")
+        os.makedirs(os.path.join(self.session, "sub"))
         bad_paths = [
             None,
             "",
             "   ",
-            0,
-            3,
             False,
-            True,
+            0,
             [],
             {},
-            "relative.json",
-            "../outside/a.json",
-            os.path.join(self.outside, "a.json"),
-            sibling,
-            self.base,
-            f"//{self.base.lstrip('/')}/a.json",
+            "a.txt",
+            "../a.txt",
+            "/etc/passwd",
+            self.session,
+            self.session + os.sep,
+            os.path.join(self.session, "."),
+            os.path.join(self.session, "sub"),
+            os.path.join(self.session, "sub") + os.sep,
+            os.path.join(self.session, "a.txt") + os.sep,
+            os.path.join(self.session, "missing") + os.sep,
+            os.path.join(self.session, "a.txt", "child"),
+            os.path.join(self.session, "a.txt\x00.yaml"),
+            os.path.join(self.session, "bad\ud800.yaml"),
+            f"{self.session}/../outside/a.txt",
+            f"{self.session}/sub/../../session-test-0001/a.txt",
+            f"{self.session}/sub/..",
+            os.path.join(self.sibling, "a.txt"),
+            os.path.join(self.tmp, "session-test-0001_other", "a.txt"),
+            f"/{self.session}/a.txt",
             "//etc/passwd",
-            f"{self.base}/a\x00.json",
-            f"{self.base}/../outside/a.json",
-            f"{self.base}/sub/../../base/a.json",
         ]
         for bad in bad_paths:
             with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    safe_session_path(self.base, bad)
+                with self.assertRaises(SessionPathConfinementError):
+                    safe_session_path(self.session, bad)
 
-    def test_rejects_bad_session_dir(self):
-        for bad_dir in ("", "   ", "/", f"//{self.base.lstrip('/')}", None, 5):
-            with self.subTest(bad_dir=bad_dir):
-                with self.assertRaises(ValueError):
-                    safe_session_path(bad_dir, os.path.join(self.base, "a.json"))
-
-        sym_session = os.path.join(self.tmp, "sym_session")
-        os.symlink(self.base, sym_session)
-        with self.assertRaises(ValueError):
-            safe_session_path(sym_session, os.path.join(sym_session, "a.json"))
-
-    def test_rejects_symlinks_hardlinks_fifos_and_wrong_file_types(self):
-        outside_file = os.path.join(self.outside, "secret.json")
-        with open(outside_file, "w", encoding="utf-8") as f:
-            f.write('{"secret": "x"}')
-        inside_file = os.path.join(self.base, "real.json")
-        with open(inside_file, "w", encoding="utf-8") as f:
-            f.write("{}")
-        subdir = os.path.join(self.base, "sub")
+    def test_rejects_symlinks_and_fifo(self):
+        outside = self._write(os.path.join(self.outside, "secret.txt"), "s")
+        inside = self._write(os.path.join(self.session, "real.txt"), "r")
+        subdir = os.path.join(self.session, "sub")
         os.makedirs(subdir)
 
-        ext_link = os.path.join(self.base, "ext.json")
-        os.symlink(outside_file, ext_link)
-        int_link = os.path.join(self.base, "int.json")
-        os.symlink(inside_file, int_link)
-        dangling_link = os.path.join(self.base, "dangling.json")
-        os.symlink(os.path.join(self.base, "missing.json"), dangling_link)
-        ext_dir_link = os.path.join(self.base, "ext_dir")
-        os.symlink(self.outside, ext_dir_link)
-        int_dir_link = os.path.join(self.base, "int_dir")
-        os.symlink(subdir, int_dir_link)
-        hard_link = os.path.join(self.base, "hard.json")
-        os.link(outside_file, hard_link)
+        ext_link = os.path.join(self.session, "ext.txt")
+        int_link = os.path.join(self.session, "int.txt")
+        ext_dir = os.path.join(self.session, "ext_dir")
+        int_dir = os.path.join(self.session, "int_dir")
+        dangling = os.path.join(self.session, "dangling.txt")
+        dangling_dir = os.path.join(self.session, "dangling_dir")
+        os.symlink(outside, ext_link)
+        os.symlink(inside, int_link)
+        os.symlink(self.outside, ext_dir)
+        os.symlink(subdir, int_dir)
+        os.symlink(os.path.join(self.session, "missing.txt"), dangling)
+        os.symlink(os.path.join(self.tmp, "nope"), dangling_dir)
 
-        for bad in (
+        for linked in (
             ext_link,
             int_link,
-            dangling_link,
-            os.path.join(ext_dir_link, "secret.json"),
-            os.path.join(int_dir_link, "a.json"),
-            hard_link,
-            subdir,
+            os.path.join(ext_dir, "secret.txt"),
+            os.path.join(int_dir, "real.txt"),
+            ext_dir,
+            int_dir,
+            dangling,
+            os.path.join(dangling_dir, "child.txt"),
         ):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    safe_session_path(self.base, bad)
+            with self.subTest(linked=linked):
+                with self.assertRaises(SessionPathConfinementError):
+                    safe_session_path(self.session, linked)
+                with self.assertRaises(SessionPathConfinementError):
+                    safe_session_path(
+                        self.session, linked, allow_directory=True
+                    )
+
+        sym_session = os.path.join(self.tmp, "session-sym-0001")
+        os.symlink(self.session, sym_session)
+        dangling_session = os.path.join(self.tmp, "session-sym-dangling")
+        os.symlink(os.path.join(self.tmp, "missing-target"), dangling_session)
+        for bad_session in (
+            sym_session,
+            sym_session + os.sep,
+            dangling_session,
+        ):
+            with self.subTest(bad_session=bad_session):
+                with self.assertRaises(SessionPathConfinementError):
+                    safe_session_path(
+                        bad_session, os.path.join(bad_session, "real.txt")
+                    )
 
         if hasattr(os, "mkfifo"):
-            fifo = os.path.join(self.base, "pipe.json")
+            fifo = os.path.join(self.session, "pipe")
             os.mkfifo(fifo)
-            with self.assertRaises(ValueError):
-                safe_session_path(self.base, fifo)
+            for allow_dir in (False, True):
+                with self.assertRaises(SessionPathConfinementError):
+                    safe_session_path(
+                        self.session, fifo, allow_directory=allow_dir
+                    )
 
-        # expect_dir=True accepts directories (and root with allow_root=True),
-        # and rejects regular files.
+    def test_allow_directory_option(self):
+        subdir = os.path.join(self.session, "skills")
+        os.makedirs(subdir)
+        regular = self._write(os.path.join(self.session, "file.txt"), "ok")
         self.assertEqual(
-            safe_session_path(self.base, subdir, expect_dir=True),
+            safe_session_path(self.session, subdir, allow_directory=True),
             os.path.realpath(subdir),
         )
         self.assertEqual(
             safe_session_path(
-                self.base, self.base, expect_dir=True, allow_root=True
+                self.session, subdir + os.sep, allow_directory=True
             ),
-            os.path.realpath(self.base),
+            os.path.realpath(subdir),
         )
-        with self.assertRaises(ValueError):
-            safe_session_path(self.base, inside_file, expect_dir=True)
-        with self.assertRaises(FileNotFoundError):
-            safe_session_path(
-                self.base,
-                os.path.join(self.base, "does_not_exist.json"),
-                allow_missing=False,
-            )
+        # Session root itself, outside dirs, and trailing slash on a file fail.
+        for bad in (self.session, self.sibling, regular + os.sep):
+            with self.assertRaises(SessionPathConfinementError):
+                safe_session_path(self.session, bad, allow_directory=True)
 
 
 class ReadConfinedTextTest(_TempDirTestCase):
 
-    def test_reads_regular_file_and_internal_double_slash(self):
-        nested = os.path.join(self.base, "google3", "tmp", "evalset.json")
-        os.makedirs(os.path.dirname(nested), exist_ok=True)
-        with open(nested, "w", encoding="utf-8") as f:
-            f.write('{"ok": true}')
+    def setUp(self):
+        super().setUp()
+        self.session = os.path.join(self.tmp, "session-read-0001")
+        self.sibling = os.path.join(self.tmp, "session-read-0002")
+        os.makedirs(self.session)
+        os.makedirs(self.sibling)
 
-        self.assertEqual(read_confined_text(self.base, nested), '{"ok": true}')
-        double_slash = f"{self.base}/google3//tmp/evalset.json"
-        self.assertEqual(
-            read_confined_text(self.base, double_slash), '{"ok": true}'
+    def _write(self, path, content):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "wb" if isinstance(content, bytes) else "w"
+        with open(path, mode) as f:
+            f.write(content)
+        return path
+
+    def test_reads_valid_files_and_through_symlink_above_base(self):
+        target = self._write(
+            os.path.join(self.session, "google3", "sim.txt"), "hello"
         )
-
-    def test_reads_when_parent_above_session_dir_is_symlink(self):
-        real_root = os.path.join(self.tmp, "real_root")
-        os.makedirs(os.path.join(real_root, "sid"))
-        link_root = os.path.join(self.tmp, "link_root")
-        os.symlink(real_root, link_root)
-
-        session_dir = os.path.join(link_root, "sid")
-        target = os.path.join(real_root, "sid", "data.json")
-        with open(target, "w", encoding="utf-8") as f:
-            f.write("hello")
-
+        self.assertEqual(read_confined_text(self.session, target, max_bytes=5), "hello")
         self.assertEqual(
-            read_confined_text(session_dir, os.path.join(session_dir, "data.json")),
+            read_confined_text(
+                self.session,
+                os.path.join(self.session, "google3", ".", "sim.txt"),
+                max_bytes=16,
+            ),
             "hello",
         )
-        self.assertEqual(read_confined_text(session_dir, target), "hello")
+        empty = self._write(os.path.join(self.session, "empty.txt"), "")
+        self.assertEqual(read_confined_text(self.session, empty, max_bytes=0), "")
 
-    def test_rejects_symlinks_hardlinks_dirs_and_escapes(self):
-        outside_file = os.path.join(self.outside, "secret.json")
-        with open(outside_file, "w", encoding="utf-8") as f:
-            f.write('{"api_key": "secret"}')
-        inside_file = os.path.join(self.base, "inside.json")
-        with open(inside_file, "w", encoding="utf-8") as f:
-            f.write('{"ok": 1}')
-        subdir = os.path.join(self.base, "sub")
+        real_root = os.path.join(self.tmp, "real_root")
+        link_root = os.path.join(self.tmp, "link_root")
+        os.makedirs(real_root)
+        os.symlink(real_root, link_root)
+        real_session = os.path.join(real_root, "session-read-0003")
+        link_session = os.path.join(link_root, "session-read-0003")
+        os.makedirs(real_session)
+        file_path = self._write(os.path.join(real_session, "ok.txt"), "via-link")
+        self.assertEqual(
+            read_confined_text(
+                link_session, os.path.join(link_session, "ok.txt"), max_bytes=32
+            ),
+            "via-link",
+        )
+        self.assertEqual(
+            read_confined_text(link_session, file_path, max_bytes=32),
+            "via-link",
+        )
+
+    def test_rejects_invalid_max_bytes(self):
+        target = self._write(os.path.join(self.session, "a.txt"), "a")
+        for bad in (-1, True, False, 1.5, "10", None):
+            with self.assertRaises(ValueError):
+                read_confined_text(self.session, target, max_bytes=bad)
+
+    def test_rejects_confinement_violations(self):
+        outside = self._write(os.path.join(self.outside, "secret.txt"), "s")
+        sibling_file = self._write(os.path.join(self.sibling, "s.txt"), "s")
+        inside = self._write(os.path.join(self.session, "a.txt"), "a")
+        subdir = os.path.join(self.session, "sub")
         os.makedirs(subdir)
-
-        ext_link = os.path.join(self.base, "ext.json")
-        os.symlink(outside_file, ext_link)
-        int_link = os.path.join(self.base, "int.json")
-        os.symlink(inside_file, int_link)
-        ext_dir_link = os.path.join(self.base, "ext_dir")
-        os.symlink(self.outside, ext_dir_link)
-        int_dir_link = os.path.join(self.base, "int_dir")
-        os.symlink(subdir, int_dir_link)
-        with open(os.path.join(subdir, "child.json"), "w", encoding="utf-8") as f:
-            f.write("{}")
-        hard_link = os.path.join(self.base, "hard.json")
-        os.link(outside_file, hard_link)
+        link = os.path.join(self.session, "link.txt")
+        dir_link = os.path.join(self.session, "dir_link")
+        dangling = os.path.join(self.session, "dangling.txt")
+        os.symlink(outside, link)
+        os.symlink(subdir, dir_link)
+        os.symlink(os.path.join(self.session, "missing.txt"), dangling)
 
         for bad in (
-            outside_file,
-            ext_link,
-            int_link,
-            os.path.join(ext_dir_link, "secret.json"),
-            os.path.join(int_dir_link, "child.json"),
-            hard_link,
-            subdir,
-            f"//{self.base.lstrip('/')}/inside.json",
-            f"{self.base}/../outside/secret.json",
-            3,
-            None,
+            outside,
+            sibling_file,
+            self.session,
+            f"{self.session}/../outside/secret.txt",
+            f"/{inside}",
+            f"{inside}\x00.txt",
+            os.path.join(self.session, "bad\ud800.txt"),
+            inside + os.sep,
+            subdir + os.sep,
+            link,
+            dir_link,
+            os.path.join(dir_link, "x.txt"),
+            dangling,
         ):
             with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    read_confined_text(self.base, bad)
+                with self.assertRaises(SessionPathConfinementError):
+                    read_confined_text(self.session, bad, max_bytes=128)
 
-        sym_session = os.path.join(self.tmp, "sym_base")
-        os.symlink(self.base, sym_session)
-        with self.assertRaises(ValueError):
+        sym_session = os.path.join(self.tmp, "session-read-sym")
+        os.symlink(self.session, sym_session)
+        with self.assertRaises(SessionPathConfinementError):
             read_confined_text(
-                sym_session, os.path.join(sym_session, "inside.json")
+                sym_session, os.path.join(sym_session, "a.txt"), max_bytes=128
             )
 
-    def test_rejects_fifo_without_blocking(self):
+    def test_rejects_hardlinks_unless_opted_out(self):
+        outside = self._write(os.path.join(self.outside, "secret.txt"), "secret")
+        hardlink = os.path.join(self.session, "hard.txt")
+        os.link(outside, hardlink)
+        with self.assertRaises(SessionPathConfinementError):
+            read_confined_text(self.session, hardlink, max_bytes=128)
+        self.assertEqual(
+            read_confined_text(
+                self.session, hardlink, max_bytes=128, reject_hardlinks=False
+            ),
+            "secret",
+        )
+
+    def test_rejects_fifo_without_hanging_including_on_race(self):
         if not hasattr(os, "mkfifo"):
             self.skipTest("os.mkfifo is unavailable on this platform")
-        fifo = os.path.join(self.base, "pipe.json")
+        fifo = os.path.join(self.session, "pipe")
         os.mkfifo(fifo)
-        errors = []
 
-        def _reader():
-            try:
-                read_confined_text(self.base, fifo)
-            except ValueError as exc:
-                errors.append(exc)
+        for bypass_precheck in (False, True):
+            with self.subTest(bypass_precheck=bypass_precheck):
+                outcome = []
 
-        thread = threading.Thread(target=_reader, daemon=True)
-        thread.start()
-        thread.join(timeout=5)
-        self.assertFalse(thread.is_alive(), "read_confined_text blocked on FIFO")
-        self.assertEqual(len(errors), 1)
+                def worker():
+                    try:
+                        if bypass_precheck:
+                            with mock.patch.object(
+                                safepath,
+                                "safe_session_path",
+                                return_value=os.path.realpath(fifo),
+                            ):
+                                read_confined_text(
+                                    self.session, fifo, max_bytes=128
+                                )
+                        else:
+                            read_confined_text(
+                                self.session, fifo, max_bytes=128
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        outcome.append(exc)
 
-    def test_enforces_max_bytes_and_utf8(self):
-        self.assertEqual(DEFAULT_MAX_CONFINED_READ_BYTES, 32 * 1024 * 1024)
-        path = os.path.join(self.base, "sized.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("0123456789")
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive(), "read_confined_text hung")
+                self.assertEqual(len(outcome), 1)
+                self.assertIsInstance(outcome[0], SessionPathConfinementError)
 
-        self.assertEqual(read_confined_text(self.base, path, max_bytes=10), "0123456789")
-        with self.assertRaises(ValueError):
-            read_confined_text(self.base, path, max_bytes=9)
+    def test_rejects_symlink_and_nondir_races(self):
+        outside = self._write(os.path.join(self.outside, "secret.txt"), "s")
+        leaf_link = os.path.join(self.session, "leaf.txt")
+        os.symlink(outside, leaf_link)
+        with mock.patch.object(
+            safepath,
+            "safe_session_path",
+            return_value=os.path.join(os.path.realpath(self.session), "leaf.txt"),
+        ):
+            with self.assertRaises(SessionPathConfinementError):
+                read_confined_text(self.session, leaf_link, max_bytes=128)
 
-        # Even if fstat reports st_size=0 (e.g. growing file), the read loop
-        # still enforces max_bytes.
+        dir_link = os.path.join(self.session, "dlink")
+        os.symlink(self.outside, dir_link)
+        with mock.patch.object(
+            safepath,
+            "safe_session_path",
+            return_value=os.path.join(
+                os.path.realpath(self.session), "dlink", "secret.txt"
+            ),
+        ):
+            with self.assertRaises(SessionPathConfinementError):
+                read_confined_text(
+                    self.session,
+                    os.path.join(dir_link, "secret.txt"),
+                    max_bytes=128,
+                )
+
+        sym_session = os.path.join(self.tmp, "session-race-sym")
+        os.symlink(self.session, sym_session)
+        with mock.patch.object(
+            safepath,
+            "safe_session_path",
+            return_value=os.path.join(os.path.realpath(self.session), "a.txt"),
+        ):
+            with self.assertRaises(SessionPathConfinementError):
+                read_confined_text(
+                    sym_session,
+                    os.path.join(sym_session, "a.txt"),
+                    max_bytes=128,
+                )
+
+        reg = self._write(os.path.join(self.session, "reg"), "x")
+        with mock.patch.object(
+            safepath,
+            "safe_session_path",
+            return_value=os.path.join(
+                os.path.realpath(self.session), "reg", "child"
+            ),
+        ):
+            with self.assertRaises(SessionPathConfinementError):
+                read_confined_text(
+                    self.session, os.path.join(reg, "child"), max_bytes=128
+                )
+
+    def test_rejects_enxio_socket_swap_and_sets_noctty(self):
+        target = self._write(os.path.join(self.session, "sock"), "placeholder")
+        real_open = os.open
+        seen_leaf_flags = []
+
+        def recording_open(path, flags, *args, **kwargs):
+            if path == "sock" and "dir_fd" in kwargs:
+                seen_leaf_flags.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(safepath.os, "open", side_effect=recording_open):
+            self.assertEqual(
+                read_confined_text(self.session, target, max_bytes=64),
+                "placeholder",
+            )
+        if hasattr(os, "O_NOCTTY"):
+            self.assertEqual(len(seen_leaf_flags), 1)
+            self.assertTrue(seen_leaf_flags[0] & os.O_NOCTTY)
+
+        def enxio_open(path, flags, *args, **kwargs):
+            if path == "sock" and "dir_fd" in kwargs:
+                raise OSError(errno.ENXIO, "No such device or address")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(safepath.os, "open", side_effect=enxio_open):
+            with self.assertRaises(SessionPathConfinementError):
+                read_confined_text(self.session, target, max_bytes=64)
+
+        if hasattr(socket, "AF_UNIX"):
+            sock_path = os.path.join(self.session, "swap.sock")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(sock.close)
+            sock.bind(sock_path)
+            with mock.patch.object(
+                safepath,
+                "safe_session_path",
+                return_value=os.path.realpath(sock_path),
+            ):
+                with self.assertRaises(SessionPathConfinementError):
+                    read_confined_text(self.session, sock_path, max_bytes=64)
+
+    def test_enforces_max_bytes_including_zero_st_size_and_multibyte(self):
+        big = self._write(os.path.join(self.session, "big.txt"), "abcdef")
+        with self.assertRaises(ConfinedFileTooLargeError):
+            read_confined_text(self.session, big, max_bytes=5)
+
+        # Multi-byte UTF-8 truncated mid-character must report too-large, not
+        # UnicodeDecodeError.
+        utf8 = self._write(
+            os.path.join(self.session, "utf8.txt"), "é".encode("utf-8") * 4
+        )
+        with self.assertRaises(ConfinedFileTooLargeError):
+            read_confined_text(self.session, utf8, max_bytes=4)
+
+        # Zero-sized stat (like virtual procfs files) still respects max_bytes.
         real_fstat = os.fstat
 
-        def _zero_size_fstat(fd):
+        def zero_size_fstat(fd):
             st = real_fstat(fd)
             return SimpleNamespace(
                 st_mode=st.st_mode, st_nlink=st.st_nlink, st_size=0
             )
 
-        with mock.patch("util.safepath.os.fstat", side_effect=_zero_size_fstat):
-            with self.assertRaises(ValueError):
-                read_confined_text(self.base, path, max_bytes=9)
+        with mock.patch.object(safepath.os, "fstat", side_effect=zero_size_fstat):
+            with self.assertRaises(ConfinedFileTooLargeError):
+                read_confined_text(self.session, big, max_bytes=5)
+            self.assertEqual(
+                read_confined_text(self.session, big, max_bytes=6), "abcdef"
+            )
 
-        for bad_limit in (0, -1, True, "10"):
-            with self.assertRaises(ValueError):
-                read_confined_text(self.base, path, max_bytes=bad_limit)
-
-        bad_utf8 = os.path.join(self.base, "bad.bin")
-        with open(bad_utf8, "wb") as f:
-            f.write(b"\xff\xfeinvalid")
-        with self.assertRaises(ValueError):
-            read_confined_text(self.base, bad_utf8)
+    def test_binary_missing_and_own_session_directory(self):
+        blob = self._write(os.path.join(self.session, "blob.bin"), b"\xff\xfe")
+        with self.assertRaises(UnicodeDecodeError):
+            read_confined_text(self.session, blob, max_bytes=64)
 
         with self.assertRaises(FileNotFoundError):
             read_confined_text(
-                self.base, os.path.join(self.base, "missing.json")
+                self.session,
+                os.path.join(self.session, "missing.txt"),
+                max_bytes=64,
             )
 
-    def test_non_dir_fd_fallback_enforces_protections(self):
-        inside = os.path.join(self.base, "ok.json")
-        with open(inside, "w", encoding="utf-8") as f:
-            f.write("ok")
-        outside = os.path.join(self.outside, "secret.json")
-        with open(outside, "w", encoding="utf-8") as f:
-            f.write("secret")
-        link = os.path.join(self.base, "link.json")
-        os.symlink(outside, link)
-        hard = os.path.join(self.base, "hard.json")
-        os.link(outside, hard)
+        missing_base = os.path.join(self.tmp, "session-missing-0002")
+        with self.assertRaises(FileNotFoundError):
+            read_confined_text(
+                missing_base,
+                os.path.join(missing_base, "fake_home"),
+                max_bytes=64,
+            )
 
-        with mock.patch.object(os, "supports_dir_fd", set()):
-            self.assertEqual(read_confined_text(self.base, inside), "ok")
-            with self.assertRaises(ValueError):
-                read_confined_text(self.base, link)
-            with self.assertRaises(ValueError):
-                read_confined_text(self.base, hard)
-            with self.assertRaises(ValueError):
-                read_confined_text(self.base, inside, max_bytes=1)
+        subdir = os.path.join(self.session, "skills")
+        os.makedirs(subdir)
+        with self.assertRaises(IsADirectoryError):
+            read_confined_text(self.session, subdir, max_bytes=64)
+
+
+class OpenConfinedDirTest(_TempDirTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.session = os.path.join(self.tmp, "session-dir-0001")
+        self.sibling = os.path.join(self.tmp, "session-dir-0002")
+        os.makedirs(self.session)
+        os.makedirs(self.sibling)
+
+    def _open_fd_count(self):
+        if os.path.isdir("/proc/self/fd"):
+            return len(os.listdir("/proc/self/fd"))
+        return None
+
+    def test_opens_existing_dir_and_closes_without_leaking(self):
+        nested = os.path.join(self.session, "a", "b")
+        os.makedirs(nested)
+        with open(os.path.join(nested, "marker.txt"), "w") as f:
+            f.write("ok")
+        before = self._open_fd_count()
+
+        for candidate in (nested, nested + os.sep):
+            with self.subTest(candidate=candidate):
+                fd = open_confined_dir(self.session, candidate)
+                try:
+                    st = os.fstat(fd)
+                    self.assertTrue(stat.S_ISDIR(st.st_mode))
+                    self.assertEqual(os.listdir(fd), ["marker.txt"])
+                finally:
+                    os.close(fd)
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+
+        after = self._open_fd_count()
+        if before is not None:
+            self.assertEqual(after, before)
+
+    def test_allows_symlink_above_base_dir(self):
+        real_root = os.path.join(self.tmp, "real_root")
+        link_root = os.path.join(self.tmp, "link_root")
+        os.makedirs(real_root)
+        os.symlink(real_root, link_root)
+        real_session = os.path.join(real_root, "session-dir-0003")
+        link_session = os.path.join(link_root, "session-dir-0003")
+        real_sub = os.path.join(real_session, "sub")
+        os.makedirs(real_sub)
+
+        for candidate in (os.path.join(link_session, "sub"), real_sub):
+            with self.subTest(candidate=candidate):
+                fd = open_confined_dir(link_session, candidate)
+                try:
+                    self.assertTrue(stat.S_ISDIR(os.fstat(fd).st_mode))
+                finally:
+                    os.close(fd)
+
+    def test_missing_dir_or_base_raises_file_not_found(self):
+        before = self._open_fd_count()
+        missing = os.path.join(self.session, "nope")
+        for candidate in (
+            missing,
+            missing + os.sep,
+            os.path.join(self.session, "nope", "deep"),
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(FileNotFoundError):
+                    open_confined_dir(self.session, candidate)
+
+        missing_base = os.path.join(self.tmp, "session-dir-missing")
+        with self.assertRaises(FileNotFoundError):
+            open_confined_dir(missing_base, os.path.join(missing_base, "sub"))
+        after = self._open_fd_count()
+        if before is not None:
+            self.assertEqual(after, before)
+
+    def test_rejects_regular_files_and_symlinks(self):
+        before = self._open_fd_count()
+        reg = os.path.join(self.session, "file.txt")
+        with open(reg, "w") as f:
+            f.write("x")
+        subdir = os.path.join(self.session, "sub")
+        os.makedirs(subdir)
+        outside_file = os.path.join(self.outside, "out.txt")
+        with open(outside_file, "w") as f:
+            f.write("o")
+
+        link_to_dir = os.path.join(self.session, "link_dir")
+        link_to_file = os.path.join(self.session, "link_file")
+        link_outside = os.path.join(self.session, "link_out")
+        os.symlink(subdir, link_to_dir)
+        os.symlink(reg, link_to_file)
+        os.symlink(self.outside, link_outside)
+
+        for bad in (
+            reg,
+            reg + os.sep,
+            link_to_dir,
+            link_to_file,
+            link_outside,
+            os.path.join(link_outside, "nested"),
+            self.session,
+            self.sibling,
+            os.path.join(self.session, "bad\ud800"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SessionPathConfinementError):
+                    open_confined_dir(self.session, bad)
+
+        sym_session = os.path.join(self.tmp, "session-dir-sym")
+        os.symlink(self.session, sym_session)
+        with self.assertRaises(SessionPathConfinementError):
+            open_confined_dir(sym_session, os.path.join(sym_session, "sub"))
+        with mock.patch.object(
+            safepath,
+            "safe_session_path",
+            return_value=os.path.join(os.path.realpath(self.session), "sub"),
+        ):
+            with self.assertRaises(SessionPathConfinementError):
+                open_confined_dir(sym_session, os.path.join(sym_session, "sub"))
+
+        after = self._open_fd_count()
+        if before is not None:
+            self.assertEqual(after, before)
+
+
+class ServerSessionConfinementContextTest(unittest.TestCase):
+
+    def test_latch_and_context_var(self):
+        prev = context.is_server_session_confinement_enabled()
+        self.addCleanup(
+            setattr, context, "_server_session_confinement_enabled", prev
+        )
+        context._reset_server_session_confinement_for_tests()
+        self.assertFalse(context.is_server_session_confinement_enabled())
+        context.enable_server_session_confinement()
+        self.assertTrue(context.is_server_session_confinement_enabled())
+        context._reset_server_session_confinement_for_tests()
+        self.assertFalse(context.is_server_session_confinement_enabled())
+
+        self.assertIsNone(context.confined_session_dir_var.get())
+        token = context.confined_session_dir_var.set("/tmp_sessions/sess-0001")
+        try:
+            self.assertEqual(
+                context.confined_session_dir_var.get(),
+                "/tmp_sessions/sess-0001",
+            )
+        finally:
+            context.confined_session_dir_var.reset(token)
+        self.assertIsNone(context.confined_session_dir_var.get())
 
 
 if __name__ == "__main__":

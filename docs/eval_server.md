@@ -32,8 +32,18 @@ With `enforce`:
 - The server does not start if `EVALBENCH_ALLOWED_CALLERS` is empty. An empty `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is valid and denies `set_up_script` and `tear_down_script` for all callers.
 - The caller check applies to every gRPC method, including `Ping`. For health checks without a caller identity, use `GET /readyz` on `EVALBENCH_HEALTH_PORT` (default `8000`).
 - `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is checked on both `EvalConfig` and `Eval`. Callers not on that list receive `PERMISSION_DENIED` when a run config sets `set_up_script` or `tear_down_script`.
+
+In all ALTS modes (`log` and `enforce`):
+
+- Connections without a verified ALTS identity fail (`UNAUTHENTICATED` in `log` mode, `PERMISSION_DENIED` in `enforce` mode).
 - A session belongs to the caller that created it. A different caller gets `PERMISSION_DENIED` on that session.
-- After a restart of the server, an RPC on an earlier session gets `FAILED_PRECONDITION` (`Session not configured`). The client must start a new session.
+
+In all server modes (ALTS and `--localhost`):
+
+- `client-rpc-id` must match `[A-Za-z0-9_.-]{16,128}` and cannot be `"default"`.
+- Only `Ping`, `Connect`, and `EvalConfig` create sessions. `ListEvalInputs`, `Eval`, `Interact`, and `AgentInteract` return `FAILED_PRECONDITION` (`Session not configured`) for absent or unconfigured sessions.
+- After a restart of the server, directories loaded from disk stay reaper-only tombstones. Any RPC on an earlier session gets `FAILED_PRECONDITION` (`Session not configured`), and the client must start a new session.
+- A session is locked while `Eval`, `Interact`, or `AgentInteract` runs. Concurrent streams and `EvalConfig`/`Connect` overwrites on that ID return `FAILED_PRECONDITION`. Pre-execution same-owner `EvalConfig` retries remain valid.
 
 ## Script path rules
 

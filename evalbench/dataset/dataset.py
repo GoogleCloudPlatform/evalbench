@@ -15,10 +15,13 @@ import os
 import re
 
 from util.safepath import (
-    DEFAULT_MAX_CONFINED_READ_BYTES,
+    SessionPathConfinementError,
     read_confined_text,
     safe_session_path,
 )
+
+# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py (32 MiB).
+MAX_DATASET_FILE_BYTES = 32 * 1024 * 1024
 
 _RECOGNIZED_DATASET_FORMATS = frozenset({
     "evalbench-standard-format",
@@ -105,9 +108,7 @@ def _read_dataset_text(
 ) -> str:
     """Reads dataset file text, confining reads to `session_dir` when set."""
     if session_dir is not None:
-        limit = (
-            DEFAULT_MAX_CONFINED_READ_BYTES if max_bytes is None else max_bytes
-        )
+        limit = MAX_DATASET_FILE_BYTES if max_bytes is None else max_bytes
         return read_confined_text(session_dir, path, max_bytes=limit)
     if not isinstance(path, (str, os.PathLike)):
         raise ValueError(
@@ -115,6 +116,18 @@ def _read_dataset_text(
         )
     with open(path, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def _safe_dataset_dir(session_dir: str, dataset_dir: object) -> str:
+    """Validates `dataset_dir` stays strictly inside `session_dir`."""
+    resolved = safe_session_path(
+        session_dir, dataset_dir, allow_directory=True
+    )
+    if os.path.lexists(resolved) and not os.path.isdir(resolved):
+        raise SessionPathConfinementError(
+            f"dataset_directory must be a directory: {dataset_dir!r}"
+        )
+    return resolved
 
 
 def _validate_selected_database(selected_database: object) -> str:
@@ -143,13 +156,7 @@ def load_schema(
     schema = ""
     if session_dir is not None:
         selected_database = _validate_selected_database(selected_database)
-        resolved_dir = safe_session_path(
-            session_dir,
-            dataset_dir,
-            allow_missing=True,
-            expect_dir=True,
-            allow_root=True,
-        )
+        resolved_dir = _safe_dataset_dir(session_dir, dataset_dir)
         schema_path = os.path.join(
             resolved_dir,
             selected_database,
@@ -183,13 +190,7 @@ def load_knowledge(
 
     if session_dir is not None:
         selected_database = _validate_selected_database(selected_database)
-        resolved_dir = safe_session_path(
-            session_dir,
-            dataset_dir,
-            allow_missing=True,
-            expect_dir=True,
-            allow_root=True,
-        )
+        resolved_dir = _safe_dataset_dir(session_dir, dataset_dir)
         external_kg_path = os.path.join(
             resolved_dir,
             selected_database,
@@ -236,13 +237,7 @@ def load_bird_interact_dataset(
     }
     dataset_dir = config.get("dataset_directory")
     if session_dir is not None:
-        dataset_dir = safe_session_path(
-            session_dir,
-            dataset_dir,
-            allow_missing=True,
-            expect_dir=True,
-            allow_root=True,
-        )
+        dataset_dir = _safe_dataset_dir(session_dir, dataset_dir)
     elif not dataset_dir:
         raise ValueError("bird-interact-format requires 'dataset_directory'")
     max_turn = config.get("max_turn", 6)

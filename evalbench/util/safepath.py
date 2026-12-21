@@ -1,13 +1,356 @@
-"""Path checks and confined file readers for dataset and client paths."""
+"""Path checks for file names that come from a dataset or a client."""
 
 import errno
 import os
 import pathlib
 import stat
+from typing import Optional
 
 
-# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py (32 MiB).
-DEFAULT_MAX_CONFINED_READ_BYTES = 32 * 1024 * 1024
+class SessionPathConfinementError(ValueError):
+    """Raised when a path fails session-directory confinement checks."""
+
+
+class SessionConfinementContextError(RuntimeError):
+    """Raised when server mode lacks a bound session directory."""
+
+
+class ConfinedFileTooLargeError(ValueError):
+    """Raised when a confined file exceeds the allowed byte limit."""
+
+
+_CONFINEMENT_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.ELOOP,
+        errno.ENOTDIR,
+        errno.ENXIO,
+        getattr(errno, "EMLINK", None),
+    )
+    if code is not None
+)
+
+
+def _is_within(parent: str, child: str) -> bool:
+    try:
+        return os.path.commonpath([parent, child]) == parent
+    except ValueError:
+        return False
+
+
+def validate_session_dir(session_dir: object) -> str:
+    """Returns the normalized absolute `session_dir` path.
+
+    Raises SessionPathConfinementError if `session_dir` is not a non-empty
+    filesystem-encodable string, contains NUL bytes, starts with `//`, or
+    resolves to the filesystem root.
+    """
+    if (
+        not isinstance(session_dir, str)
+        or not session_dir.strip()
+        or "\x00" in session_dir
+        or session_dir.startswith("//")
+    ):
+        raise SessionPathConfinementError(
+            f"Invalid session directory: {session_dir!r}"
+        )
+    try:
+        os.fsencode(session_dir)
+    except UnicodeEncodeError as e:
+        raise SessionPathConfinementError(
+            f"Invalid session directory: {session_dir!r}"
+        ) from e
+    norm_base = os.path.normpath(os.path.abspath(session_dir))
+    if norm_base == os.path.dirname(norm_base):
+        raise SessionPathConfinementError(
+            f"Invalid session directory: {session_dir!r}"
+        )
+    return norm_base
+
+
+def _dir_open_flags() -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _open_confined(
+    target: str,
+    flags: int,
+    orig_path: object,
+    *,
+    dir_fd: Optional[int] = None,
+) -> int:
+    try:
+        if dir_fd is None:
+            return os.open(target, flags)
+        return os.open(target, flags, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno in _CONFINEMENT_ERRNOS:
+            raise SessionPathConfinementError(
+                f"Path failed confinement check: {orig_path!r}"
+            ) from e
+        raise
+
+
+def safe_session_path(
+    session_dir: str,
+    path: object,
+    *,
+    allow_directory: bool = False,
+) -> str:
+    """Returns the canonical path if it stays strictly inside `session_dir`.
+
+    Allows symlinks above `session_dir`, and allows nonexistent paths strictly
+    inside `session_dir` (including when `session_dir` does not exist yet).
+    Normalizes `.` segments away.
+
+    Raises SessionPathConfinementError (a ValueError subclass) if `session_dir`
+    or `path` is invalid, `path` is not absolute, starts with `//`, contains
+    `..` segments, ends with a trailing separator when `allow_directory` is
+    False, `session_dir` is a symlink or non-directory, any segment inside
+    `session_dir` is a symlink, `path` resolves outside or equal to
+    `session_dir`, or an existing target is not a regular file (or a directory
+    when `allow_directory` is True).
+    """
+    norm_base = validate_session_dir(session_dir)
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or "\x00" in path
+    ):
+        raise SessionPathConfinementError(f"Invalid path: {path!r}")
+    try:
+        os.fsencode(path)
+    except UnicodeEncodeError as e:
+        raise SessionPathConfinementError(f"Invalid path: {path!r}") from e
+    if not os.path.isabs(path) or path.startswith("//"):
+        raise SessionPathConfinementError(
+            f"Path must be inside session directory: {path!r}"
+        )
+    has_trailing_sep = path.endswith(("/", os.sep))
+    if has_trailing_sep and not allow_directory:
+        raise SessionPathConfinementError(
+            f"Path must not end with a directory separator: {path!r}"
+        )
+    if ".." in pathlib.PurePath(path).parts:
+        raise SessionPathConfinementError(
+            f"Path must not contain '..': {path!r}"
+        )
+
+    try:
+        base_st = os.lstat(norm_base)
+    except FileNotFoundError:
+        base_st = None
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"Invalid session directory: {session_dir!r}"
+        ) from e
+    if base_st is not None:
+        if stat.S_ISLNK(base_st.st_mode):
+            raise SessionPathConfinementError(
+                f"Session directory must not be a symlink: {session_dir!r}"
+            )
+        if not stat.S_ISDIR(base_st.st_mode):
+            raise SessionPathConfinementError(
+                f"Session directory must be a directory: {session_dir!r}"
+            )
+
+    real_base = os.path.realpath(norm_base)
+    norm_path = os.path.normpath(path)
+    if _is_within(norm_base, norm_path):
+        rel = os.path.relpath(norm_path, norm_base)
+    elif _is_within(real_base, norm_path):
+        rel = os.path.relpath(norm_path, real_base)
+    else:
+        raise SessionPathConfinementError(
+            f"Path escapes session directory: {path!r}"
+        )
+    if rel in (".", "") or ".." in pathlib.PurePath(rel).parts:
+        raise SessionPathConfinementError(
+            f"Path escapes session directory: {path!r}"
+        )
+
+    current = real_base
+    for part in pathlib.PurePath(rel).parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise SessionPathConfinementError(
+                f"Path must not traverse a symlink: {path!r}"
+            )
+
+    real_path = os.path.realpath(current)
+    if real_path == real_base or not _is_within(real_base, real_path):
+        raise SessionPathConfinementError(
+            f"Path escapes session directory: {path!r}"
+        )
+
+    try:
+        st = os.lstat(real_path)
+    except FileNotFoundError:
+        return real_path
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"Path failed confinement check: {path!r}"
+        ) from e
+
+    if stat.S_ISLNK(st.st_mode):
+        raise SessionPathConfinementError(
+            f"Path must not traverse a symlink: {path!r}"
+        )
+    if stat.S_ISDIR(st.st_mode):
+        if not allow_directory:
+            raise SessionPathConfinementError(
+                f"Path must be a regular file: {path!r}"
+            )
+        return real_path
+    if not stat.S_ISREG(st.st_mode):
+        raise SessionPathConfinementError(
+            f"Path must be a regular file: {path!r}"
+        )
+    if has_trailing_sep:
+        raise SessionPathConfinementError(
+            f"Path must be a directory: {path!r}"
+        )
+    return real_path
+
+
+def _resolve_confined_parts(
+    base_dir: str, path: object
+) -> tuple[str, list[str]]:
+    canonical = safe_session_path(base_dir, path, allow_directory=True)
+    norm_base = validate_session_dir(base_dir)
+    real_base = os.path.realpath(norm_base)
+    if canonical == real_base or not _is_within(real_base, canonical):
+        raise SessionPathConfinementError(
+            f"Path escapes session directory: {path!r}"
+        )
+    rel = os.path.relpath(canonical, real_base)
+    parts = rel.split(os.sep)
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise SessionPathConfinementError(
+            f"Path is not a valid child of session directory: {path!r}"
+        )
+    return norm_base, parts
+
+
+def _walk_confined_dirs(
+    norm_base: str, segments: list[str], orig_path: object
+) -> int:
+    dir_flags = _dir_open_flags()
+    dir_fd = _open_confined(norm_base, dir_flags, orig_path)
+    try:
+        for segment in segments:
+            next_fd = _open_confined(
+                segment, dir_flags, orig_path, dir_fd=dir_fd
+            )
+            old_fd = dir_fd
+            dir_fd = next_fd
+            os.close(old_fd)
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def open_confined_dir(base_dir: str, path: object) -> int:
+    """Opens a directory strictly inside `base_dir` without following symlinks.
+
+    Validates `path` via `safe_session_path(base_dir, path,
+    allow_directory=True)`, opens `base_dir` (using its normalized path with
+    `O_NOFOLLOW` so a symlinked `base_dir` is rejected while symlinks above it
+    remain allowed), and walks every child segment including the leaf with
+    `dir_fd`, `O_DIRECTORY`, and `O_NOFOLLOW`.
+
+    Returns the open directory file descriptor; the caller is responsible for
+    closing it.
+
+    Raises:
+        SessionPathConfinementError: If `path` fails confinement, traverses a
+            symlink (`ELOOP`), hits a non-directory (`ENOTDIR`), or hits a
+            socket (`ENXIO`).
+        FileNotFoundError: If `base_dir` or any segment does not exist.
+    """
+    norm_base, parts = _resolve_confined_parts(base_dir, path)
+    return _walk_confined_dirs(norm_base, parts, path)
+
+
+def read_confined_text(
+    base_dir: str,
+    path: object,
+    *,
+    max_bytes: int,
+    reject_hardlinks: bool = True,
+) -> str:
+    """Reads a UTF-8 file strictly inside `base_dir` without following symlinks.
+
+    Validates `path` via `safe_session_path`, then opens `base_dir` (using its
+    normalized path with `O_NOFOLLOW` so a symlinked `base_dir` is rejected
+    while symlinks above it remain allowed) and traverses every child segment
+    with `dir_fd`, `O_DIRECTORY`, and `O_NOFOLLOW`. Reads at most
+    `max_bytes + 1` bytes so files reporting `st_size == 0` cannot bypass the
+    size cap.
+
+    Raises:
+        ValueError: If `max_bytes` is negative or not an int.
+        SessionPathConfinementError: If `path` fails confinement, ends with a
+            trailing separator, traverses a symlink or non-directory, resolves
+            to a non-regular non-directory file (such as a FIFO), or is a hard
+            link (`st_nlink > 1`) when `reject_hardlinks` is True.
+        FileNotFoundError: If `base_dir` or `path` does not exist.
+        IsADirectoryError: If `path` is a real directory strictly inside
+            `base_dir`.
+        ConfinedFileTooLargeError: If the file contains more than `max_bytes`
+            bytes.
+        UnicodeDecodeError: If the file is not valid UTF-8.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative int: {max_bytes!r}")
+    if isinstance(path, str) and path.endswith(("/", os.sep)):
+        raise SessionPathConfinementError(
+            f"Path must not end with a directory separator: {path!r}"
+        )
+
+    norm_base, parts = _resolve_confined_parts(base_dir, path)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        file_flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOCTTY"):
+        file_flags |= os.O_NOCTTY
+
+    dir_fd = _walk_confined_dirs(norm_base, parts[:-1], path)
+    try:
+
+        fd = _open_confined(parts[-1], file_flags, path, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(
+                    errno.EISDIR, os.strerror(errno.EISDIR), str(path)
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise SessionPathConfinementError(
+                    f"Path must be a regular file: {path!r}"
+                )
+            if reject_hardlinks and st.st_nlink > 1:
+                raise SessionPathConfinementError(
+                    f"Path must not be a hard link: {path!r}"
+                )
+            if hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                raw = f.read(max_bytes + 1)
+        finally:
+            if fd != -1:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+    if len(raw) > max_bytes:
+        raise ConfinedFileTooLargeError(f"File exceeds {max_bytes} bytes")
+    return raw.decode("utf-8")
 
 
 def contained_path(base: str, name: str) -> str:
@@ -33,272 +376,3 @@ def contained_path(base: str, name: str) -> str:
     ):
         raise ValueError(f"File name is outside {base!r}: {name!r}")
     return real_path
-
-
-def _is_within(base: str, candidate: str) -> bool:
-    """Returns True if `candidate` equals `base` or lies inside `base`."""
-    try:
-        return os.path.commonpath([base, candidate]) == base
-    except ValueError:
-        return False
-
-
-def _split_session_path(
-    session_dir: str,
-    path: object,
-    *,
-    allow_root: bool = False,
-) -> tuple[str, str, tuple[str, ...]]:
-    """Validates `path` against `session_dir` and splits its relative parts.
-
-    Rejects non-strings, blank strings, NUL bytes, leading `//`, relative
-    paths, `..` segments, a symlinked `session_dir`, and paths outside
-    `session_dir`. Accepts internal `//` (for example `google3//tmp/...`)
-    because `os.path.normpath` collapses internal repeated slashes safely.
-    """
-    if (
-        not isinstance(session_dir, str)
-        or not session_dir.strip()
-        or "\x00" in session_dir
-        or session_dir.startswith("//")
-    ):
-        raise ValueError(f"Invalid session directory: {session_dir!r}")
-    if (
-        not isinstance(path, str)
-        or not path.strip()
-        or "\x00" in path
-    ):
-        raise ValueError(f"Invalid session path: {path!r}")
-    if path.startswith("//"):
-        raise ValueError(f"Session path must not start with '//': {path!r}")
-    if not os.path.isabs(path):
-        raise ValueError(
-            f"Path must be inside session directory: {path!r}"
-        )
-    if ".." in pathlib.PurePath(path).parts:
-        raise ValueError(f"Path must not contain '..': {path!r}")
-
-    norm_base = os.path.normpath(os.path.abspath(session_dir))
-    if norm_base == os.path.dirname(norm_base):
-        raise ValueError(
-            f"Session directory must not be filesystem root: {session_dir!r}"
-        )
-    if os.path.islink(norm_base):
-        raise ValueError(
-            f"Session directory must not be a symlink: {session_dir!r}"
-        )
-    if os.path.lexists(norm_base) and not os.path.isdir(norm_base):
-        raise ValueError(
-            f"Session directory is not a directory: {session_dir!r}"
-        )
-
-    real_base = os.path.realpath(norm_base)
-    norm_path = os.path.normpath(path)
-    if _is_within(norm_base, norm_path):
-        rel = os.path.relpath(norm_path, norm_base)
-    elif _is_within(real_base, norm_path):
-        rel = os.path.relpath(norm_path, real_base)
-    else:
-        raise ValueError(f"Path escapes session directory: {path!r}")
-
-    if rel in (".", ""):
-        if not allow_root:
-            raise ValueError(f"Path escapes session directory: {path!r}")
-        return norm_base, real_base, ()
-
-    parts = pathlib.PurePath(rel).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        raise ValueError(f"Path escapes session directory: {path!r}")
-    return norm_base, real_base, parts
-
-
-def safe_session_path(
-    session_dir: str,
-    path: object,
-    *,
-    allow_missing: bool = True,
-    expect_dir: bool = False,
-    allow_root: bool = False,
-) -> str:
-    """Returns the canonical path if `path` stays confined inside `session_dir`.
-
-    Raises:
-        ValueError: If `path` is not a non-empty string, starts with `//`,
-            contains NUL bytes or `..` segments, lies outside `session_dir`,
-            traverses or targets a symlink, or (when present on disk) does not
-            match the expected file type (`S_ISREG` with `st_nlink == 1`, or
-            `S_ISDIR` when `expect_dir` is True).
-        FileNotFoundError: If `allow_missing` is False and the path does not
-            exist.
-    """
-    _, real_base, parts = _split_session_path(
-        session_dir, path, allow_root=allow_root
-    )
-    current = real_base
-    for i, part in enumerate(parts):
-        current = os.path.join(current, part)
-        if os.path.islink(current):
-            raise ValueError(f"Path must not traverse a symlink: {path!r}")
-        is_last = i == len(parts) - 1
-        if not is_last and os.path.lexists(current) and not os.path.isdir(current):
-            raise ValueError(f"Path parent is not a directory: {path!r}")
-
-    real_path = os.path.realpath(current)
-    if not _is_within(real_base, real_path) or (
-        not allow_root and real_path == real_base
-    ):
-        raise ValueError(f"Path escapes session directory: {path!r}")
-
-    if not os.path.lexists(real_path):
-        if not allow_missing:
-            raise FileNotFoundError(
-                errno.ENOENT, os.strerror(errno.ENOENT), real_path
-            )
-        return real_path
-
-    st = os.lstat(real_path)
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"Path must not be a symlink: {path!r}")
-    if expect_dir:
-        if not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"Path must be a directory: {path!r}")
-    else:
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Path must be a regular file: {path!r}")
-        if st.st_nlink != 1:
-            raise ValueError(f"Hard-linked file is not allowed: {path!r}")
-    return real_path
-
-
-def _is_symlink_at(name: str, dir_fd: int) -> bool:
-    """Returns True if `name` inside `dir_fd` is a symlink."""
-    try:
-        return stat.S_ISLNK(
-            os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-        )
-    except OSError:
-        return False
-
-
-def read_confined_text(
-    session_dir: str,
-    path: object,
-    *,
-    max_bytes: int = DEFAULT_MAX_CONFINED_READ_BYTES,
-    encoding: str = "utf-8",
-) -> str:
-    """Reads a text file confined inside `session_dir` without following symlinks.
-
-    Walks each path segment beneath `session_dir` with `dir_fd` and
-    `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, then opens
-    the leaf file with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
-    Rejects symlinks, non-regular files (directories, FIFOs, sockets, devices),
-    hard links (`st_nlink != 1`), files exceeding `max_bytes`, and decode errors.
-
-    Raises:
-        ValueError: If `path` escapes `session_dir`, traverses a symlink, is
-            not a single-link regular file, exceeds `max_bytes`, or cannot be
-            decoded with `encoding`.
-        FileNotFoundError: If `session_dir` or the target file does not exist.
-        OSError: For other OS-level open or read errors.
-    """
-    if (
-        not isinstance(max_bytes, int)
-        or isinstance(max_bytes, bool)
-        or max_bytes <= 0
-    ):
-        raise ValueError(
-            f"max_bytes must be a positive int, got {max_bytes!r}"
-        )
-
-    norm_base, _, parts = _split_session_path(
-        session_dir, path, allow_root=False
-    )
-
-    no_follow = getattr(os, "O_NOFOLLOW", 0)
-    non_block = getattr(os, "O_NONBLOCK", 0)
-    cloexec = getattr(os, "O_CLOEXEC", 0)
-    dir_flag = getattr(os, "O_DIRECTORY", 0)
-    binary_flag = getattr(os, "O_BINARY", 0)
-    dir_flags = os.O_RDONLY | dir_flag | no_follow | non_block | cloexec
-    file_flags = os.O_RDONLY | no_follow | non_block | cloexec | binary_flag
-
-    if os.open in os.supports_dir_fd:
-        try:
-            cur_fd = os.open(norm_base, dir_flags)
-        except OSError as e:
-            if e.errno == errno.ELOOP or (
-                e.errno == errno.ENOTDIR and os.path.islink(norm_base)
-            ):
-                raise ValueError(
-                    f"Session directory must not be a symlink: {session_dir!r}"
-                ) from e
-            raise
-        try:
-            for part in parts[:-1]:
-                try:
-                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                except OSError as e:
-                    if e.errno == errno.ELOOP or (
-                        e.errno == errno.ENOTDIR
-                        and os.stat in os.supports_dir_fd
-                        and _is_symlink_at(part, cur_fd)
-                    ):
-                        raise ValueError(
-                            f"Path must not traverse a symlink: {path!r}"
-                        ) from e
-                    raise
-                old_fd, cur_fd = cur_fd, next_fd
-                os.close(old_fd)
-
-            try:
-                file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
-            except OSError as e:
-                if e.errno == errno.ELOOP:
-                    raise ValueError(
-                        f"Path must not be a symlink: {path!r}"
-                    ) from e
-                raise
-        finally:
-            os.close(cur_fd)
-    else:
-        resolved = safe_session_path(session_dir, path, allow_missing=False)
-        try:
-            file_fd = os.open(resolved, file_flags)
-        except OSError as e:
-            if e.errno == errno.ELOOP:
-                raise ValueError(
-                    f"Path must not be a symlink: {path!r}"
-                ) from e
-            raise
-
-    try:
-        st = os.fstat(file_fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Path must be a regular file: {path!r}")
-        if st.st_nlink != 1:
-            raise ValueError(f"Hard-linked file is not allowed: {path!r}")
-        if st.st_size > max_bytes:
-            raise ValueError(
-                f"File exceeds maximum size of {max_bytes} bytes: {path!r}"
-            )
-        chunks = []
-        total = 0
-        limit = max_bytes + 1
-        while total < limit:
-            chunk = os.read(file_fd, min(65536, limit - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    finally:
-        os.close(file_fd)
-
-    if total > max_bytes:
-        raise ValueError(
-            f"File exceeds maximum size of {max_bytes} bytes: {path!r}"
-        )
-    try:
-        return b"".join(chunks).decode(encoding)
-    except UnicodeDecodeError as e:
-        raise ValueError(f"File is not valid {encoding}: {path!r}") from e

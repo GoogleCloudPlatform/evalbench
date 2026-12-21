@@ -135,7 +135,9 @@ Rules:
   `/tmp_sessions/` (for example `/tmp_sessions/impersonated_adc.json`).
   `SessionManager.load_sessions_from_disk()` and `reap_expired()` must operate
   only on valid session directories and leave top-level regular files intact
-  (while still unlinking unexpected symlinks).
+  (while still unlinking unexpected symlinks). Keep caches outside `/tmp_sessions/`.
+  After a restart, `SessionManager` treats directories with valid session names
+  as sessions and can delete them when they expire.
 - The prod root filesystem is writable (`readOnlyRootFilesystem: false`) but
   ephemeral and shared with the node, while `evalbench-test.yaml` enforces
   `readOnlyRootFilesystem: true` + non-root `runAsUser: 65532`. Large artifacts
@@ -182,7 +184,8 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   (`automountServiceAccountToken: false`) and minimal namespace-scoped
   `Role/evalbench-case-dispatcher` for `evalbench-ksa`. Do not remove the
   Downward API env vars, widen RBAC beyond `k8s_backend.py`, or grant K8s RBAC
-  to `evalbench-case-ksa`.
+  to `evalbench-case-ksa`. For network policy changes, check which pod labels
+  each selector matches. A policy for case pods need not cover the server.
 - **Health probes & ports.** The container declares 50051 (`grpc`), 8000
   (`health` — `/healthz` for startup/liveness and `/readyz` for readiness via
   `util/health.py`, since kubelet cannot probe ALTS gRPC), and 3000 (`ui`).
@@ -253,6 +256,9 @@ Six Cloud Build pipelines gate and ship EvalBench:
   load `lib.sh` from `/release/ci` (which sets `HOME` inside `/release`), store
   `image_repo.txt` / `image_digest.txt` / `release_tag.txt` in `/release`, and
   never read `/workspace` again after `resolve-release`.
+- **Check how manifest changes reach GKE.** The weekly release uses
+  `kubectl set image`, not `kubectl apply`. If a PR changes the Deployment
+  manifest, ask how the team will roll out those changes separately.
 - **Isolate cache pushes and bound verification scripts (#634, #643, #806).**
   Push `evalbench-harness-ci:cache` only from post-merge `main` builds
   (`.ci/harness-cache.cloudbuild.yaml`) under a dedicated writer identity, keep
