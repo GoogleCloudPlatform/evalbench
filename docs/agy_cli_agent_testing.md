@@ -199,7 +199,9 @@ Example scenario:
 
 agy authenticates non-interactively using **Google Application Default
 Credentials (ADC)** (`AGY_ADC_AUTH=true`), which also supplies outbound
-credentials for `authProviderType: google_credentials` MCP servers.
+credentials for `authProviderType: google_credentials` MCP servers. The MCP
+server URL must be `https` on a host below `googleapis.com`. EvalBench stops
+with an error for any other URL, so that the token does not go to a third party.
 
 agy resolves ADC in the standard order:
 

@@ -3,7 +3,7 @@ import sys
 from absl import logging
 
 import logging as py_logging
-from util.context import rpc_id_var
+from util.context import enable_server_session_confinement, rpc_id_var
 
 
 # --- Logging Initialization (MUST happen before other imports) ---
@@ -53,6 +53,7 @@ from util import bindhost
 from util import callerauth
 from util import health
 from util.config import disable_yaml_env_expansion
+from util.netguard import restrict_mcp_tools
 from evalproto import eval_service_pb2_grpc
 
 _LOCALHOST = flags.DEFINE_bool(
@@ -61,6 +62,13 @@ _LOCALHOST = flags.DEFINE_bool(
     "Serve without ALTS on the loopback interface. ALTS is only available on "
     "GCP, so this is useful for local testing. Set EVALBENCH_HOST to bind "
     "another interface.",
+)
+_ALLOW_LOCAL_DEA_ENV = flags.DEFINE_bool(
+    "allow_local_dea_env",
+    False,
+    "Allow DataEngineeringAgentGenerator model_env='local' on this server. "
+    "Disabled by default so client configs cannot target local ports on "
+    "the eval server.",
 )
 
 PORT = os.getenv("PORT", 50051)
@@ -76,6 +84,8 @@ async def _serve():
     """Starts the server."""
     logging.info("Starting server")
     disable_yaml_env_expansion()
+    restrict_mcp_tools()
+    enable_server_session_confinement()
 
     # Only ALTS gives the identity of a caller, so only the ALTS server has a
     # caller policy. Settings that give no usable policy stop the start here.
@@ -102,7 +112,11 @@ async def _serve():
             ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
         ],
     )
-    servicer = EvalServicer(caller_policy=caller_policy)
+    servicer = (
+        EvalServicer(caller_policy=caller_policy, allow_local_dea_env=True)
+        if _ALLOW_LOCAL_DEA_ENV.value
+        else EvalServicer(caller_policy=caller_policy)
+    )
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,

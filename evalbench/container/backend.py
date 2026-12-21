@@ -28,9 +28,13 @@ def is_valid_gcs_uri(uri: Any) -> bool:
 
 # The case runner brackets its JSON payload with these so the orchestrator can
 # recover the result from container logs regardless of what else the harness,
-# uv, or the agent printed.
+# uv, or the agent printed. Each payload slice is prefixed with `RESULT_CHUNK`
+# and kept well under CRI's 16 KiB partial-line split limit so `stderr` lines
+# merged into pod logs by containerd can never corrupt the JSON.
 RESULT_BEGIN = "===EVALBENCH_CASE_RESULT_BEGIN==="
+RESULT_CHUNK = "===EVALBENCH_CASE_RESULT_CHUNK==="
 RESULT_END = "===EVALBENCH_CASE_RESULT_END==="
+RESULT_CHUNK_BYTES = 4096
 
 _RESULT_BEGIN_LINE_RE = re.compile(
     rf"^{re.escape(RESULT_BEGIN)}\r?$", re.MULTILINE
@@ -253,9 +257,38 @@ def extract_result_payload(logs: str) -> Optional[dict]:
     end_match = _RESULT_END_LINE_RE.search(logs, last_begin.end())
     if end_match is None:
         return None
+    region = logs[last_begin.end():end_match.start()]
+    chunks = [
+        line[len(RESULT_CHUNK):]
+        for line in region.splitlines()
+        if line.startswith(RESULT_CHUNK)
+    ]
+    if chunks:
+        try:
+            payload = json.loads("".join(chunks))
+        except json.JSONDecodeError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    # Backwards compatibility for unchunked payloads: parse the region directly
+    # first, then tolerate interleaved stderr lines around a single-line JSON
+    # object (which containerd can splice between RESULT_BEGIN and body).
     try:
-        payload = json.loads(logs[last_begin.end():end_match.start()].strip())
+        payload = json.loads(region.strip())
     except json.JSONDecodeError:
+        for line in reversed(region.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    candidate = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(candidate, dict)
+                    and "case_id" in candidate
+                    and ("agent_results" in candidate or "error" in candidate)
+                ):
+                    return candidate
         return None
     return payload if isinstance(payload, dict) else None
 

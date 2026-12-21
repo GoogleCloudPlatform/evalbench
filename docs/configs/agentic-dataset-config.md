@@ -34,7 +34,7 @@ The file is a single JSON object with a `scenarios` array:
 | ------- | ------------ | --------------- |
 | `id` | Yes | A unique identifier for the scenario. Also used to select scenarios via `scenarios` / `scenario_pattern` in the run config. |
 | `starting_prompt` | Yes | The first user message sent to the agent. |
-| `conversation_plan` | Yes | Natural language instructions guiding the simulated user's behavior across turns — the goal, what information to supply when asked, and how to react to agent responses. See [Writing Good Conversation Plans](#writing-good-conversation-plans). |
+| `conversation_plan` | Conditional | Guides the simulated user in multi-turn cases. Single-turn cases can omit it unless a scorer needs it. For example, `goal_completion` requires a plan if you omit `success_criteria`. See [Writing Good Conversation Plans](#writing-good-conversation-plans). |
 | `expected_trajectory` | Yes | Ordered list of tool names the agent is expected to call. Used by the `trajectory_matcher` scorer. See [Tool name format](#tool-name-format). |
 | `max_turns` | Yes | Maximum number of conversation turns before the evaluation stops. |
 | `env` | Optional | Per-scenario environment variables, merged with the model config's `env`. |

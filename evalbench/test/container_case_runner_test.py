@@ -3,9 +3,8 @@
 `case_runner.py` is what the eval-case container actually executes, so these
 run the real script as a subprocess: they cover the sentinel discipline (result
 on stdout, logs on stderr) that the orchestrator depends on to get results back
-out of pod logs. The `noop_agent` generator stands in for Claude Code so the
-whole path -- spec load, AgentEvaluator, scoring, payload emit -- runs without
-launching a CLI or calling a model.
+out of pod logs. Tests use `noop_agent` or a local CLI stub so they never
+call a live model.
 """
 
 import contextlib
@@ -17,12 +16,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
 import yaml
 
-from container.backend import RESULT_BEGIN, RESULT_END, extract_result_payload
+from container.backend import (
+    RESULT_BEGIN,
+    RESULT_CHUNK,
+    RESULT_CHUNK_BYTES,
+    RESULT_END,
+    extract_result_payload,
+)
 from container.spec import EvalCaseSpec
 
 _REPO_ROOT = os.path.dirname(
@@ -68,9 +74,40 @@ class TestEmit(unittest.TestCase):
         self.assertEqual(extract_result_payload(logs), payload)
 
     def test_the_markers_appear_only_where_the_runner_wrote_them(self):
-        _, logs = self._round_trip(f"{RESULT_BEGIN} {RESULT_END} ===")
+        _, logs = self._round_trip(
+            f"{RESULT_BEGIN} {RESULT_CHUNK} {RESULT_END} ==="
+        )
         self.assertEqual(logs.count(RESULT_BEGIN), 1)
         self.assertEqual(logs.count(RESULT_END), 1)
+        # Only emitted chunk lines carry RESULT_CHUNK; the prompt copy escaped.
+        chunk_lines = [
+            line for line in logs.splitlines() if line.startswith(RESULT_CHUNK)
+        ]
+        self.assertEqual(logs.count(RESULT_CHUNK), len(chunk_lines))
+
+    def test_large_payload_splits_into_bounded_chunks_and_survives_interleaving(
+        self,
+    ):
+        long_prompt = ("x=y " + RESULT_CHUNK + " ") * 400
+        payload, raw = self._round_trip(long_prompt)
+        chunk_lines = [
+            line for line in raw.splitlines() if line.startswith(RESULT_CHUNK)
+        ]
+        self.assertGreater(len(chunk_lines), 2)
+        for line in chunk_lines:
+            self.assertLessEqual(
+                len(line.encode("utf-8")),
+                len(RESULT_CHUNK) + RESULT_CHUNK_BYTES,
+            )
+        # Splice simulated stderr lines between every emitted stdout line.
+        interleaved = []
+        for idx, line in enumerate(raw.splitlines()):
+            interleaved.append(line)
+            interleaved.append(f"ERROR stderr traceback line {idx}: }}")
+        self.assertEqual(
+            extract_result_payload("\n".join(interleaved) + "\n"),
+            payload,
+        )
 
 
 class TestCaseRunnerSubprocess(unittest.TestCase):
@@ -114,11 +151,13 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         )
         env["EVALBENCH_CASE_ID"] = "test-case"
         env["EVALBENCH_WORKER_POOL"] = "pool-a"
+        env["HOME"] = self.tmp
+        env["PATH"] = self.tmp + os.pathsep + env["PATH"]
         return subprocess.run(
             [sys.executable, _CASE_RUNNER, f"--case_dir={case_dir}"],
             capture_output=True,
             text=True,
-            cwd=_REPO_ROOT,
+            cwd=self.tmp,
             env=env,
             timeout=300,
         )
@@ -152,14 +191,72 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(payload["scoring_results"], [])
         self.assertIn("agent_version", payload)
 
+    def test_gemini_cli_resumes_in_the_case_sandbox(self):
+        version = "@google/gemini-cli@0.73.0"
+        model = self._write_yaml("gemini.yaml", {
+            "generator": "gemini_cli",
+            "gemini_cli_version": version,
+            "env": {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "Hello", "max_turns": 2},
+            config=dict(self.config, orchestrator="geminicli", model_config=model),
+        )
+        # Only stub npm. The real generator creates the sandbox, parses the
+        # stream and passes the first turn's session ID to the second turn.
+        npm = os.path.join(self.tmp, "npm")
+        with open(npm, "w") as f:
+            f.write(textwrap.dedent('''\
+                #!/bin/sh
+                set -eu
+                test -f "$GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+                test "$GOOGLE_GENAI_USE_VERTEXAI" = true
+                echo '{"type":"init","session_id":"case-session"}'
+                if [ ! -f "$HOME/last_args" ]; then
+                    echo '{"type":"tool_use","tool_id":"1","tool_name":"write_file"}'
+                    echo '{"type":"tool_result","tool_id":"1","status":"success"}'
+                fi
+                printf '%s\\n' "$@" > "$HOME/last_args"
+                echo '{"type":"message","role":"assistant","content":"Hello!"}'
+                echo '{"type":"result","stats":{}}'
+            '''))
+        os.chmod(npm, 0o700)
+
+        proc = self._run(case_dir)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNone(payload["error"])
+        self.assertEqual(payload["agent_version"], version)
+        row, = payload["agent_results"]
+        self.assertEqual(row["returncode"], 0, row["stderr"])
+        self.assertEqual(json.loads(row["stdout"])["response"], "Hello!")
+        self.assertEqual(row["accumulated_tools"], ["write_file"])
+        self.assertIsNone(row["fake_home"])
+        with open(os.path.join(self.tmp, ".venv", "fake_home", "last_args")) as f:
+            args = f.read().splitlines()
+        self.assertIn(version, args)
+        self.assertEqual(args[args.index("--resume") + 1], "case-session")
+
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
         case_dir = self._case_dir({"id": "cuj_01", "starting_prompt": "hi"})
         proc = self._run(case_dir)
 
         begin = proc.stdout.index(RESULT_BEGIN) + len(RESULT_BEGIN)
         end = proc.stdout.index(RESULT_END)
-        # Everything between the sentinels must be exactly the JSON payload.
-        json.loads(proc.stdout[begin:end].strip())
+        # Every non-empty line between the sentinels must be a bounded
+        # RESULT_CHUNK line whose concatenation is the exact JSON payload.
+        chunk_lines = [
+            line for line in proc.stdout[begin:end].splitlines() if line
+        ]
+        self.assertTrue(chunk_lines)
+        for line in chunk_lines:
+            self.assertTrue(line.startswith(RESULT_CHUNK), line)
+            self.assertLessEqual(
+                len(line.encode("utf-8")),
+                len(RESULT_CHUNK) + RESULT_CHUNK_BYTES,
+            )
+        json.loads("".join(line[len(RESULT_CHUNK):] for line in chunk_lines))
         self.assertIn("case: running cuj_01", proc.stderr)
 
     def test_reports_a_bad_case_dir_as_a_payload_error_not_a_silent_crash(self):
