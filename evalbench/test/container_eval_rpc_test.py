@@ -277,6 +277,25 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             cluster.threads[0].startswith("evalbench-container-eval"),
             cluster.threads)
 
+    async def test_gemini_cli_dispatches_each_trial_to_a_separate_job(self):
+        cluster = self._cluster()
+        model_path = os.path.join(self.tmp, "gemini.yaml")
+        with open(model_path, "w") as f:
+            yaml.safe_dump({"generator": "gemini_cli"}, f)
+        config = {
+            **self.config,
+            "orchestrator": "geminicli",
+            "model_config": model_path,
+            "num_trials": 2,
+        }
+        self.assertEqual((await self._configure(config)).response, "ack")
+
+        response = await self.stub.Eval(_requests(["a"]), metadata=self.metadata)
+
+        expected = ["a_trial_0", "a_trial_1"]
+        self.assertCountEqual(cluster.submitted, expected)
+        self.assertEqual(self.reported, [(response.response, expected)])
+
     async def test_a_run_with_enabled_mapping_also_works(self):
         cluster = self._cluster()
         config = {**self.config, "containerization": {"enabled": True}}

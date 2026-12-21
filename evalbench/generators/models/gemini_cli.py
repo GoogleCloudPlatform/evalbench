@@ -1,3 +1,4 @@
+from . import mcp_client
 from .agent_cli import AgentCliGenerator
 from .tool_naming import canonicalize_gemini_tool_name
 import subprocess
@@ -401,6 +402,10 @@ class GeminiCliGenerator(AgentCliGenerator):
                 del current_settings["mcpServers"][server]
 
         for server_name, config in mcp_servers_config.items():
+            # Gemini CLI sends Google credentials to httpUrl or url directly.
+            mcp_client.validate_google_credentials_mcp_config(
+                config, url_keys=("httpUrl", "url")
+            )
             current_settings["mcpServers"][server_name] = config
 
         with open(settings_path, "w") as f:
@@ -887,11 +892,18 @@ class GeminiCliGenerator(AgentCliGenerator):
         if cli_cmd.yolo:
             command.append("--yolo")
 
+        # The CLI reads a prompt that starts with `-` as an option, so such a
+        # prompt gets a space in front. The other forms do not work with each
+        # CLI version: with `--` before the prompt, Gemini CLI 0.25.1 finds
+        # no prompt, and `--prompt=` adds a deprecation warning to the reply.
+        prompt = cli_cmd.prompt
+        if prompt.startswith("-"):
+            prompt = " " + prompt
         command.extend(
             [
                 "--output-format",
                 "stream-json",
-                cli_cmd.prompt,
+                prompt,
             ]
         )
 
