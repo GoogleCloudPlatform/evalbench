@@ -66,10 +66,18 @@ dependencies = [
     "dbt-postgres",
     "a2a-sdk>=1.0.3",
     # 2.0.0 renamed mcp.client.streamable_http.streamablehttp_client to
-    # streamable_http_client, breaking generators/models/mcp_tools.py. The
-    # 1.8 floor is where streamablehttp_client was introduced. Lift once the
-    # call site is migrated to the 2.x name.
-    "mcp>=1.8,<2",
+    # streamable_http_client, breaking generators/models/mcp_tools.py.
+    # 1.9.2 added httpx_client_factory and 1.9.4 added float timeouts. Lift the
+    # upper bound once the call site is migrated to the 2.x name.
+    "mcp>=1.9.4,<2",
+    # Direct import in generators/models/mcp_tools.py for AsyncBaseTransport
+    # and create_ssl_context(verify=True, trust_env=False) (public since 0.27;
+    # also matches mcp's httpx<1 floor/cap). Lift <1 once verified on httpx 1.x.
+    "httpx>=0.27,<1",
+    # Direct import in generators/models/mcp_tools.py for AsyncConnectionPool,
+    # AsyncNetworkBackend, and AnyIOBackend (1.x public API, matching httpx's
+    # httpcore==1.* pin). Lift <2 once verified on httpcore 2.x.
+    "httpcore>=1,<2",
     # Releases before 2.55.2 use pyOpenSSL in the mTLS path
     # (urllib3.contrib.pyopenssl.inject_into_urllib3), and pyOpenSSL>=26.2
     # breaks that path. google-adk requires google-auth[pyopenssl], so an

@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -1953,6 +1953,8 @@ dependencies = [
     { name = "google-genai" },
     { name = "grpcio" },
     { name = "grpcio-tools" },
+    { name = "httpcore" },
+    { name = "httpx" },
     { name = "ipykernel" },
     { name = "jsonschema" },
     { name = "jupyter-client" },
@@ -2015,12 +2017,14 @@ requires-dist = [
     { name = "google-genai" },
     { name = "grpcio", specifier = ">=1.80.0" },
     { name = "grpcio-tools", specifier = ">=1.80.0" },
+    { name = "httpcore", specifier = ">=1,<2" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "ipykernel" },
     { name = "jsonschema" },
     { name = "jupyter-client" },
     { name = "jupyter-server" },
     { name = "kubernetes", specifier = ">=36.0.3,<37" },
-    { name = "mcp", specifier = ">=1.8,<2" },
+    { name = "mcp", specifier = ">=1.9.4,<2" },
     { name = "mongomock" },
     { name = "nbformat" },
     { name = "pandas" },
