@@ -11,9 +11,21 @@ from container.spec import (
     CASE_DIR,
     CONTAINER_WORK_DIR_ROOT,
     EvalCaseSpec,
+    MAX_SHIPPED_RESOURCE_BYTES,
+    _collect_env_files,
     expected_pod_comparators,
     partition_scorers,
     sanitize_case_id,
+)
+from util.context import (
+    _reset_server_session_confinement_for_tests,
+    enable_server_session_confinement,
+    is_server_session_confinement_enabled,
+)
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
 )
 
 
@@ -459,6 +471,630 @@ class TestSessionResourceShipping(unittest.TestCase):
         resolved = loaded.resolve_model_paths(out)
         with open(resolved["rubric"]) as f:
             self.assertEqual(f.read(), "rubric text")
+
+
+class TestSessionConfinement(unittest.TestCase):
+    """Confined spec building blocks all escapes without leaking metadata."""
+
+    OWNER_SID = "session-owner-000001"
+    VICTIM_SID = "session-victim-00002"
+
+    def setUp(self):
+        prev_enabled = is_server_session_confinement_enabled()
+        self.addCleanup(self._restore_latch, prev_enabled)
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+        self.sessions_root = os.path.join(self.tmp, "sessions")
+        self.session = os.path.join(self.sessions_root, self.OWNER_SID)
+        self.victim = os.path.join(self.sessions_root, self.VICTIM_SID)
+        self.outside = os.path.join(self.tmp, "outside")
+        os.makedirs(self.session)
+        os.makedirs(self.victim)
+        os.makedirs(self.outside)
+
+        self.model = self._write(
+            self.session, "model.yaml", "generator: claude_code\n"
+        )
+        self.victim_file = self._write(
+            self.victim, "secret.txt", "victim-secret-body"
+        )
+        self.victim_big = self._write(
+            self.victim, "big.txt", "x" * (MAX_SHIPPED_RESOURCE_BYTES + 1)
+        )
+        self.victim_bin = os.path.join(self.victim, "blob.bin")
+        with open(self.victim_bin, "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        self.victim_dir = os.path.join(self.victim, "subdir")
+        os.makedirs(self.victim_dir)
+        self.shared_top = self._write(
+            self.sessions_root, "shared.json", '{"k": "v"}\n'
+        )
+        self.outside_file = self._write(
+            self.outside, "model.yaml", "generator: claude_code\n"
+        )
+
+    @staticmethod
+    def _restore_latch(prev_enabled):
+        if prev_enabled:
+            enable_server_session_confinement()
+        else:
+            _reset_server_session_confinement_for_tests()
+
+    @staticmethod
+    def _write(root, rel, content):
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
+
+    def _build(self, config, scenario=None, **kwargs):
+        return EvalCaseSpec.build(
+            scenario=scenario or {"id": "cuj-conf", "starting_prompt": "hi"},
+            config=config,
+            job_id="job-conf",
+            run_time_iso="2026-09-10T00:00:00",
+            **kwargs,
+        )
+
+    def _assert_uniform_confinement_error(self, msg, bad_path, in_list=False):
+        expected = f"{bad_path} (outside session directory)"
+        if in_list:
+            self.assertIn(repr([expected]), msg)
+        else:
+            self.assertEqual(msg, expected)
+        for leak in (
+            "(directory)",
+            "(binary)",
+            "(exceeds",
+            "symlink",
+            "hard link",
+            "regular file",
+            "victim-secret-body",
+            self.outside_file,
+        ):
+            if leak not in bad_path:
+                self.assertNotIn(leak, msg)
+
+    def test_allowed_root_none_fails_closed_when_server_latch_enabled(self):
+        enable_server_session_confinement()
+        with self.assertRaises(SessionConfinementContextError) as ctx:
+            self._build({"model_config": self.model})
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+    def test_invalid_allowed_root_rejected(self):
+        for bad_root in (
+            "", "   ", "/", "/tmp/a\x00b", "//tmp/sessions/s",
+            f"{self.session}\ud800",
+        ):
+            with self.subTest(bad_root=bad_root):
+                with self.assertRaises(SessionPathConfinementError):
+                    self._build(
+                        {"model_config": self.model}, allowed_root=bad_root
+                    )
+
+    def test_resource_shipper_rejects_escapes_with_uniform_message(self):
+        sym_existing = os.path.join(self.session, "sym_existing.txt")
+        os.symlink(self.victim_file, sym_existing)
+        sym_missing = os.path.join(self.session, "sym_missing.txt")
+        os.symlink(os.path.join(self.victim, "nope.txt"), sym_missing)
+        sym_dir = os.path.join(self.session, "sym_dir")
+        os.symlink(self.victim_dir, sym_dir)
+        sym_internal = os.path.join(self.session, "sym_internal.txt")
+        own_file = self._write(self.session, "own.txt", "ok")
+        os.symlink(own_file, sym_internal)
+        hardlink = os.path.join(self.session, "hard.txt")
+        os.link(self.outside_file, hardlink)
+        fifo = os.path.join(self.session, "pipe")
+        os.mkfifo(fifo)
+
+        bad_paths = [
+            self.victim_file,
+            os.path.join(self.victim, "does_not_exist.txt"),
+            self.victim_dir,
+            self.victim_big,
+            self.victim_bin,
+            f"{self.session}/../{self.VICTIM_SID}/secret.txt",
+            f"{self.session}/sub/../own.txt",
+            self.shared_top,
+            f"/{self.sessions_root}/{self.VICTIM_SID}/secret.txt",
+            self.sessions_root,
+            self.session,
+            f"{self.session}/bad\x00name.txt",
+            f"{self.session}/bad\ud800name.txt",
+            sym_existing,
+            sym_missing,
+            sym_dir,
+            sym_internal,
+            hardlink,
+            fifo,
+        ]
+        with patch("container.spec.SESSION_ROOTS", (self.sessions_root + "/",)):
+            for bad in bad_paths:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(SessionPathConfinementError) as ctx:
+                        self._build(
+                            {"model_config": self.model, "data": bad},
+                            allowed_root=self.session,
+                        )
+                    self._assert_uniform_confinement_error(
+                        str(ctx.exception), bad, in_list=True
+                    )
+
+    def test_resource_shipper_rejects_default_session_roots_and_double_slash(
+        self,
+    ):
+        for bad in (
+            "/tmp_session_files/report.txt",
+            "/tmp_session_files",
+            "/tmp_sessions/shared.json",
+            "/tmp_sessions",
+            "//tmp_sessions/session-victim-00002/secret.txt",
+            "//tmp_session_files/report.txt",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SessionPathConfinementError) as ctx:
+                    self._build(
+                        {"model_config": self.model, "data": bad},
+                        allowed_root=self.session,
+                    )
+                self._assert_uniform_confinement_error(
+                    str(ctx.exception), bad, in_list=True
+                )
+
+        # Sibling prefixes without a path boundary are not session paths.
+        spec = self._build(
+            {
+                "model_config": self.model,
+                "other": "/tmp_sessions_other/file.txt",
+                "other_local": f"{self.sessions_root}_other/file.txt",
+            },
+            allowed_root=self.session,
+        )
+        self.assertEqual(spec.config["other"], "/tmp_sessions_other/file.txt")
+        self.assertEqual(
+            spec.config["other_local"], f"{self.sessions_root}_other/file.txt"
+        )
+
+    def test_resource_shipper_rejects_symlinked_session_dir(self):
+        sym_session = os.path.join(self.sessions_root, "session-link-0000003")
+        os.symlink(self.victim, sym_session)
+        with patch("container.spec.SESSION_ROOTS", (self.sessions_root + "/",)):
+            with self.assertRaises(SessionPathConfinementError):
+                self._build(
+                    {
+                        "model_config": os.path.join(sym_session, "secret.txt"),
+                    },
+                    allowed_root=sym_session,
+                )
+            with self.assertRaises(SessionPathConfinementError):
+                self._build(
+                    {
+                        "model_config": "",
+                        "data": os.path.join(sym_session, "secret.txt"),
+                    },
+                    allowed_root=sym_session,
+                )
+
+    def test_resource_shipper_ships_own_session_without_patching_roots(self):
+        prompt = self._write(self.session, "prompts/sys.txt", "hello")
+        model = self._write(
+            self.session,
+            "m_with_prompt.yaml",
+            yaml.safe_dump(
+                {"generator": "claude_code", "system_prompt": prompt}
+            ),
+        )
+        spec = self._build(
+            {
+                "model_config": model,
+                "dup": os.path.join(self.session, "prompts", ".", "sys.txt"),
+            },
+            allowed_root=self.session,
+        )
+        self.assertEqual(len(spec.resource_files), 1)
+        self.assertEqual(os.path.dirname(spec.config["dup"]), CASE_DIR)
+        (model_text,) = spec.model_files.values()
+        self.assertEqual(
+            yaml.safe_load(model_text)["system_prompt"], spec.config["dup"]
+        )
+
+    def test_resource_shipper_ship_yaml_rejects_escaping_paths(self):
+        model = self._write(
+            self.session,
+            "m_escape.yaml",
+            yaml.safe_dump({
+                "generator": "claude_code",
+                "system_prompt": "//tmp_sessions/session-victim-00002/secret",
+            }),
+        )
+        with self.assertRaises(SessionPathConfinementError):
+            self._build({"model_config": model}, allowed_root=self.session)
+
+    def test_resource_shipper_trailing_slash_paths(self):
+        skills = os.path.join(self.session, "skills")
+        os.makedirs(skills)
+        own_file = self._write(self.session, "file.txt", "ok")
+        link_to_dir = os.path.join(self.session, "link_to_dir")
+        os.symlink(skills, link_to_dir)
+        link_to_outside = os.path.join(self.session, "link_to_outside")
+        os.symlink(self.victim_dir, link_to_outside)
+
+        with self.assertRaisesRegex(ValueError, r"\(directory\)") as ctx:
+            self._build(
+                {"model_config": self.model, "d": skills + "/"},
+                allowed_root=self.session,
+            )
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        missing_dir = os.path.join(self.session, "missing") + "/"
+        spec = self._build(
+            {"model_config": self.model, "m": missing_dir},
+            allowed_root=self.session,
+        )
+        self.assertEqual(spec.config["m"], missing_dir)
+        self.assertEqual(spec.resource_files, {})
+
+        for bad in (
+            own_file + "/",
+            link_to_dir + "/",
+            link_to_outside + "/",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SessionPathConfinementError) as ctx:
+                    self._build(
+                        {"model_config": self.model, "b": bad},
+                        allowed_root=self.session,
+                    )
+                self._assert_uniform_confinement_error(
+                    str(ctx.exception), bad, in_list=True
+                )
+
+    def test_resource_shipper_own_session_dir_binary_oversized_and_zero_size(
+        self,
+    ):
+        own_dir = os.path.join(self.session, "skills")
+        os.makedirs(own_dir)
+        with self.assertRaisesRegex(ValueError, r"\(directory\)") as ctx:
+            self._build(
+                {"model_config": self.model, "d": own_dir},
+                allowed_root=self.session,
+            )
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        own_bin = os.path.join(self.session, "blob.bin")
+        with open(own_bin, "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        with self.assertRaisesRegex(ValueError, r"\(binary\)") as ctx:
+            self._build(
+                {"model_config": self.model, "b": own_bin},
+                allowed_root=self.session,
+            )
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        own_big = self._write(
+            self.session, "big.txt", "a" * (MAX_SHIPPED_RESOURCE_BYTES + 1)
+        )
+        with self.assertRaisesRegex(
+            ConfinedFileTooLargeError,
+            rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
+        ) as ctx:
+            self._build(
+                {"model_config": self.model, "g": own_big},
+                allowed_root=self.session,
+            )
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        # Simulate a regular file reporting st_size == 0 (such as procfs) whose
+        # stream exceeds MAX_SHIPPED_RESOURCE_BYTES.
+        real_fstat = os.fstat
+
+        def zero_size_fstat(fd):
+            st = real_fstat(fd)
+            return os.stat_result((
+                st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                st.st_uid, st.st_gid, 0, st.st_atime, st.st_mtime, st.st_ctime,
+            ))
+
+        with patch("util.safepath.os.fstat", side_effect=zero_size_fstat):
+            with self.assertRaisesRegex(
+                ConfinedFileTooLargeError,
+                rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
+            ) as ctx:
+                self._build(
+                    {"model_config": self.model, "z": own_big},
+                    allowed_root=self.session,
+                )
+            self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+    def test_inline_model_configs_rejects_escapes_with_uniform_message(self):
+        sym_existing = os.path.join(self.session, "sym_m.yaml")
+        os.symlink(self.outside_file, sym_existing)
+        sym_missing = os.path.join(self.session, "sym_missing.yaml")
+        os.symlink(os.path.join(self.victim, "missing.yaml"), sym_missing)
+        sym_dir = os.path.join(self.session, "sym_dir.yaml")
+        os.symlink(self.victim_dir, sym_dir)
+        own_dir = os.path.join(self.session, "own_dir")
+        os.makedirs(own_dir)
+        hardlink = os.path.join(self.session, "hard_m.yaml")
+        os.link(self.outside_file, hardlink)
+        fifo = os.path.join(self.session, "fifo_m.yaml")
+        os.mkfifo(fifo)
+
+        bad_paths = [
+            self.victim_file,
+            os.path.join(self.victim, "missing.yaml"),
+            self.victim_big,
+            self.victim_bin,
+            self.outside_file,
+            "/nope/missing.yaml",
+            "relative.yaml",
+            f"{self.session}/../{self.VICTIM_SID}/secret.txt",
+            "/tmp_session_files/model.yaml",
+            self.shared_top,
+            "/tmp_sessions/shared.yaml",
+            "//tmp_sessions/session-victim-00002/model.yaml",
+            f"{self.session}/bad\x00.yaml",
+            f"{self.session}/bad\ud800.yaml",
+            sym_existing,
+            sym_missing,
+            sym_dir,
+            own_dir,
+            hardlink,
+            fifo,
+        ]
+        for key in ("model_config", "simulated_user_model_config"):
+            for bad in bad_paths:
+                cfg = {"model_config": self.model}
+                cfg[key] = bad
+                with self.subTest(key=key, bad=bad):
+                    with self.assertRaises(SessionPathConfinementError) as ctx:
+                        self._build(cfg, allowed_root=self.session)
+                    self._assert_uniform_confinement_error(
+                        str(ctx.exception), bad
+                    )
+
+        # Pod-local scorer model_config is also confined.
+        with self.assertRaises(SessionPathConfinementError):
+            self._build(
+                {
+                    "model_config": self.model,
+                    "scorers": {
+                        "skills_best_practices": {
+                            "model_config": self.outside_file,
+                        },
+                    },
+                },
+                allowed_root=self.session,
+            )
+
+    def test_inline_model_configs_own_session_limits_missing_and_dedup(self):
+        big = self._write(
+            self.session, "big.yaml", "x" * (MAX_SHIPPED_RESOURCE_BYTES + 1)
+        )
+        with self.assertRaisesRegex(
+            ConfinedFileTooLargeError,
+            rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
+        ) as ctx:
+            self._build({"model_config": big}, allowed_root=self.session)
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        real_fstat = os.fstat
+
+        def zero_size_fstat(fd):
+            st = real_fstat(fd)
+            return os.stat_result((
+                st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                st.st_uid, st.st_gid, 0, st.st_atime, st.st_mtime, st.st_ctime,
+            ))
+
+        with patch("util.safepath.os.fstat", side_effect=zero_size_fstat):
+            with self.assertRaisesRegex(
+                ConfinedFileTooLargeError,
+                rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
+            ) as ctx:
+                self._build({"model_config": big}, allowed_root=self.session)
+            self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        binary = os.path.join(self.session, "bin.yaml")
+        with open(binary, "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        with self.assertRaisesRegex(ValueError, r"\(binary\)") as ctx:
+            self._build({"model_config": binary}, allowed_root=self.session)
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        missing_sim = os.path.join(self.session, "missing_sim.yaml")
+        dot_model = os.path.join(self.session, ".", "model.yaml")
+        spec = self._build(
+            {
+                "model_config": self.model,
+                "simulated_user_model_config": missing_sim,
+                "scorers": {
+                    "skills_best_practices": {"model_config": dot_model},
+                },
+            },
+            allowed_root=self.session,
+        )
+        self.assertEqual(len(spec.model_files), 1)
+        self.assertEqual(
+            spec.config["model_config"],
+            spec.config["scorers"]["skills_best_practices"]["model_config"],
+        )
+        self.assertEqual(
+            spec.config["simulated_user_model_config"], missing_sim
+        )
+
+    def test_symlinks_above_session_dir_succeed(self):
+        link_root = os.path.join(self.tmp, "sessions_link")
+        os.symlink(self.sessions_root, link_root)
+        via_link_session = os.path.join(link_root, self.OWNER_SID)
+        via_link_model = os.path.join(via_link_session, "model.yaml")
+        self._write(self.session, "prompts/p.txt", "hi")
+        self._write(self.session, "env_files/env/a.py", "x = 1")
+        via_link_prompt = os.path.join(via_link_session, "prompts/p.txt")
+        canonical_prompt = os.path.join(
+            os.path.realpath(self.session), "prompts/p.txt"
+        )
+
+        spec = self._build(
+            {
+                "model_config": via_link_model,
+                "p1": via_link_prompt,
+                "p2": canonical_prompt,
+            },
+            scenario={
+                "id": "cuj-sym",
+                "starting_prompt": "hi",
+                "env_files": ["env/a.py"],
+            },
+            session_dir=via_link_session,
+            allowed_root=via_link_session,
+        )
+        self.assertEqual(len(spec.model_files), 1)
+        self.assertEqual(len(spec.resource_files), 1)
+        self.assertEqual(spec.config["p1"], spec.config["p2"])
+        self.assertEqual(spec.env_files, {"env/a.py": "x = 1"})
+
+    def test_nonexistent_own_session_fake_home_left_untouched(self):
+        ghost = os.path.join(self.session, "fake_home")
+        spec = self._build(
+            {"model_config": self.model, "home": ghost},
+            allowed_root=self.session,
+        )
+        self.assertEqual(spec.config["home"], ghost)
+        self.assertEqual(spec.resource_files, {})
+
+        uncreated = os.path.join(self.sessions_root, "session-fresh-000004")
+        ghost_uncreated = os.path.join(uncreated, "fake_home")
+        spec2 = self._build(
+            {"model_config": "", "home": ghost_uncreated},
+            allowed_root=uncreated,
+        )
+        self.assertEqual(spec2.config["home"], ghost_uncreated)
+        self.assertEqual(spec2.resource_files, {})
+
+    def test_rewrite_work_dir_skips_scandir_outside_allowed_root(self):
+        sym_dir = os.path.join(self.session, "sym_work")
+        os.symlink(self.victim_dir, sym_dir)
+        for bad_dir in (
+            self.victim_dir,
+            self.outside,
+            sym_dir,
+            f"{self.session}/work\x00dir",
+            self.session,
+        ):
+            with self.subTest(bad_dir=bad_dir):
+                with patch("os.scandir") as mock_scandir:
+                    spec = self._build(
+                        {"model_config": self.model},
+                        scenario={
+                            "id": "cuj_01",
+                            "starting_prompt": "hi",
+                            "resolved_work_dir": bad_dir,
+                        },
+                        allowed_root=self.session,
+                    )
+                mock_scandir.assert_not_called()
+                self.assertEqual(
+                    spec.scenario["resolved_work_dir"],
+                    os.path.join(CONTAINER_WORK_DIR_ROOT, "cuj-01"),
+                )
+
+        # A non-empty real subdirectory inside allowed_root is still probed.
+        own_work = os.path.join(self.session, "work")
+        self._write(own_work, "fixture.txt", "data")
+        with self.assertLogs(level="WARNING") as logs:
+            spec = self._build(
+                {"model_config": self.model},
+                scenario={
+                    "id": "cuj_02",
+                    "starting_prompt": "hi",
+                    "resolved_work_dir": own_work,
+                },
+                allowed_root=self.session,
+            )
+        self.assertIn("is not empty", "\n".join(logs.output))
+        self.assertEqual(
+            spec.scenario["resolved_work_dir"],
+            os.path.join(CONTAINER_WORK_DIR_ROOT, "cuj-02"),
+        )
+
+    def test_collect_env_files_confined_blocks_symlinks_and_limits(self):
+        self._write(self.session, "env_files/env/ok.py", "ok")
+        self._write(
+            self.session,
+            "env_files/big.py",
+            "x" * (MAX_SHIPPED_RESOURCE_BYTES + 1),
+        )
+        os.symlink(
+            self.victim_file,
+            os.path.join(self.session, "env_files/sym_out.py"),
+        )
+        os.symlink(
+            os.path.join(self.session, "env_files/env/ok.py"),
+            os.path.join(self.session, "env_files/sym_in.py"),
+        )
+        os.link(
+            self.outside_file,
+            os.path.join(self.session, "env_files/hard.py"),
+        )
+        os.mkfifo(os.path.join(self.session, "env_files/pipe.py"))
+        scenario = {
+            "id": "cuj-env",
+            "env_files": [
+                "env/ok.py",
+                "sym_out.py",
+                "sym_in.py",
+                "hard.py",
+                "pipe.py",
+                "../model.yaml",
+                "missing.py",
+                "env",
+            ],
+        }
+        collected = _collect_env_files(
+            scenario, self.session, allowed_root=self.session
+        )
+        self.assertEqual(collected, {"env/ok.py": "ok"})
+
+        # Oversized own-session env file raises ConfinedFileTooLargeError.
+        with self.assertRaisesRegex(
+            ConfinedFileTooLargeError,
+            rf"exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes",
+        ):
+            _collect_env_files(
+                {"id": "cuj-env-big", "env_files": ["big.py"]},
+                self.session,
+                allowed_root=self.session,
+            )
+
+        # A symlinked env_files directory itself is blocked even if its target
+        # is another directory inside the same session.
+        alt_dir = os.path.join(self.session, "alt_env")
+        self._write(alt_dir, "a.py", "secret")
+        shutil.rmtree(os.path.join(self.session, "env_files"))
+        os.symlink(alt_dir, os.path.join(self.session, "env_files"))
+        collected_sym_dir = _collect_env_files(
+            {"id": "cuj-env2", "env_files": ["a.py"]},
+            self.session,
+            allowed_root=self.session,
+        )
+        self.assertEqual(collected_sym_dir, {})
+
+        # Own-session non-UTF-8 binary env file still raises UnicodeDecodeError.
+        os.unlink(os.path.join(self.session, "env_files"))
+        os.makedirs(os.path.join(self.session, "env_files"))
+        with open(
+            os.path.join(self.session, "env_files/bin.py"), "wb"
+        ) as f:
+            f.write(b"\xff\xfe\x00")
+        with self.assertRaises(UnicodeDecodeError):
+            _collect_env_files(
+                {"id": "cuj-env3", "env_files": ["bin.py"]},
+                self.session,
+                allowed_root=self.session,
+            )
 
 
 if __name__ == "__main__":
