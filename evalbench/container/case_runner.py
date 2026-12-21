@@ -37,7 +37,12 @@ _PROTO_DIR = os.path.join(_PACKAGE_ROOT, "evalproto")
 if os.path.isdir(_PROTO_DIR) and _PROTO_DIR not in sys.path:
     sys.path.insert(0, _PROTO_DIR)
 
-from container.backend import RESULT_BEGIN, RESULT_END  # noqa: E402
+from container.backend import (  # noqa: E402
+    RESULT_BEGIN,
+    RESULT_CHUNK,
+    RESULT_CHUNK_BYTES,
+    RESULT_END,
+)
 from container.spec import EvalCaseSpec  # noqa: E402
 from util import class_loader  # noqa: E402
 from util import netguard  # noqa: E402
@@ -75,8 +80,22 @@ def _emit(payload: dict) -> None:
     # strings, so writing it as \u003d keeps the JSON valid (json.loads turns
     # it back into `=`) while guaranteeing the payload never contains the
     # `===` every marker needs.
-    body = json.dumps(payload, default=str).replace("=", "\\u003d")
-    sys.stdout.write(f"\n{RESULT_BEGIN}\n{body}\n{RESULT_END}\n")
+    #
+    # Kubernetes merges container stdout and stderr line-by-line into one CRI
+    # log stream, and splits lines over 16 KiB into partial records. Framing
+    # ASCII chunks <= 4 KiB with `RESULT_CHUNK` prevents interleaved stderr
+    # lines or partial-line splits from corrupting the JSON payload.
+    sys.stderr.flush()
+    body = json.dumps(payload, default=str, ensure_ascii=True).replace(
+        "=", "\\u003d"
+    )
+    lines = ["", RESULT_BEGIN]
+    for offset in range(0, len(body), RESULT_CHUNK_BYTES):
+        chunk = body[offset:offset + RESULT_CHUNK_BYTES]
+        lines.append(f"{RESULT_CHUNK}{chunk}")
+    lines.append(RESULT_END)
+    lines.append("")
+    sys.stdout.write("\n".join(lines))
     sys.stdout.flush()
 
 
