@@ -1225,8 +1225,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             # results but no scores, so the summary does not show it. The
             # results of the other cases are stored, and the run still counts
             # as failed, as it does on the command line.
+            #
+            # An orchestrator can ask for the same for its own runs with
+            # `fails_rpc_when_incomplete`: MCP readability stores the endpoints
+            # that it could check and fails the run for those it could not.
+            # The comparison is by identity, so that a mock orchestrator in a
+            # test does not read as one that asked.
             incomplete_reason = getattr(evaluator, "incomplete_reason", None)
-            if containerized and incomplete_reason:
+            fails_when_incomplete = containerized or getattr(
+                evaluator, "fails_rpc_when_incomplete", False) is True
+            if fails_when_incomplete and incomplete_reason:
                 logging.error(
                     f"Eval: job {job_id} is incomplete. {incomplete_reason}")
                 context.set_code(grpc.StatusCode.INTERNAL)
