@@ -19,6 +19,7 @@ from reporting.report import Reporter, STORETYPE
 from reporting.runstats import _SUITE_COLUMNS
 import requests
 from util.gcp import get_gcp_project
+from util.redaction import redact_value
 
 try:
     import google.colab  # type: ignore
@@ -286,7 +287,7 @@ def _dataframe_to_json_rows(
             )
             if coerced is not None:
                 row[target_col] = coerced
-        rows.append(row)
+        rows.append(redact_value(row))
     return rows
 
 

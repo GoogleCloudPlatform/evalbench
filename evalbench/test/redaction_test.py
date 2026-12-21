@@ -1,0 +1,856 @@
+"""Tests for write-time secret redaction across formats and reporters."""
+
+import base64
+import copy
+import datetime
+import json
+import os
+import queue
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.x509.oid import NameOID
+from evalproto import eval_agent_pb2
+from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
+from google.cloud import bigquery
+import numpy as np
+import pandas as pd
+from reporting.bqstore import BigQueryReporter, _dataframe_to_json_rows
+from reporting.csv import CsvReporter
+from reporting.remote_reporter import RemoteReporter
+from reporting.report import STORETYPE
+from util.redaction import (
+    REDACTED_PRIVATE_KEY,
+    REDACTED_TOKEN,
+    redact_dataframe,
+    redact_text,
+    redact_value,
+)
+
+
+def _generate_test_keys():
+    """Generates fresh ephemeral keys and certificates for redaction tests."""
+    rsa_2048 = rsa.generate_private_key(65537, 2048)
+    rsa_4096 = rsa.generate_private_key(65537, 4096)
+    ec_p256 = ec.generate_private_key(ec.SECP256R1())
+    ec_p384 = ec.generate_private_key(ec.SECP384R1())
+    ed_key = ed25519.Ed25519PrivateKey.generate()
+
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test.local")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(rsa_2048.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .sign(rsa_2048, hashes.SHA256())
+    )
+
+    return {
+        "rsa_2048_pkcs8": rsa_2048.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "rsa_2048_pkcs1": rsa_2048.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "rsa_2048_der": rsa_2048.private_bytes(
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+        "rsa_2048_pub": rsa_2048.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii"),
+        "rsa_4096_pkcs8": rsa_4096.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "rsa_4096_pkcs1": rsa_4096.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "ec_p256_pkcs8": ec_p256.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "ec_p256_pub": ec_p256.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii"),
+        "ec_p384_pkcs8": ec_p384.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "ed25519_pkcs8": ed_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "ed25519_der": ed_key.private_bytes(
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+        "ed25519_openssh": ed_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "ed25519_pub": ed_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii"),
+        "x509_cert": cert.public_bytes(serialization.Encoding.PEM).decode(
+            "ascii"
+        ),
+        "x509_cert_der": cert.public_bytes(serialization.Encoding.DER),
+    }
+
+
+_YA29 = "ya" + "29."
+
+
+def _wrap_lines(data: str, width: int) -> str:
+    return "\n".join(data[i:i + width] for i in range(0, len(data), width))
+
+
+class RedactTextPrivateKeyTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = _generate_test_keys()
+
+    def test_redacts_plain_pem_private_key_blocks(self):
+        encrypted_pem = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "Proc-Type: 4,ENCRYPTED\n"
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n"
+            "MIIEowIBAAKCAQEA0123456789abcdef0123456789abcdef\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        pgp_pem = (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+            "Version: GnuPG v2\n\n"
+            "lQOYBGTestBase64BodyLine0123456789abcdef+/==\n"
+            "-----END PGP PRIVATE KEY BLOCK-----"
+        )
+        for name, pem in (
+            ("rsa_2048_pkcs8", self.keys["rsa_2048_pkcs8"]),
+            ("rsa_2048_pkcs1", self.keys["rsa_2048_pkcs1"]),
+            ("rsa_4096_pkcs8", self.keys["rsa_4096_pkcs8"]),
+            ("ec_p256_pkcs8", self.keys["ec_p256_pkcs8"]),
+            ("ed25519_pkcs8", self.keys["ed25519_pkcs8"]),
+            ("ed25519_openssh", self.keys["ed25519_openssh"]),
+            ("encrypted_pem", encrypted_pem),
+            ("pgp_pem", pgp_pem),
+        ):
+            with self.subTest(name=name):
+                text = f"prefix\n{pem}suffix"
+                redacted = redact_text(text)
+                self.assertIn(REDACTED_PRIVATE_KEY, redacted)
+                self.assertNotIn("PRIVATE KEY", redacted)
+                self.assertTrue(redacted.startswith("prefix\n"))
+                self.assertTrue(redacted.endswith("suffix"))
+                self.assertEqual(redact_text(redacted), redacted)
+
+    def test_redacts_escaped_and_truncated_pem_private_keys(self):
+        pem = self.keys["rsa_2048_pkcs8"]
+        body_line = pem.splitlines()[1]
+
+        # Single-escaped and double-escaped newlines in raw text.
+        single_escaped = pem.replace("\n", r"\n")
+        double_escaped = pem.replace("\n", r"\\n")
+        for label, sample in (
+            ("single_escaped", f"key={single_escaped} end"),
+            ("double_escaped", f"key={double_escaped} end"),
+        ):
+            with self.subTest(label=label):
+                redacted = redact_text(sample)
+                self.assertNotIn("PRIVATE KEY", redacted)
+                self.assertNotIn(body_line[:24], redacted)
+                self.assertIn(REDACTED_PRIVATE_KEY, redacted)
+                self.assertTrue(redacted.endswith(" end"))
+
+        # Truncated PEM without END marker (short body, multi-line, escaped).
+        truncated_cases = [
+            f"-----BEGIN PRIVATE KEY-----\n{body_line[:12]}",
+            f"-----BEGIN PRIVATE KEY-----\n{body_line[:34]}",
+            f"-----BEGIN PRIVATE KEY-----\\n{body_line}\\n{body_line[:20]}",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "Check -----BEGIN PRIVATE KEY----- in the file",
+        ]
+        for sample in truncated_cases:
+            with self.subTest(sample=sample[:40]):
+                redacted = redact_text(sample)
+                self.assertNotIn("PRIVATE KEY", redacted)
+                self.assertNotIn(body_line[:12], redacted)
+                self.assertIn(REDACTED_PRIVATE_KEY, redacted)
+
+        # Prose around a header-only mention must stay intact.
+        self.assertEqual(
+            redact_text("Check -----BEGIN PRIVATE KEY----- in the file"),
+            f"Check {REDACTED_PRIVATE_KEY} in the file",
+        )
+        # A truncated key earlier in text must not swallow unrelated content
+        # before a later complete key.
+        two_keys = (
+            f"first: -----BEGIN PRIVATE KEY-----\n{body_line[:32]}\n"
+            "keep this middle text\n"
+            f"second: {pem}"
+        )
+        redacted_two = redact_text(two_keys)
+        self.assertIn("keep this middle text", redacted_two)
+        self.assertEqual(redacted_two.count(REDACTED_PRIVATE_KEY), 2)
+
+    def test_redacts_headerless_asn1_private_key_prefixes(self):
+        samples = {
+            "rsa_2048_pkcs8_full": "".join(
+                self.keys["rsa_2048_pkcs8"].splitlines()[1:-1]
+            ),
+            "rsa_2048_pkcs8_16char": self.keys["rsa_2048_pkcs8"].splitlines()[1][:16],
+            "rsa_2048_pkcs8_34char": self.keys["rsa_2048_pkcs8"].splitlines()[1][:34],
+            "rsa_4096_pkcs8": self.keys["rsa_4096_pkcs8"].splitlines()[1],
+            "rsa_2048_pkcs1": self.keys["rsa_2048_pkcs1"].splitlines()[1],
+            "rsa_4096_pkcs1": self.keys["rsa_4096_pkcs1"].splitlines()[1],
+            "ec_p256_pkcs8": self.keys["ec_p256_pkcs8"].splitlines()[1],
+            "ec_p384_pkcs8": self.keys["ec_p384_pkcs8"].splitlines()[1],
+            "ed25519_pkcs8": self.keys["ed25519_pkcs8"].splitlines()[1],
+            "openssh_body": self.keys["ed25519_openssh"].splitlines()[1],
+        }
+        for name, body in samples.items():
+            with self.subTest(name=name):
+                redacted = redact_text(f"leaked={body} ok")
+                self.assertEqual(redacted, f"leaked={REDACTED_PRIVATE_KEY} ok")
+
+    def test_redacts_json_private_key_values_and_keeps_valid_json(self):
+        sa_json = {
+            "type": "service_account",
+            "project_id": "demo-project",
+            "private_key_id": "abc123def456",
+            "private_key": self.keys["rsa_2048_pkcs8"],
+            "client_email": "sa@demo-project.iam.gserviceaccount.com",
+        }
+        # Nested JSON inside conversation_history (valid JSON at every level).
+        nested_history = json.dumps([
+            {
+                "user": "Inspect creds",
+                "agent": json.dumps({
+                    "tool_output": json.dumps(sa_json),
+                    "note": "done",
+                }),
+            }
+        ], indent=2)
+        redacted_history = redact_text(nested_history)
+        parsed = json.loads(redacted_history)
+        inner = json.loads(parsed[0]["agent"])
+        sa_redacted = json.loads(inner["tool_output"])
+        self.assertEqual(sa_redacted["private_key"], REDACTED_PRIVATE_KEY)
+        self.assertEqual(sa_redacted["private_key_id"], "abc123def456")
+        self.assertEqual(sa_redacted["project_id"], "demo-project")
+        self.assertNotIn("PRIVATE KEY", redacted_history)
+
+        # Non-PEM private_key string value is redacted; empty, reference,
+        # already-redacted, and schema dict values are preserved.
+        edge_json = json.dumps({
+            "private_key": "raw-non-pem-secret-material",
+            "nested": {
+                "empty": {"private_key": ""},
+                "ref": {"private_key": "projects/p/secrets/s/versions/1"},
+                "already": {"private_key": REDACTED_PRIVATE_KEY},
+                "schema": {
+                    "private_key": {
+                        "type": "string",
+                        "description": "PEM key field",
+                    }
+                },
+            },
+        })
+        edge_parsed = json.loads(redact_text(edge_json))
+        self.assertEqual(edge_parsed["private_key"], REDACTED_PRIVATE_KEY)
+        self.assertEqual(edge_parsed["nested"]["empty"]["private_key"], "")
+        self.assertEqual(
+            edge_parsed["nested"]["ref"]["private_key"],
+            "projects/p/secrets/s/versions/1",
+        )
+        self.assertEqual(
+            edge_parsed["nested"]["already"]["private_key"],
+            REDACTED_PRIVATE_KEY,
+        )
+        self.assertEqual(
+            edge_parsed["nested"]["schema"]["private_key"]["type"], "string"
+        )
+
+        # Raw / unparseable truncated JSON at depth 0 and depth 1.
+        raw_depth0 = (
+            'prefix {"private_key": "raw-secret\\npart2", "other": "ok"'
+        )
+        self.assertEqual(
+            redact_text(raw_depth0),
+            f'prefix {{"private_key": "{REDACTED_PRIVATE_KEY}", "other": "ok"',
+        )
+        raw_depth1 = (
+            r'{\"private_key\": \"raw-secret\\npart2\", \"other\": \"ok\"'
+        )
+        self.assertEqual(
+            redact_text(raw_depth1),
+            rf'{{\"private_key\": \"{REDACTED_PRIVATE_KEY}\", \"other\": \"ok\"',
+        )
+
+    def test_redacts_base64_private_keys_across_all_alignment_offsets(self):
+        pem_bytes = self.keys["rsa_2048_pkcs8"].encode("ascii")
+        sa_bytes = json.dumps({
+            "type": "service_account",
+            "private_key": self.keys["rsa_2048_pkcs8"],
+        }).encode("ascii")
+        trunc_header_bytes = (
+            self.keys["rsa_2048_pkcs8"].splitlines()[1][:16].encode("ascii")
+        )
+
+        for label, payload in (
+            ("pem", pem_bytes),
+            ("service_account_json", sa_bytes),
+            ("truncated_pkcs8_header", trunc_header_bytes),
+            ("ec_pem", self.keys["ec_p256_pkcs8"].encode("ascii")),
+            ("openssh_pem", self.keys["ed25519_openssh"].encode("ascii")),
+        ):
+            for offset in (0, 1, 2):
+                prefix = b"A" * offset
+                for urlsafe in (False, True):
+                    encoder = (
+                        base64.urlsafe_b64encode
+                        if urlsafe
+                        else base64.b64encode
+                    )
+                    encoded = encoder(prefix + payload).decode("ascii")
+                    with self.subTest(
+                        label=label, offset=offset, urlsafe=urlsafe
+                    ):
+                        # Assignment form must preserve KEY_B64= prefix.
+                        text = f"KEY_B64={encoded} trailing"
+                        redacted = redact_text(text)
+                        self.assertEqual(
+                            redacted, f"KEY_B64={REDACTED_PRIVATE_KEY} trailing"
+                        )
+
+        # Wrapped 76-char base64 lines (e.g. `base64 key.json` CLI output) and
+        # 64-char wrapped base64 starting after an assignment delimiter.
+        wrapped = _wrap_lines(base64.b64encode(sa_bytes).decode("ascii"), 76)
+        wrapped_text = f"Output:\n{wrapped}\nDone"
+        self.assertEqual(
+            redact_text(wrapped_text),
+            f"Output:\n{REDACTED_PRIVATE_KEY}\nDone",
+        )
+        wrapped_64 = _wrap_lines(
+            base64.b64encode(b"A" * 50 + pem_bytes).decode("ascii"), 64
+        )
+        self.assertEqual(
+            redact_text(f"KEY_B64={wrapped_64}\nDone"),
+            f"KEY_B64={REDACTED_PRIVATE_KEY}\nDone",
+        )
+
+    def test_redacts_hex_encoded_private_keys(self):
+        pem_hex = self.keys["rsa_2048_pkcs8"].encode("ascii").hex()
+        pkcs8_line_hex = (
+            self.keys["rsa_2048_pkcs8"].splitlines()[1][:34]
+            .encode("ascii")
+            .hex()
+        )
+        der_rsa_hex = self.keys["rsa_2048_der"].hex()
+        der_ed_hex = self.keys["ed25519_der"].hex()
+        openssh_hex = (b"openssh-key-v1\x00" + b"\x00" * 32).hex()
+
+        for name, hex_blob in (
+            ("pem_lower", pem_hex),
+            ("pem_upper", pem_hex.upper()),
+            ("pkcs8_ascii_hex", pkcs8_line_hex),
+            ("der_rsa_hex", der_rsa_hex),
+            ("der_ed25519_hex", der_ed_hex),
+            ("openssh_hex", openssh_hex),
+        ):
+            with self.subTest(name=name):
+                redacted = redact_text(f"hex={hex_blob}; end")
+                self.assertEqual(
+                    redacted, f"hex={REDACTED_PRIVATE_KEY}; end"
+                )
+
+        # Wrapped 60-char hex lines (`xxd -p`), preserving adjacent prose.
+        wrapped_hex = _wrap_lines(pem_hex, 60)
+        self.assertEqual(
+            redact_text(f"Dump:\n{wrapped_hex}\ndone"),
+            f"Dump:\n{REDACTED_PRIVATE_KEY}\ndone",
+        )
+
+    def test_redacts_oauth_bearer_jwt_and_provider_tokens(self):
+        jwt = (
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
+        cases = [
+            (
+                "ya29_with_period",
+                f"Token is {_YA29}a0AfH6SMB_example.token-12345.",
+                f"Token is {REDACTED_TOKEN}.",
+            ),
+            (
+                "jwt",
+                f"id_token={jwt}",
+                f"id_token={REDACTED_TOKEN}",
+            ),
+            (
+                "auth_bearer_header",
+                "Authorization: Bearer custom-opaque-bearer-token-98765",
+                f"Authorization: Bearer {REDACTED_TOKEN}",
+            ),
+            (
+                "auth_bearer_json",
+                '{"Authorization": "Bearer secret-token-value-1234"}',
+                f'{{"Authorization": "Bearer {REDACTED_TOKEN}"}}',
+            ),
+            (
+                "google_api_key",
+                "key=AIza" + "A" * 34 + "-",
+                f"key={REDACTED_TOKEN}",
+            ),
+            (
+                "oauth_refresh",
+                "refresh=1//0gABCDEF0123456789_abcdef-1234",
+                f"refresh={REDACTED_TOKEN}",
+            ),
+            (
+                "github_pat",
+                "ghp_" + "a1B2c3D4e5" * 3,
+                REDACTED_TOKEN,
+            ),
+            (
+                "github_fine_grained",
+                "github_pat_" + "a1B2c3D4e5_" * 3,
+                REDACTED_TOKEN,
+            ),
+            (
+                "aws_access_key",
+                "AKIAIOSFODNN7EXAMPLE",
+                REDACTED_TOKEN,
+            ),
+            (
+                "anthropic_key",
+                "sk-ant-api03-" + "aB12_" * 6,
+                REDACTED_TOKEN,
+            ),
+            (
+                "openai_proj_key",
+                "sk-proj-" + "aB12-" * 5 + "aB12",
+                REDACTED_TOKEN,
+            ),
+            (
+                "openai_legacy_key",
+                "sk-" + "aB12cD34eF56gH78iJ90kL",
+                REDACTED_TOKEN,
+            ),
+            (
+                "slack_bot_token",
+                "xoxb-1234567890-1234567890-abcdefghij",
+                REDACTED_TOKEN,
+            ),
+        ]
+        for name, raw, expected in cases:
+            with self.subTest(name=name):
+                redacted = redact_text(raw)
+                self.assertEqual(redacted, expected)
+                self.assertEqual(redact_text(redacted), expected)
+
+        # Benign strings that must NOT be redacted.
+        benign_cases = [
+            f"OAuth tokens start with {_YA29} and JWTs use three segments.",
+            f"Short example prefix {_YA29}foo should stay intact.",
+            "Bearer authentication sends an Authorization header.",
+            "Authorization: Bearer <TOKEN>",
+            "Authorization: Bearer $ACCESS_TOKEN",
+            "scenario_id=sk-this-is-a-normal-slug-identifier",
+            '{"ok": 1, "latency_ms": 42}',
+            "SELECT * FROM my_project.evalbench.results WHERE id = '123'",
+        ]
+        for benign in benign_cases:
+            with self.subTest(benign=benign):
+                self.assertEqual(redact_text(benign), benign)
+
+    def test_leaves_public_certificates_and_public_keys_untouched(self):
+        cert_pem = self.keys["x509_cert"]
+        cert_der_hex = self.keys["x509_cert_der"].hex()
+        pub_pems = (
+            ("x509_cert", cert_pem),
+            ("rsa_2048_pub", self.keys["rsa_2048_pub"]),
+            ("ec_p256_pub", self.keys["ec_p256_pub"]),
+            ("ed25519_pub", self.keys["ed25519_pub"]),
+        )
+        for name, pem in pub_pems:
+            with self.subTest(name=name, fmt="plain"):
+                self.assertEqual(redact_text(pem), pem)
+            with self.subTest(name=name, fmt="json"):
+                payload = json.dumps({"certificate": pem})
+                self.assertEqual(redact_text(payload), payload)
+            for offset in (0, 1, 2):
+                b64 = base64.b64encode(
+                    b"X" * offset + pem.encode("ascii")
+                ).decode("ascii")
+                with self.subTest(name=name, fmt=f"b64_off_{offset}"):
+                    self.assertEqual(redact_text(b64), b64)
+            pem_hex = pem.encode("ascii").hex()
+            with self.subTest(name=name, fmt="hex"):
+                self.assertEqual(redact_text(pem_hex), pem_hex)
+
+        self.assertEqual(redact_text(cert_der_hex), cert_der_hex)
+
+        # Mixed payload: private key redacted while sibling certificate stays.
+        mixed = json.dumps({
+            "certificate": cert_pem,
+            "private_key": self.keys["rsa_2048_pkcs8"],
+        })
+        parsed = json.loads(redact_text(mixed))
+        self.assertEqual(parsed["certificate"], cert_pem)
+        self.assertEqual(parsed["private_key"], REDACTED_PRIVATE_KEY)
+
+    def test_preserves_valid_ndjson_and_handles_unicode_escapes(self):
+        pem = self.keys["rsa_2048_pkcs8"]
+        ndjson = "\n".join([
+            json.dumps({"type": "tool_result", "output": pem}),
+            json.dumps({"type": "token", "value": f"{_YA29}a0AfH6SMB_ndjson1234"}),
+            json.dumps({"type": "result", "response": "ok"}),
+        ])
+        redacted = redact_text(ndjson)
+        lines = redacted.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(
+            json.loads(lines[0])["output"].strip(), REDACTED_PRIVATE_KEY
+        )
+        self.assertEqual(json.loads(lines[1])["value"], REDACTED_TOKEN)
+        self.assertEqual(json.loads(lines[2])["response"], "ok")
+
+        # JSON unicode-escaped hyphens (\u002d) hiding BEGIN PRIVATE KEY.
+        unicode_hidden = (
+            '{"log": "\\u002d\\u002d\\u002d\\u002d\\u002dBEGIN PRIVATE KEY'
+            '\\u002d\\u002d\\u002d\\u002d\\u002d\\n'
+            + pem.splitlines()[1]
+            + '"}'
+        )
+        parsed = json.loads(redact_text(unicode_hidden))
+        self.assertEqual(parsed["log"], REDACTED_PRIVATE_KEY)
+
+        # Deeply nested JSON (> _MAX_JSON_DEPTH) must not hit RecursionError
+        # and must still redact secrets via fallback.
+        deep_token = f"{_YA29}a0AfH6SMB_deep_secret_token"
+        deep = deep_token
+        for _ in range(12):
+            deep = json.dumps({"inner": deep})
+        redacted_deep = redact_text(deep)
+        self.assertNotIn(deep_token, redacted_deep)
+        self.assertIn(REDACTED_TOKEN, redacted_deep)
+        # Outermost JSON remains valid.
+        self.assertIsInstance(json.loads(redacted_deep), dict)
+
+    def test_large_payload_performance_is_linear(self):
+        # 2 MiB clean JSON payload and 2 MiB base64 payload without private key.
+        big_clean = json.dumps([{"turn": i, "text": "a" * 2048} for i in range(1000)])
+        big_b64 = "A" * (2 * 1024 * 1024)
+        start = time.monotonic()
+        self.assertEqual(redact_text(big_clean), big_clean)
+        self.assertEqual(redact_text(big_b64), big_b64)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0)
+
+    def test_redact_dataframe_preserves_dtypes_and_does_not_mutate_input(self):
+        pem = self.keys["rsa_2048_pkcs8"]
+        df = pd.DataFrame({
+            "str_col": pd.Series([pem, pd.NA, "clean"], dtype="string"),
+            "obj_col": pd.Series(
+                [{"private_key": pem}, None, np.nan], dtype="object"
+            ),
+            "int_col": pd.Series([1, pd.NA, 3], dtype="Int64"),
+            "flt_col": pd.Series([1.5, np.nan, 2.5], dtype="float64"),
+            "bool_col": pd.Series([True, pd.NA, False], dtype="boolean"),
+            "dt_col": pd.Series([
+                datetime.datetime(2026, 1, 1),
+                pd.NaT,
+                datetime.datetime(2026, 1, 2),
+            ]),
+        })
+        original_snapshot = df.copy(deep=True)
+
+        redacted = redact_dataframe(df)
+
+        self.assertEqual(
+            redacted["str_col"].iloc[0].strip(), REDACTED_PRIVATE_KEY
+        )
+        self.assertTrue(pd.isna(redacted["str_col"].iloc[1]))
+        self.assertEqual(redacted["str_col"].iloc[2], "clean")
+        self.assertEqual(
+            redacted["obj_col"].iloc[0], {"private_key": REDACTED_PRIVATE_KEY}
+        )
+        self.assertEqual(redacted.dtypes.to_dict(), df.dtypes.to_dict())
+        # Input DataFrame must remain unmutated.
+        self.assertEqual(df["str_col"].iloc[0], original_snapshot["str_col"].iloc[0])
+        self.assertEqual(df["obj_col"].iloc[0]["private_key"], pem)
+
+
+class ReporterWriteTimeRedactionTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = _generate_test_keys()
+
+    def setUp(self):
+        self.run_time = datetime.datetime(2026, 12, 18, 8, 30, 0)
+
+    @patch("reporting.bqstore.bigquery.Client")
+    def test_bigquery_reporter_redacts_before_streaming_and_truncation(
+        self, mock_client_cls
+    ):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        schema = [
+            bigquery.SchemaField("job_id", "STRING"),
+            bigquery.SchemaField("conversation_history", "STRING"),
+            bigquery.SchemaField("stdout", "STRING"),
+            bigquery.SchemaField("stderr", "STRING"),
+            bigquery.SchemaField("tags", "STRING", mode="REPEATED"),
+            bigquery.SchemaField(
+                "meta",
+                "RECORD",
+                fields=[
+                    bigquery.SchemaField("private_key", "STRING"),
+                    bigquery.SchemaField("note", "STRING"),
+                ],
+            ),
+        ]
+        mock_client.get_table.return_value = bigquery.Table(
+            "test-project.evalbench.results", schema=schema
+        )
+        mock_client.insert_rows_json.return_value = []
+
+        pem = self.keys["rsa_2048_pkcs8"]
+        cert = self.keys["x509_cert"]
+        sa_b64 = base64.b64encode(
+            b"X" + json.dumps({"private_key": pem}).encode("ascii")
+        ).decode("ascii")
+        history = json.dumps([
+            {"user": "run", "agent": json.dumps({"private_key": pem, "cert": cert})}
+        ])
+        stdout = json.dumps({
+            "token": f"{_YA29}a0AfH6SMB_bq_secret_token",
+            "b64": sa_b64,
+        })
+
+        df = pd.DataFrame([{
+            "job_id": "job-redact",
+            "conversation_history": history,
+            "stdout": stdout,
+            "stderr": f"Authorization: Bearer super-secret-bearer-token\n{pem}",
+            "tags": ["clean", "ghp_" + "A1b2C3d4E5" * 3],
+            "meta": {"private_key": "raw-record-key", "note": "ok"},
+        }])
+
+        reporter = BigQueryReporter(
+            {"gcp_project_id": "test-project", "dataset_id": "evalbench"},
+            job_id="job-redact",
+            run_time=self.run_time,
+        )
+        reporter.store(df, STORETYPE.EVALS)
+
+        mock_client.insert_rows_json.assert_called_once()
+        sent_row = mock_client.insert_rows_json.call_args.args[1][0]
+
+        parsed_history = json.loads(sent_row["conversation_history"])
+        parsed_agent = json.loads(parsed_history[0]["agent"])
+        self.assertEqual(parsed_agent["private_key"], REDACTED_PRIVATE_KEY)
+        self.assertEqual(parsed_agent["cert"], cert)
+
+        parsed_stdout = json.loads(sent_row["stdout"])
+        self.assertEqual(parsed_stdout["token"], REDACTED_TOKEN)
+        self.assertEqual(parsed_stdout["b64"], REDACTED_PRIVATE_KEY)
+
+        self.assertNotIn("super-secret-bearer-token", sent_row["stderr"])
+        self.assertNotIn("PRIVATE KEY", sent_row["stderr"])
+        self.assertEqual(sent_row["tags"], ["clean", REDACTED_TOKEN])
+        self.assertEqual(
+            sent_row["meta"],
+            {"private_key": REDACTED_PRIVATE_KEY, "note": "ok"},
+        )
+
+        # Redaction also runs in _dataframe_to_json_rows directly and before
+        # oversized-row truncation so truncation cannot split a secret header.
+        direct_rows = _dataframe_to_json_rows(df, schema, STORETYPE.EVALS)
+        self.assertNotIn("PRIVATE KEY", direct_rows[0]["conversation_history"])
+
+        oversized_df = pd.DataFrame([{
+            "job_id": "job-trunc",
+            "conversation_history": ("x" * 200) + pem,
+            "stdout": "ok",
+            "stderr": "",
+            "tags": [],
+            "meta": {"private_key": "", "note": "ok"},
+        }])
+        mock_client.insert_rows_json.reset_mock()
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 320):
+            reporter.store(oversized_df, STORETYPE.EVALS)
+        trunc_row = mock_client.insert_rows_json.call_args.args[1][0]
+        self.assertNotIn("PRIVATE KEY", trunc_row["conversation_history"])
+        self.assertNotIn(
+            pem.splitlines()[1][:16], trunc_row["conversation_history"]
+        )
+
+        # Also verify SCORES and run_stats paths redact free-text fields.
+        scores_schema = [
+            bigquery.SchemaField("id", "STRING"),
+            bigquery.SchemaField("comparison_logs", "STRING"),
+        ]
+        mock_client.get_table.return_value = bigquery.Table(
+            "test-project.evalbench.scores", schema=scores_schema
+        )
+        mock_client.insert_rows_json.reset_mock()
+        score_token = f"{_YA29}a0AfH6SMB_score_token"
+        reporter.store(
+            pd.DataFrame([{
+                "id": "s1",
+                "comparison_logs": f"Judge saw {score_token}\n{pem}",
+            }]),
+            STORETYPE.SCORES,
+        )
+        score_row = mock_client.insert_rows_json.call_args.args[1][0]
+        self.assertNotIn(score_token, score_row["comparison_logs"])
+        self.assertNotIn("PRIVATE KEY", score_row["comparison_logs"])
+
+        run_stats_schema = [
+            bigquery.SchemaField("scenario_id", "STRING"),
+            bigquery.SchemaField("status", "STRING"),
+        ]
+        mock_client.get_table.return_value = bigquery.Table(
+            "test-project.evalbench.run_stats", schema=run_stats_schema
+        )
+        mock_client.insert_rows_json.reset_mock()
+        reporter.store_run_stats(
+            pd.DataFrame([{"scenario_id": "s1", "status": f"{_YA29}a0AfH6SMB_rs_tok"}])
+        )
+        rs_row = mock_client.insert_rows_json.call_args.args[1][0]
+        self.assertEqual(rs_row["status"], REDACTED_TOKEN)
+
+    def test_csv_reporter_redacts_evals_and_run_stats(self):
+        pem = self.keys["rsa_2048_pkcs8"]
+        cert = self.keys["x509_cert"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reporter = CsvReporter(
+                {"output_directory": tmpdir},
+                job_id="job-csv",
+                run_time=self.run_time,
+            )
+            evals_df = pd.DataFrame([{
+                "eval_id": "s1",
+                "conversation_history": json.dumps([
+                    {"user": "u", "agent": pem},
+                    {"user": "cert", "agent": cert},
+                ]),
+                "stdout": f"Token {_YA29}a0AfH6SMB_csv_secret_token",
+            }])
+            original = copy.deepcopy(evals_df.to_dict(orient="records"))
+            reporter.store(evals_df, STORETYPE.EVALS)
+
+            # Input DataFrame is not mutated.
+            self.assertEqual(evals_df.to_dict(orient="records"), original)
+
+            written = pd.read_csv(
+                os.path.join(tmpdir, "job-csv", "evals.csv"), dtype=str
+            )
+            parsed_history = json.loads(written["conversation_history"].iloc[0])
+            self.assertEqual(
+                parsed_history[0]["agent"].strip(), REDACTED_PRIVATE_KEY
+            )
+            self.assertEqual(parsed_history[1]["agent"], cert)
+            self.assertEqual(
+                written["stdout"].iloc[0], f"Token {REDACTED_TOKEN}"
+            )
+
+            run_stats_df = pd.DataFrame([{
+                "scenario_id": "s1",
+                "status": f"{_YA29}a0AfH6SMB_run_stats_secret",
+            }])
+            reporter.store_run_stats(run_stats_df)
+            written_stats = pd.read_csv(
+                os.path.join(tmpdir, "job-csv", "run_stats.csv"), dtype=str
+            )
+            self.assertEqual(written_stats["status"].iloc[0], REDACTED_TOKEN)
+
+    def test_remote_reporter_redacts_before_stream_serialization(self):
+        pem = self.keys["rsa_2048_pkcs8"]
+        session_id = "remote-redaction-session"
+        inboxes: dict = {}
+        out_queue: queue.Queue = queue.Queue()
+        AGENT_GRPC_PROXY_QUEUES[session_id] = (inboxes, out_queue)
+        self.addCleanup(AGENT_GRPC_PROXY_QUEUES.pop, session_id, None)
+
+        captured_json = {}
+
+        def responder():
+            msg = out_queue.get(timeout=2.0)
+            captured_json["results"] = msg.reporting_request.context.results_json
+            reply = eval_agent_pb2.AgentStreamMessage(
+                session_id=session_id,
+                correlation_id=msg.correlation_id,
+                reporting_response=eval_agent_pb2.ReportingResponse(
+                    result=eval_agent_pb2.ReporterResult(
+                        reporter_name="bigquery",
+                        success=True,
+                        result_json="{}",
+                    )
+                ),
+            )
+            inboxes[msg.correlation_id].put(reply)
+
+        thread = threading.Thread(target=responder)
+        thread.start()
+
+        reporter = RemoteReporter(
+            "bigquery",
+            {"timeout_seconds": 5.0},
+            job_id="job-remote",
+            run_time=self.run_time,
+            session_id=session_id,
+        )
+        df = pd.DataFrame([{
+            "eval_id": "s1",
+            "conversation_history": json.dumps([{"user": "u", "agent": pem}]),
+            "stdout": "Authorization: Bearer remote-secret-bearer-token",
+        }])
+        reporter.store(df, STORETYPE.EVALS)
+        thread.join(timeout=3.0)
+
+        rows = json.loads(captured_json["results"])
+        parsed_history = json.loads(rows[0]["conversation_history"])
+        self.assertEqual(
+            parsed_history[0]["agent"].strip(), REDACTED_PRIVATE_KEY
+        )
+        self.assertEqual(
+            rows[0]["stdout"], f"Authorization: Bearer {REDACTED_TOKEN}"
+        )
+        # Input DataFrame is not mutated.
+        self.assertIn("PRIVATE KEY", df["conversation_history"].iloc[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
