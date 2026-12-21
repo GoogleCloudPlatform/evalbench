@@ -3,9 +3,8 @@
 `case_runner.py` is what the eval-case container actually executes, so these
 run the real script as a subprocess: they cover the sentinel discipline (result
 on stdout, logs on stderr) that the orchestrator depends on to get results back
-out of pod logs. The `noop_agent` generator stands in for Claude Code so the
-whole path -- spec load, AgentEvaluator, scoring, payload emit -- runs without
-launching a CLI or calling a model.
+out of pod logs. Tests use `noop_agent` or a local CLI stub so they never
+call a live model.
 """
 
 import contextlib
@@ -17,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -114,11 +114,13 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         )
         env["EVALBENCH_CASE_ID"] = "test-case"
         env["EVALBENCH_WORKER_POOL"] = "pool-a"
+        env["HOME"] = self.tmp
+        env["PATH"] = self.tmp + os.pathsep + env["PATH"]
         return subprocess.run(
             [sys.executable, _CASE_RUNNER, f"--case_dir={case_dir}"],
             capture_output=True,
             text=True,
-            cwd=_REPO_ROOT,
+            cwd=self.tmp,
             env=env,
             timeout=300,
         )
@@ -151,6 +153,53 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         # Server-side scorers (`turn_count`, `agent_steps`) stay off the pod.
         self.assertEqual(payload["scoring_results"], [])
         self.assertIn("agent_version", payload)
+
+    def test_gemini_cli_resumes_in_the_case_sandbox(self):
+        version = "@google/gemini-cli@0.73.0"
+        model = self._write_yaml("gemini.yaml", {
+            "generator": "gemini_cli",
+            "gemini_cli_version": version,
+            "env": {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "Hello", "max_turns": 2},
+            config=dict(self.config, orchestrator="geminicli", model_config=model),
+        )
+        # Only stub npm. The real generator creates the sandbox, parses the
+        # stream and passes the first turn's session ID to the second turn.
+        npm = os.path.join(self.tmp, "npm")
+        with open(npm, "w") as f:
+            f.write(textwrap.dedent('''\
+                #!/bin/sh
+                set -eu
+                test -f "$GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+                test "$GOOGLE_GENAI_USE_VERTEXAI" = true
+                echo '{"type":"init","session_id":"case-session"}'
+                if [ ! -f "$HOME/last_args" ]; then
+                    echo '{"type":"tool_use","tool_id":"1","tool_name":"write_file"}'
+                    echo '{"type":"tool_result","tool_id":"1","status":"success"}'
+                fi
+                printf '%s\\n' "$@" > "$HOME/last_args"
+                echo '{"type":"message","role":"assistant","content":"Hello!"}'
+                echo '{"type":"result","stats":{}}'
+            '''))
+        os.chmod(npm, 0o700)
+
+        proc = self._run(case_dir)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNone(payload["error"])
+        self.assertEqual(payload["agent_version"], version)
+        row, = payload["agent_results"]
+        self.assertEqual(row["returncode"], 0, row["stderr"])
+        self.assertEqual(json.loads(row["stdout"])["response"], "Hello!")
+        self.assertEqual(row["accumulated_tools"], ["write_file"])
+        self.assertIsNone(row["fake_home"])
+        with open(os.path.join(self.tmp, ".venv", "fake_home", "last_args")) as f:
+            args = f.read().splitlines()
+        self.assertIn(version, args)
+        self.assertEqual(args[args.index("--resume") + 1], "case-session")
 
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
         case_dir = self._case_dir({"id": "cuj_01", "starting_prompt": "hi"})

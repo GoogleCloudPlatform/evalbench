@@ -15,16 +15,18 @@ def manager():
 
 class TestSessionManager:
 
+    _SID = "test_session_0123456789abcdef012"
+
     def test_create_session(self, manager):
-        session = manager.create_session(f"test_session")
+        manager.create_session(self._SID)
         session_count = len(manager.get_sessions())
         assert session_count == 1
 
     def test_update_session(self, manager):
-        session = manager.get_session(f"test_session")
+        session = manager.get_session(self._SID)
         session["foo"] = "bar"
         session_count = len(manager.get_sessions())
-        got_session = manager.get_session(f"test_session")
+        got_session = manager.get_session(self._SID)
         assert session_count == 1
         assert got_session["foo"] == "bar"
 
@@ -33,10 +35,10 @@ class TestSessionManager:
             assert isinstance(manager.get_session(session), dict)
 
     def test_delete_session(self, manager):
-        session = manager.get_session(f"test_session")
+        assert manager.get_session(self._SID) is not None
         session_count = len(manager.get_sessions())
         assert session_count == 1
-        manager.delete_session(f"test_session")
+        manager.delete_session(self._SID)
         session_count = len(manager.get_sessions())
         assert session_count == 0
 
