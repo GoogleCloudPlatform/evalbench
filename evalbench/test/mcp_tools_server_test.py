@@ -817,6 +817,39 @@ class OrchestratorWarningLoggingTest(unittest.TestCase):
         with self.assertRaises(McpToolsInvalidConfigError):
             orch._filtered_endpoints()
 
+    def test_rejected_endpoint_warning_redacts_url_credentials(self):
+        netguard.restrict_mcp_tools()
+        orch = McpReadabilityOrchestrator.__new__(McpReadabilityOrchestrator)
+        orch.run_tag = "adhoc"
+        orch.job_id = "job-2"
+        orch.tools_generator = McpToolsGenerator({})
+        orch.all_exceptions = []
+        orch.scorers = []
+
+        handler = _CaptureLogHandler()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        self.addCleanup(root_logger.removeHandler, handler)
+
+        endpoint = {
+            "product_name": "TestProd",
+            "endpoint_type": "PROD",
+            "tools_source": {
+                "type": "http",
+                "url": "https://user:super-secret-pass@example.com/mcp",
+            },
+        }
+        with self.assertRaises(McpToolsNotPermittedError):
+            orch._check_endpoint(endpoint)
+
+        messages = [r.getMessage() for r in handler.records]
+        self.assertTrue(
+            any("rejected endpoint" in m for m in messages), messages
+        )
+        self.assertFalse(
+            any("super-secret-pass" in m for m in messages), messages
+        )
+
 
 async def _empty_stream():
     if False:
@@ -853,27 +886,23 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
         self.stub = eval_service_pb2_grpc.EvalServiceStub(self.channel)
         self._sessions: list[str] = []
 
-        self.model_paths = {}
-        for name, gen_type in (
-            ("interact", "grpc_proxy"),
-            ("agent", "agent_grpc_proxy"),
-        ):
-            p = os.path.join(self.tmp_dir.name, f"{name}_model.yaml")
-            with open(p, "w", encoding="utf-8") as f:
-                yaml.safe_dump({"generator": gen_type}, f)
-            self.model_paths[name] = p
-
     async def asyncTearDown(self):
         from util import get_SessionManager
 
-        for sid in self._sessions:
-            get_SessionManager().delete_session(sid)
-            get_SessionManager().prune_resource_files(sid)
-        await self.channel.close()
-        await self.server.stop(grace=0)
-        for p in reversed(self._patches):
-            p.stop()
-        self.tmp_dir.cleanup()
+        try:
+            for sid in self._sessions:
+                get_SessionManager().delete_session(sid)
+                try:
+                    get_SessionManager().prune_resource_files(sid)
+                except ValueError:
+                    # Skip cleanup for sessions rejected before validation.
+                    pass
+        finally:
+            await self.channel.close()
+            await self.server.stop(grace=0)
+            for p in reversed(self._patches):
+                p.stop()
+            self.tmp_dir.cleanup()
 
     async def _configure(
         self,
@@ -901,7 +930,7 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
         return metadata
 
     async def test_eval_rpc_blocks_mcp_readability_stdio_and_runs_teardown(self):
-        session_id = "mcp_eval_stdio_1"
+        session_id = "mcp_eval_stdio_session_01"
         teardown_marker = os.path.join(self.tmp_dir.name, "teardown_ran")
         setup_script = "#!/bin/sh\nexit 0\n"
         teardown_script = f"#!/bin/sh\ntouch {teardown_marker}\n"
@@ -973,7 +1002,7 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_eval_rpc_maps_invalid_mcp_config_to_invalid_argument(self):
-        session_id = "mcp_eval_invalid_1"
+        session_id = "mcp_eval_invalid_session_01"
         endpoints_yaml = yaml.safe_dump({"endpoints": []})
         tools_gen_yaml = yaml.safe_dump(
             {"generator": "mcp_tools", "timeout": True}
@@ -1015,15 +1044,15 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
     async def test_eval_rpc_blocks_mcp_readability_file_and_ssrf_http(self):
         cases = [
             (
-                "mcp_eval_file_1",
+                "mcp_eval_file_session_01",
                 {"type": "file", "path": "/etc/passwd"},
             ),
             (
-                "mcp_eval_http_scheme_1",
+                "mcp_eval_http_scheme_session_01",
                 {"type": "http", "url": "http://169.254.169.254/mcp"},
             ),
             (
-                "mcp_eval_ssrf_ip_1",
+                "mcp_eval_ssrf_ip_session_01",
                 {"type": "http", "url": "https://internal.example/mcp"},
             ),
         ]
@@ -1092,32 +1121,39 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
     async def test_interact_rpc_maps_mcp_errors_without_tracebacks(self):
         cases = [
             (
-                "mcp_interact_perm",
+                "mcp_interact_perm_session_01",
                 "evaluate",
                 McpToolsNotPermittedError("stdio disabled"),
                 grpc.StatusCode.PERMISSION_DENIED,
             ),
             (
-                "mcp_interact_invalid_eval",
+                "mcp_interact_invalid_eval_01",
                 "evaluate",
                 McpToolsInvalidConfigError("bad url"),
                 grpc.StatusCode.INVALID_ARGUMENT,
             ),
             (
-                "mcp_interact_invalid_init",
+                "mcp_interact_invalid_init_01",
                 "init",
                 McpToolsInvalidConfigError("bad timeout"),
                 grpc.StatusCode.INVALID_ARGUMENT,
             ),
         ]
+        model_resource = eval_config_pb2.Google3Resources(
+            address="model.yaml",
+            content=yaml.safe_dump({"generator": "grpc_proxy"}).encode(
+                "utf-8"
+            ),
+        )
         for session_id, stage, exc, expected_code in cases:
             with self.subTest(session_id=session_id):
                 metadata = await self._configure(
                     session_id,
                     {
                         "orchestrator": "mcp_readability",
-                        "model_config": self.model_paths["interact"],
+                        "model_config": "model.yaml",
                     },
+                    resources=[model_resource],
                     bidirectional=True,
                 )
                 fake_orch = MagicMock()
@@ -1159,32 +1195,39 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
     async def test_agent_interact_rpc_maps_mcp_errors_without_tracebacks(self):
         cases = [
             (
-                "mcp_agent_interact_perm",
+                "mcp_agent_interact_perm_01",
                 "evaluate",
                 McpToolsNotPermittedError("file disabled"),
                 grpc.StatusCode.PERMISSION_DENIED,
             ),
             (
-                "mcp_agent_interact_invalid_eval",
+                "mcp_agent_interact_invalid_eval_01",
                 "evaluate",
                 McpToolsInvalidConfigError("bad url"),
                 grpc.StatusCode.INVALID_ARGUMENT,
             ),
             (
-                "mcp_agent_interact_invalid_init",
+                "mcp_agent_interact_invalid_init_01",
                 "init",
                 McpToolsInvalidConfigError("bad timeout"),
                 grpc.StatusCode.INVALID_ARGUMENT,
             ),
         ]
+        model_resource = eval_config_pb2.Google3Resources(
+            address="model.yaml",
+            content=yaml.safe_dump({"generator": "agent_grpc_proxy"}).encode(
+                "utf-8"
+            ),
+        )
         for session_id, stage, exc, expected_code in cases:
             with self.subTest(session_id=session_id):
                 metadata = await self._configure(
                     session_id,
                     {
                         "orchestrator": "mcp_readability",
-                        "model_config": self.model_paths["agent"],
+                        "model_config": "model.yaml",
                     },
+                    resources=[model_resource],
                     bidirectional=True,
                 )
                 fake_orch = MagicMock()

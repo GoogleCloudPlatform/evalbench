@@ -1,0 +1,10 @@
+{
+  "scenarios": [
+    {
+      "id": "write-greeting",
+      "starting_prompt": "Use the write_file tool to create greeting.txt in the current directory with the text 'Hello, EvalBench!'.",
+      "expected_trajectory": ["write_file"],
+      "max_turns": 1
+    }
+  ]
+}

@@ -42,7 +42,7 @@ from generators.models.mcp_tools import (
 from scorers.mcp_readability.fingerprint import tool_fingerprints
 from scorers.mcp_readability.registry import SCORER_REGISTRY
 from scorers.mcp_readability.scoring import EndpointContext
-from util.config import load_yaml_config
+from util.config import load_yaml_config, redact_secrets
 
 from evaluator.mcp_readability import exceptions as exceptions_mod
 
@@ -310,7 +310,7 @@ class McpReadabilityOrchestrator(Orchestrator):
             logging.warning(
                 "mcp_readability: rejected endpoint %s (%s): %s",
                 product_name,
-                endpoint_url,
+                redact_secrets(endpoint_url),
                 e,
             )
             raise
@@ -318,7 +318,7 @@ class McpReadabilityOrchestrator(Orchestrator):
             logging.exception(
                 "mcp_readability: check failed for %s (%s); aborting run.",
                 product_name,
-                endpoint_url,
+                redact_secrets(endpoint_url),
             )
             raise
 

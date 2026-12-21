@@ -4,7 +4,7 @@ from aiologger import Logger
 import grpc
 from evalproto import eval_request_pb2, eval_connect_pb2, eval_config_pb2
 from evalproto import eval_service_pb2_grpc
-import random
+import secrets
 import argparse
 import google.oauth2.id_token
 import google.auth.transport.requests
@@ -55,7 +55,7 @@ class EvalbenchClient:
             self.channel = grpc.aio.secure_channel(address, composite_creds)
 
         self.stub = eval_service_pb2_grpc.EvalServiceStub(self.channel)
-        rpc_id = "{:032x}".format(random.getrandbits(128))
+        rpc_id = secrets.token_hex(16)
         self.metadata = grpc.aio.Metadata(
             ("client-rpc-id", rpc_id),
         )
