@@ -5,7 +5,7 @@ By default, agentic evaluations run every scenario as a subprocess inside the ev
 **Containerized execution** runs each eval case as its own short-lived Kubernetes Job on dedicated, autoscaling GKE worker node pools. Enable it per run config with `containerization: true` (or `containerization: {enabled: true}`).
 
 > [!NOTE]
-> Containerized execution supports the **Claude Code** generator (`generator: claude_code`) on batch `agent` / `geminicli` orchestrators only. Unsupported generators, non-agent orchestrators (for example `oneshot`, `interact`, `dataagent`), and streaming evaluations fail fast with `ValueError` instead of falling back to in-process execution.
+> Containerized execution supports **Gemini CLI** (`generator: gemini_cli`) and **Claude Code** (`generator: claude_code`) on the batch `agent` and `geminicli` orchestrators. Other generators, custom `generator_class` overrides, other orchestrators, and streaming evaluations raise `ValueError`.
 
 ## How it works
 
@@ -98,7 +98,11 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 
 ## Run config reference
 
-Start from [datasets/claude-code-tools/example_run_containerized_config.yaml](/datasets/claude-code-tools/example_run_containerized_config.yaml). Remote gRPC containerized runs must upload `model_config` and `simulated_user_model_config` as `EvalConfig` session resources (the stock `evalbench/client/eval_client.py` does not upload resources).
+Choose the [Gemini CLI example](/datasets/gemini-cli-tools/example_run_containerized_config.yaml) or the [Claude Code example](/datasets/claude-code-tools/example_run_containerized_config.yaml). Remote gRPC containerized runs must upload `model_config` and `simulated_user_model_config` as `EvalConfig` session resources (the stock `evalbench/client/eval_client.py` does not upload resources).
+
+The Gemini CLI example asks the agent to create a greeting file in its sandbox. The server scores the `write_file` tool call, not the file contents. Each case starts with a fresh home directory. All turns in a case share that home and CLI session.
+
+The [Gemini CLI model config](/datasets/model_configs/gemini_cli_vertex_model.yaml) uses Vertex AI and the eval server's `GOOGLE_CLOUD_PROJECT`. Grant the case service account access to the model in that project. Workers need access to the npm registry for the configured `gemini_cli_version`. For multi-turn scenarios, replace the example's no-op `simulated_user_model_config` with a user model.
 
 ### Remote run config setting
 
@@ -173,4 +177,5 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
 
 - [Agentic evaluations](/docs/agentic-evals.md)
 - [Claude Code agent testing](/docs/claude_code_agent_testing.md)
+- [Gemini CLI agent testing](/docs/gemini_cli_agent_testing.md)
 - [Run config reference](/docs/configs/run-config.md)

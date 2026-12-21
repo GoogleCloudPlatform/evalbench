@@ -196,9 +196,9 @@ Jobs (`evalbench/container/`).
     `INTERNAL` before `set_up_script`, `#781`), `EVALBENCH_CUSTOM_CLASS_MODULES`
     (default `""`, forwarded to case pods via `DEFAULT_INHERITED_ENV`, `#734`),
     `EVALBENCH_SERVER_CONTAINER`, `EVALBENCH_CASE_IMAGE`,
-    `EVALBENCH_CONTAINERIZATION_ENABLED` (kill switch: falsy values fall back to
-    in-process `AgentEvaluator` on `get_eval_executor()`, unrecognized values
-    raise `ValueError`, `#771`), and Downward API `POD_NAME` / `POD_UID` /
+    `EVALBENCH_CONTAINERIZATION_ENABLED` (disabling containerization switches
+    to in-process execution rather than stopping evaluation, `#771`), and Downward
+    API `POD_NAME` / `POD_UID` /
     `POD_NAMESPACE` for `ownerReferences`.
   - Case pods schedule only on labeled/tainted worker pools
     (`evalbench.io/worker-pool`, `evalbench.io/dedicated=eval-worker:NoSchedule`),
@@ -345,9 +345,10 @@ whenever a PR edits `evalproto/`, `eval_server.py`, `eval_service.py`,
 - **Exact session-recovery contract.** `Eval`, `Interact`, and `AgentInteract`
   in `eval_service.py` return `StatusCode.FAILED_PRECONDITION` with detail
   `"Session not configured"` when a pod restart clears in-memory session state.
-  Downstream clients match both that status code and exact string to rotate
-  `client-rpc-id` and replay `Ping`, `Connect`, and `EvalConfig`. Do not change
-  the status code or wording.
+  Preserve both the code and wording. Test clients that rotate `client-rpc-id`
+  on `Eval` or `ListEvalInputs` recovery and clients that retry `Ping`,
+  `Connect`, and `EvalConfig` with the original ID. Check that both can
+  recover after a restart without weakening session ownership checks.
 - **Terminal vs. retriable gRPC status codes.** Unhandled Python exceptions in
   `EvalServicer` surface as `StatusCode.UNKNOWN`. Downstream clients retry
   `UNKNOWN`, `UNAVAILABLE`, and `CANCELLED`, which re-runs full multi-turn
