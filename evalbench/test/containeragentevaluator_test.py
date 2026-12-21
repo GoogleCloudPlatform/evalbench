@@ -2072,10 +2072,10 @@ class TestEvalServiceWiring(unittest.TestCase):
         orchestrator.expected_trials = {}
         orchestrator.incomplete_reason = None
 
-        token = rpc_id_var.set("session-routing-0001")
+        token = rpc_id_var.set("sess-42-0123456789abcdef")
         try:
             with unittest.mock.patch.object(
-                eval_service.SESSIONMANAGER, "get_session",
+                eval_service.SESSIONMANAGER, "acquire_execution_lock",
                 return_value={"streaming_eval": False},
             ), unittest.mock.patch.object(
                 eval_service, "load_session_configs",

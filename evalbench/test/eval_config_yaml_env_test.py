@@ -204,7 +204,7 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
         from util import get_SessionManager
 
         env_payload = b"model: !ENV ${EVAL_YAML_TEST_SECRET}\n"
-        direct_session_id = "envtagdirect"
+        direct_session_id = "envtagdirect_012345"
         direct_judge_path = os.path.join(
             self._session_root, direct_session_id, "judge.txt"
         )
@@ -219,18 +219,18 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
             return label, sid, run_yaml, resources
 
         cases = [
-            _req_case("run_config", "envtagtest0", env_payload),
-            _req_case("yaml_ext", "envtagtest1", {"model_config": "model.yaml"}, "model.yaml"),
-            _req_case("yml_ext", "envtagtest2", {"model_config": "model.yml"}, "model.yml"),
-            _req_case("upper_yaml_ext", "envtagtest3", {"model_config": "model.YAML"}, "model.YAML"),
-            _req_case("non_yaml_model_config", "envtagtest4", {"model_config": "model.txt"}, "model.txt"),
-            _req_case("non_yaml_simulated_user", "envtagtest5", {"simulated_user_model_config": "sim.txt"}, "sim.txt"),
-            _req_case("non_yaml_db_config", "envtagtest6", {"database_configs": ["db.txt"]}, "db.txt"),
-            _req_case("non_yaml_tools_generator", "envtagtest7", {"tools_generator_config": "tools.txt"}, "tools.txt"),
-            _req_case("non_yaml_vuser_model", "envtagtest8", {"vuser_model_config": "vuser.txt"}, "vuser.txt"),
-            _req_case("non_yaml_endpoints_config", "envtagtest9", {"endpoints_config": "endpoints.txt"}, "endpoints.txt"),
-            _req_case("non_yaml_exceptions_config", "envtagtest10", {"exceptions_config": "exceptions.txt"}, "exceptions.txt"),
-            _req_case("unnormalized_google3_path", "envtagtest11", {"simulated_user_model_config": "google3/./sim.txt"}, "google3/sim.txt"),
+            _req_case("run_config", "envtagtest0_0123456", env_payload),
+            _req_case("yaml_ext", "envtagtest1_0123456", {"model_config": "model.yaml"}, "model.yaml"),
+            _req_case("yml_ext", "envtagtest2_0123456", {"model_config": "model.yml"}, "model.yml"),
+            _req_case("upper_yaml_ext", "envtagtest3_0123456", {"model_config": "model.YAML"}, "model.YAML"),
+            _req_case("non_yaml_model_config", "envtagtest4_0123456", {"model_config": "model.txt"}, "model.txt"),
+            _req_case("non_yaml_simulated_user", "envtagtest5_0123456", {"simulated_user_model_config": "sim.txt"}, "sim.txt"),
+            _req_case("non_yaml_db_config", "envtagtest6_0123456", {"database_configs": ["db.txt"]}, "db.txt"),
+            _req_case("non_yaml_tools_generator", "envtagtest7_0123456", {"tools_generator_config": "tools.txt"}, "tools.txt"),
+            _req_case("non_yaml_vuser_model", "envtagtest8_0123456", {"vuser_model_config": "vuser.txt"}, "vuser.txt"),
+            _req_case("non_yaml_endpoints_config", "envtagtest9_0123456", {"endpoints_config": "endpoints.txt"}, "endpoints.txt"),
+            _req_case("non_yaml_exceptions_config", "envtagtest10_012345", {"exceptions_config": "exceptions.txt"}, "exceptions.txt"),
+            _req_case("unnormalized_google3_path", "envtagtest11_012345", {"simulated_user_model_config": "google3/./sim.txt"}, "google3/sim.txt"),
             _req_case("direct_session_path", direct_session_id, {"scorers": {"llmrater": {"model_config": direct_judge_path}}}, "judge.txt"),
         ]
         for label, session_id, run_yaml, resources in cases:
@@ -259,12 +259,12 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
         cases = [
             (
                 "simulated_user_model_config",
-                "twosteptest1",
+                "twosteptest1_012345",
                 {"simulated_user_model_config": "google3/sim.txt"},
             ),
             (
                 "scorer_model_config",
-                "twosteptest2",
+                "twosteptest2_012345",
                 {"scorers": {"llmrater": {"model_config": "google3/sim.txt"}}},
             ),
         ]
@@ -304,7 +304,7 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
         from evalproto import eval_config_pb2
         from util import get_SessionManager
 
-        session_id = "plainymltest"
+        session_id = "plainymltest_012345"
         dataset_bytes = b'[{"id": "1", "prompt": "SELECT * FROM t"}]\n'
         sql_bytes = b"SELECT 1: [not: valid: yaml\n"
         request = eval_config_pb2.EvalConfigRequest(
@@ -939,14 +939,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
             if False:
                 yield None
 
-        # "default" stays accepted by _resolve_rpc_session_dir to match
-        # SessionManagerInterceptor.
-        self.assertEqual(
-            eval_service._resolve_rpc_session_dir("default"),
-            os.path.normpath(os.path.join(self._session_root, "default")),
-        )
-
-        for bad_sid in (None, "", "../escape"):
+        for bad_sid in (None, "", "default", "../escape"):
             with self.subTest(session_id=bad_sid):
                 tok = ctx_mod.rpc_id_var.set(bad_sid)
                 try:
@@ -1030,7 +1023,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
             with (
                 unittest.mock.patch.object(
                     eval_service.SESSIONMANAGER,
-                    "get_session",
+                    "acquire_execution_lock",
                     return_value={"streaming_eval": False},
                 ),
                 unittest.mock.patch.object(
@@ -1107,6 +1100,11 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                     with (
                         unittest.mock.patch.object(
                             eval_service.SESSIONMANAGER,
+                            "acquire_execution_lock",
+                            return_value={"bidirectional_stream": True},
+                        ),
+                        unittest.mock.patch.object(
+                            eval_service.SESSIONMANAGER,
                             "get_session",
                             return_value={"bidirectional_stream": True},
                         ),
@@ -1181,11 +1179,18 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
         seen_cfg_dir = []
         tok = ctx_mod.rpc_id_var.set(valid_sid)
         try:
-            with unittest.mock.patch.object(
-                eval_service,
-                "_apply_eval_config",
-                side_effect=lambda *_a, **_kw: seen_cfg_dir.append(
-                    ctx_mod.confined_session_dir_var.get()
+            with (
+                unittest.mock.patch.object(
+                    eval_service.SESSIONMANAGER,
+                    "acquire_config_lock",
+                    return_value={},
+                ),
+                unittest.mock.patch.object(
+                    eval_service,
+                    "_apply_eval_config",
+                    side_effect=lambda *_a, **_kw: seen_cfg_dir.append(
+                        ctx_mod.confined_session_dir_var.get()
+                    ),
                 ),
             ):
                 await servicer.EvalConfig(
@@ -1236,6 +1241,11 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                     tok = ctx_mod.rpc_id_var.set(sid)
                     try:
                         with (
+                            unittest.mock.patch.object(
+                                eval_service.SESSIONMANAGER,
+                                "acquire_execution_lock",
+                                return_value={"bidirectional_stream": True},
+                            ),
                             unittest.mock.patch.object(
                                 eval_service.SESSIONMANAGER,
                                 "get_session",

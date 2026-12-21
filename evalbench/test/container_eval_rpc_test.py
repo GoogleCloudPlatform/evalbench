@@ -408,14 +408,20 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cluster.submitted, ["a"])
 
     async def test_cancelling_an_rpc_leaves_the_others_of_its_session(self):
+        from util import get_SessionManager
+
         cluster = self._cluster(hold_cases=True)
+        second_session = uuid.uuid4().hex
+        second_metadata = [("client-rpc-id", second_session)]
+        self.addCleanup(get_SessionManager().delete_session, second_session)
         with unittest.mock.patch.dict(
             os.environ, {"EVALBENCH_MAX_CONCURRENT_PER_POOL": "2"}
         ):
             await self._configure()
+            await self._configure(metadata=second_metadata)
             first = self.stub.Eval(_requests(["a"]), metadata=self.metadata)
             await self._until(lambda: cluster.submitted == ["a"], "a runs")
-            second = self.stub.Eval(_requests(["b"]), metadata=self.metadata)
+            second = self.stub.Eval(_requests(["b"]), metadata=second_metadata)
             await self._until(lambda: cluster.submitted == ["a", "b"], "b runs")
 
             self.assertTrue(first.cancel())
