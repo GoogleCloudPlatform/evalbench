@@ -21,6 +21,10 @@ name: 'Gemini Review'
 
 on:
   workflow_call:
+    outputs:
+      timed_out:
+        description: 'Whether the review command exceeded its deadline'
+        value: ${{ jobs.review.outputs.timed_out }}
     inputs:
       additional_context:
         type: 'string'
@@ -46,7 +50,9 @@ defaults:
 jobs:
   review:
     runs-on: 'ubuntu-latest'
-    timeout-minutes: 15
+    timeout-minutes: 30
+    outputs:
+      timed_out: ${{ steps.antigravity_pr_review.outputs.timed_out }}
     permissions:
       contents: 'read'
       id-token: 'write'
@@ -82,7 +88,7 @@ jobs:
       - name: 'Authenticate to Google Cloud (optional Vertex AI WIF)'
         if: |-
           ${{ vars.GCP_WIF_PROVIDER != '' && vars.SERVICE_ACCOUNT_EMAIL != '' }}
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: '${{ vars.GCP_WIF_PROVIDER }}'
           service_account: '${{ vars.SERVICE_ACCOUNT_EMAIL }}'
@@ -103,5 +109,15 @@ jobs:
           GOOGLE_CLOUD_LOCATION: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
         run: |-
           set -euo pipefail
-          uv run --no-project --python 3.11 --with "google-antigravity==0.1.24" \
-            python .github/scripts/antigravity_pr_review.py
+          # Fail before GitHub cancels the job so dispatch can notify the PR.
+          deadline_seconds=$((25 * 60))
+          SECONDS=0
+          status=0
+          timeout --kill-after=30s "$deadline_seconds" uv run --no-project --python 3.11 --with "google-antigravity==0.1.24" \
+            python .github/scripts/antigravity_pr_review.py || status=$?
+          # Forced termination returns 137. An earlier kill is not a timeout.
+          if (( status == 124 || (status == 137 && SECONDS >= deadline_seconds) )); then
+            echo 'timed_out=true' >> "$GITHUB_OUTPUT"
+            echo '::error::EvalBench review exceeded the 25-minute deadline.'
+          fi
+          exit "$status"

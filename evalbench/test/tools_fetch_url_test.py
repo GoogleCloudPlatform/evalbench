@@ -245,11 +245,20 @@ def test_refused_redirect_is_returned_as_string(mock_getaddrinfo, mock_open):
     "::ffff:169.254.169.254",
     "0.0.0.0", "::",
     "10.0.0.1", "127.0.0.1", "169.254.169.254", "224.0.0.1", "240.0.0.1",
-    "::1", "fe80::1", "fc00::1", "ff02::1",
+    "::1", "fe80::1", "fe80::1%eth0", "fec0::1", "fc00::1", "ff02::1",
     "not-an-ip",
 ])
 def test_address_check_blocks_addresses_that_are_not_public(ip):
     assert _is_blocked_ip(ip)
+
+
+@patch("generators.models.tools.fetch_url.socket.getaddrinfo")
+def test_empty_addrinfo_is_rejected(mock_getaddrinfo):
+    mock_getaddrinfo.return_value = []
+    with patch("generators.models.tools.fetch_url._open") as mock_open:
+        result = fetch_url({"url": "https://empty-dns.example/"})
+    assert "refusing to fetch 'empty-dns.example'" in result
+    mock_open.assert_not_called()
 
 
 @pytest.mark.parametrize("ip", [

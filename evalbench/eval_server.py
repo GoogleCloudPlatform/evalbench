@@ -53,6 +53,7 @@ from util import bindhost
 from util import callerauth
 from util import health
 from util.config import disable_yaml_env_expansion
+from util.netguard import restrict_mcp_tools
 from evalproto import eval_service_pb2_grpc
 
 _LOCALHOST = flags.DEFINE_bool(
@@ -83,6 +84,7 @@ async def _serve():
     """Starts the server."""
     logging.info("Starting server")
     disable_yaml_env_expansion()
+    restrict_mcp_tools()
     enable_server_session_confinement()
 
     # Only ALTS gives the identity of a caller, so only the ALTS server has a
