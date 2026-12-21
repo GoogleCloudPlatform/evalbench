@@ -188,11 +188,13 @@ The `reporting` section specifies how and where the evaluation results will be r
 - **Batching and oversized rows:** Batches are capped at both `chunk_size` rows and 8 MiB serialized payload (below BigQuery's 10 MB `insertAll` limit). If a single row exceeds 8 MiB, its largest non-repeated `STRING` columns are truncated with `... [truncated for BigQuery streaming size limit]` and a warning. If a row still exceeds 8 MiB (for example, an oversized `JSON`, `RECORD`, or `REPEATED` column), all other valid rows are still streamed and `store()` then raises `RuntimeError` listing the skipped rows.
 - **Numeric columns in `summary` and `scores`:** To match historical schemas, `metric_score`, `totalLatencyMs`, `total_results_count`, and `correct_results_count` round fractional floats to `INTEGER`; multi-trial suite stats (`pass_rate`, `interval_low`, `interval_high`, `flakiness`, `confidence`, `flaky_scenarios`, `trial_min`, `trial_median`, `trial_max`) stay numeric; other non-repeated float columns are inferred as `STRING`. Exact whole floats (from nullable pandas integer columns widened to `float64`) convert losslessly to `INTEGER`; fractional floats in other `INTEGER` columns are not rounded.
 
-## 6. Containerized Execution (Optional, Claude Code Agent Runs)
+## 6. Containerized Execution (Optional)
 
-Set `containerization: true` (or `containerization: {enabled: true}`) to run each Claude Code scenario in its own Kubernetes Job on dedicated GKE worker pools instead of in-process inside the eval server pod. Defaults to disabled (`false`).
+For batch `agent` or `geminicli` runs, set `containerization: true` (or `containerization: {enabled: true}`). Each scenario or trial runs in a separate Kubernetes Job on GKE. The default is `false`.
 
-When submitted to the gRPC eval server, a run config may only opt in or out (`containerization: true|false` or `{enabled: true|false}`); worker pools (`EVALBENCH_WORKER_POOLS`), concurrency, resources, Job timeouts (`containerization.job_timeout`), `image`, `namespace`, and `service_account` are managed by the eval server deployment. Top-level `eval_case_timeout` remains configurable per run config. See [containerized eval cases](/docs/containerized_evals.md) and [datasets/claude-code-tools/example_run_containerized_config.yaml](/datasets/claude-code-tools/example_run_containerized_config.yaml).
+Choose a run config for your generator: [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml) or [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml).
+
+In a remote run config, you can only enable or disable `containerization`. You can also set `eval_case_timeout` at the top level. The eval server controls worker pools, concurrency, resources, Job timeouts, image, namespace, and service account. See [containerized eval cases](/docs/containerized_evals.md) for cluster setup and limits.
 
 ## Example Configuration Snippet
 
