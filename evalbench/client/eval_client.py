@@ -13,6 +13,8 @@ import google.auth.transport.requests
 
 _CLIENT_UPLOAD_PREFIX = "client_uploads"
 _CLIENT_DATASET_DIR_PREFIX = "google3/client_uploads/dataset_directory"
+# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py (32 MiB).
+_MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 
 
 def _resolve_local_path(raw_path: str, config_dir: str) -> str:
@@ -50,8 +52,27 @@ def _safe_resource_address(raw_path: str, slot: int, used: set[str]) -> str:
     return candidate
 
 
+def _read_bounded_bytes(path: str, remaining: int, limit: int) -> bytes:
+    """Reads `path` as bytes, raising ValueError if it exceeds `remaining`."""
+    if remaining < 0 or os.path.getsize(path) > remaining:
+        raise ValueError(
+            f"Uploaded dataset resources exceed {limit} bytes."
+        )
+    with open(path, "rb") as f:
+        content = f.read(remaining + 1)
+    if len(content) > remaining:
+        raise ValueError(
+            f"Uploaded dataset resources exceed {limit} bytes."
+        )
+    return content
+
+
 def _collect_dataset_resources(
-    config: dict, config_dir: str
+    config: dict,
+    config_dir: str,
+    *,
+    initial_bytes: int = 0,
+    max_upload_bytes: int | None = None,
 ) -> tuple[list[eval_config_pb2.Google3Resources], bool]:
     """Collects local dataset files referenced by `config` for upload.
 
@@ -59,19 +80,28 @@ def _collect_dataset_resources(
     resource addresses so the server confines them inside the session directory.
     Returns `(resources, mutated)`.
     """
+    limit = _MAX_UPLOAD_BYTES if max_upload_bytes is None else max_upload_bytes
+    total_bytes = initial_bytes
+    if total_bytes > limit:
+        raise ValueError(
+            f"Uploaded dataset resources exceed {limit} bytes."
+        )
     resources: list[eval_config_pb2.Google3Resources] = []
     used_addresses: set[str] = set()
+    uploaded_realpaths: set[str] = set()
     mutated = False
 
     def _attach_file(raw_path: object, slot: int) -> tuple[object, bool]:
+        nonlocal total_bytes
         if not isinstance(raw_path, str) or not raw_path.strip():
             return raw_path, False
         local_path = _resolve_local_path(raw_path, config_dir)
         if not os.path.isfile(local_path):
             return raw_path, False
         address = _safe_resource_address(raw_path, slot, used_addresses)
-        with open(local_path, "rb") as f:
-            content = f.read()
+        content = _read_bounded_bytes(local_path, limit - total_bytes, limit)
+        total_bytes += len(content)
+        uploaded_realpaths.add(os.path.realpath(local_path))
         resources.append(
             eval_config_pb2.Google3Resources(address=address, content=content)
         )
@@ -92,24 +122,36 @@ def _collect_dataset_resources(
             mutated = True
 
     dataset_dir = config.get("dataset_directory")
-    if isinstance(dataset_dir, str) and dataset_dir.strip():
+    if (
+        config.get("dataset_format") == "bird-interact-format"
+        and isinstance(dataset_dir, str)
+        and dataset_dir.strip()
+    ):
         local_dir = _resolve_local_path(dataset_dir, config_dir)
         if os.path.isdir(local_dir):
-            for root, dirs, files in os.walk(local_dir, followlinks=False):
-                dirs[:] = sorted(
-                    d for d in dirs if not os.path.islink(os.path.join(root, d))
-                )
-                for filename in sorted(files):
-                    file_path = os.path.join(root, filename)
+            for db_name in sorted(os.listdir(local_dir)):
+                db_dir = os.path.join(local_dir, db_name)
+                if os.path.islink(db_dir) or not os.path.isdir(db_dir):
+                    continue
+                for filename in (
+                    f"{db_name}_schema.txt",
+                    f"{db_name}_kb.jsonl",
+                ):
+                    file_path = os.path.join(db_dir, filename)
                     if os.path.islink(file_path) or not os.path.isfile(file_path):
                         continue
-                    rel = os.path.relpath(file_path, local_dir).replace("\\", "/")
-                    address = f"{_CLIENT_DATASET_DIR_PREFIX}/{rel}"
+                    real_file = os.path.realpath(file_path)
+                    if real_file in uploaded_realpaths:
+                        continue
+                    address = f"{_CLIENT_DATASET_DIR_PREFIX}/{db_name}/{filename}"
                     if address in used_addresses:
                         continue
+                    content = _read_bounded_bytes(
+                        file_path, limit - total_bytes, limit
+                    )
+                    total_bytes += len(content)
                     used_addresses.add(address)
-                    with open(file_path, "rb") as f:
-                        content = f.read()
+                    uploaded_realpaths.add(real_file)
                     resources.append(
                         eval_config_pb2.Google3Resources(
                             address=address, content=content
@@ -139,12 +181,20 @@ def build_eval_config_request(
         return request
 
     config_dir = os.path.dirname(os.path.abspath(experiment))
-    resources, mutated = _collect_dataset_resources(parsed, config_dir)
-    request.yaml_config = (
+    resources, mutated = _collect_dataset_resources(
+        parsed, config_dir, initial_bytes=len(data)
+    )
+    yaml_bytes = (
         yaml.safe_dump(parsed, sort_keys=False).encode("utf-8")
         if mutated
         else data
     )
+    total_bytes = len(yaml_bytes) + sum(len(r.content) for r in resources)
+    if total_bytes > _MAX_UPLOAD_BYTES:
+        raise ValueError(
+            f"Uploaded dataset resources exceed {_MAX_UPLOAD_BYTES} bytes."
+        )
+    request.yaml_config = yaml_bytes
     request.resources.extend(resources)
     return request
 

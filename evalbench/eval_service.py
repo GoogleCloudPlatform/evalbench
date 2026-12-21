@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import math
 import os
+import stat
 from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
@@ -436,7 +437,15 @@ class _InvalidDatasetError(ValueError):
 def _validate_dataset_file_path(session_dir: str, path: object) -> str:
     """Validates a dataset file path stays inside `session_dir`."""
     resolved = safe_session_path(session_dir, path)
-    if os.path.lexists(resolved) and os.lstat(resolved).st_nlink > 1:
+    try:
+        st = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"Dataset path failed confinement check: {path!r}"
+        ) from e
+    if st.st_nlink > 1:
         raise SessionPathConfinementError(
             f"Dataset path must not be a hard link: {path!r}"
         )
@@ -481,9 +490,15 @@ def _validate_dataset_paths(config: dict, session_dir: str) -> None:
             resolved_dir = safe_session_path(
                 session_dir, dataset_dir, allow_directory=True
             )
-            if os.path.lexists(resolved_dir) and not os.path.isdir(
-                resolved_dir
-            ):
+            try:
+                dir_st = os.lstat(resolved_dir)
+            except FileNotFoundError:
+                dir_st = None
+            except OSError as e:
+                raise SessionPathConfinementError(
+                    f"dataset_directory failed confinement check: {dataset_dir!r}"
+                ) from e
+            if dir_st is not None and not stat.S_ISDIR(dir_st.st_mode):
                 raise SessionPathConfinementError(
                     f"dataset_directory must be a directory: {dataset_dir!r}"
                 )

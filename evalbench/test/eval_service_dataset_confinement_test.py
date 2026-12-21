@@ -19,10 +19,7 @@ for _path in (_EVALBENCH_DIR, _PROTO_DIR):
         sys.path.insert(0, _path)
 
 import eval_service  # noqa: E402
-from client.eval_client import (  # noqa: E402
-    EvalbenchClient,
-    build_eval_config_request,
-)
+from client import eval_client as eval_client_mod  # noqa: E402
 from dataset import dataset as dataset_mod  # noqa: E402
 from evalproto import (  # noqa: E402
     eval_config_pb2,
@@ -153,45 +150,45 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         return items
 
     async def test_eval_config_rejects_escaping_and_malformed_dataset_paths(self):
-        sid = self._sid("bad_dataset_paths")
-        session_dir = os.path.join(self.session_root, sid)
         bad_configs = [
-            ("outside_abs", {"dataset_config": self.victim_file, "dataset_format": "dea-format"}),
-            ("sibling_session", {"dataset_config": self.sibling_file, "dataset_format": "dea-format"}),
-            ("server_relative", {"dataset_config": ".ci/release/release_smoke.evalset.json"}),
-            ("parent_traversal", {"dataset_config": f"{session_dir}/../victim_session_0123456789/auth.json"}),
-            ("google3_traversal", {"dataset_config": "google3/../../victim_session_0123456789/auth.json"}),
-            ("leading_double_slash", {"dataset_config": f"//{session_dir.lstrip('/')}/ds.json"}),
-            ("int_fd", {"dataset_config": 3, "dataset_format": "dea-format"}),
-            ("zero_int", {"dataset_config": 0}),
-            ("bool_false", {"dataset_config": False}),
-            ("bool_true", {"dataset_config": True}),
-            ("list_val", {"dataset_config": ["a.json"]}),
-            ("dict_missing_prompts_file", {"dataset_config": {}}),
-            ("dict_other_key", {"dataset_config": {"other": self.victim_file}}),
-            ("dict_prompts_file_outside", {"dataset_config": {"prompts_file": self.victim_file}}),
-            ("dict_prompts_file_int", {"dataset_config": {"prompts_file": 3}}),
-            ("dict_prompts_file_empty", {"dataset_config": {"prompts_file": ""}}),
+            ("outside_abs", lambda _: {"dataset_config": self.victim_file, "dataset_format": "dea-format"}),
+            ("sibling_session", lambda _: {"dataset_config": self.sibling_file, "dataset_format": "dea-format"}),
+            ("server_relative", lambda _: {"dataset_config": ".ci/release/release_smoke.evalset.json"}),
+            ("parent_traversal", lambda sdir: {"dataset_config": f"{sdir}/../victim_session_0123456789/auth.json"}),
+            ("google3_traversal", lambda _: {"dataset_config": "google3/../../victim_session_0123456789/auth.json"}),
+            ("leading_double_slash", lambda sdir: {"dataset_config": f"//{sdir.lstrip('/')}/ds.json"}),
+            ("int_fd", lambda _: {"dataset_config": 3, "dataset_format": "dea-format"}),
+            ("zero_int", lambda _: {"dataset_config": 0}),
+            ("bool_false", lambda _: {"dataset_config": False}),
+            ("bool_true", lambda _: {"dataset_config": True}),
+            ("list_val", lambda _: {"dataset_config": ["a.json"]}),
+            ("dict_missing_prompts_file", lambda _: {"dataset_config": {}}),
+            ("dict_other_key", lambda _: {"dataset_config": {"other": self.victim_file}}),
+            ("dict_prompts_file_outside", lambda _: {"dataset_config": {"prompts_file": self.victim_file}}),
+            ("dict_prompts_file_int", lambda _: {"dataset_config": {"prompts_file": 3}}),
+            ("dict_prompts_file_empty", lambda _: {"dataset_config": {"prompts_file": ""}}),
             (
                 "bird_missing_dataset_dir",
-                {"dataset_config": "google3/p.jsonl", "dataset_format": "bird-interact-format"},
+                lambda _: {"dataset_config": "google3/p.jsonl", "dataset_format": "bird-interact-format"},
             ),
             (
                 "bird_outside_dataset_dir",
-                {
+                lambda _: {
                     "dataset_config": "google3/p.jsonl",
                     "dataset_format": "bird-interact-format",
                     "dataset_directory": self.outside,
                 },
             ),
-            ("non_dict_str_yaml", b"just-a-string\n"),
-            ("non_dict_list_yaml", b"- item1\n- item2\n"),
-            ("non_dict_empty_yaml", b""),
+            ("non_dict_str_yaml", lambda _: b"just-a-string\n"),
+            ("non_dict_list_yaml", lambda _: b"- item1\n- item2\n"),
+            ("non_dict_empty_yaml", lambda _: b""),
         ]
 
-        for label, cfg in bad_configs:
+        for label, build_cfg in bad_configs:
             with self.subTest(case=label):
                 case_sid = self._sid(f"bad_{label}")
+                case_session_dir = os.path.join(self.session_root, case_sid)
+                cfg = build_cfg(case_session_dir)
                 with self.assertLogs("absl", level="WARNING") as logs:
                     with self.assertRaises(grpc.aio.AioRpcError) as err:
                         await self._eval_config(case_sid, cfg)
@@ -360,20 +357,50 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(self.victim_secret, "\n".join(logs.output))
 
     async def test_unknown_dataset_format_rejects_without_opening_file(self):
-        sid = self._sid("unknown_format")
+        for label, bad_fmt in (
+            ("unknown_str", "not-a-real-format"),
+            ("unhashable_list", ["dea-format"]),
+            ("unhashable_dict", {"format": "dea-format"}),
+        ):
+            with self.subTest(case=label):
+                sid = self._sid(f"unknown_format_{label}")
+                await self._eval_config(
+                    sid,
+                    {
+                        "dataset_config": "google3/ds.json",
+                        "dataset_format": bad_fmt,
+                    },
+                    resources=[("google3/ds.json", b'{"scenarios": []}')],
+                )
+                with patch.object(
+                    dataset_mod,
+                    "_read_dataset_text",
+                    side_effect=AssertionError(
+                        "Must not open file for unknown format"
+                    ),
+                ):
+                    with self.assertLogs("absl", level="WARNING") as logs:
+                        with self.assertRaises(grpc.aio.AioRpcError) as err:
+                            await self._list_inputs(sid)
+                self.assertEqual(
+                    err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+                )
+                self.assertFalse(
+                    _has_error_or_traceback(logs.records), logs.output
+                )
+
+    async def test_oversized_dataset_maps_to_invalid_argument_without_traceback(self):
+        sid = self._sid("oversized_dataset")
+        payload = json.dumps({"scenarios": [{"id": "x" * 64}]}).encode("utf-8")
         await self._eval_config(
             sid,
             {
                 "dataset_config": "google3/ds.json",
-                "dataset_format": "not-a-real-format",
+                "dataset_format": "dea-format",
             },
-            resources=[("google3/ds.json", b'{"scenarios": []}')],
+            resources=[("google3/ds.json", payload)],
         )
-        with patch.object(
-            dataset_mod,
-            "_read_dataset_text",
-            side_effect=AssertionError("Must not open file for unknown format"),
-        ):
+        with patch.object(eval_service, "MAX_DATASET_FILE_BYTES", 16):
             with self.assertLogs("absl", level="WARNING") as logs:
                 with self.assertRaises(grpc.aio.AioRpcError) as err:
                     await self._list_inputs(sid)
@@ -684,7 +711,9 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         orig_cwd = os.getcwd()
         os.chdir(_REPO_ROOT)
         try:
-            smoke_req = build_eval_config_request(smoke_cfg_path)
+            smoke_req = eval_client_mod.build_eval_config_request(
+                smoke_cfg_path
+            )
             addresses = [r.address for r in smoke_req.resources]
             self.assertEqual(
                 addresses, [".ci/release/release_smoke.evalset.json"]
@@ -697,7 +726,7 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
                     "EVALBENCH_INSECURE": "true",
                 },
             ):
-                client = EvalbenchClient("local")
+                client = eval_client_mod.EvalbenchClient("local")
                 self.addCleanup(
                     lambda: get_SessionManager().delete_session(
                         dict(client.metadata)["client-rpc-id"]
@@ -722,7 +751,7 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             yaml.safe_dump(
                 {"dataset_config": abs_ds, "dataset_format": "dea-format"}, f
             )
-        abs_req = build_eval_config_request(abs_cfg)
+        abs_req = eval_client_mod.build_eval_config_request(abs_cfg)
         self.assertEqual(len(abs_req.resources), 1)
         self.assertFalse(os.path.isabs(abs_req.resources[0].address))
         self.assertNotIn("..", abs_req.resources[0].address)
@@ -750,7 +779,7 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
                 },
                 f,
             )
-        parent_req = build_eval_config_request(parent_cfg)
+        parent_req = eval_client_mod.build_eval_config_request(parent_cfg)
         self.assertEqual(len(parent_req.resources), 1)
         self.assertNotIn("..", parent_req.resources[0].address)
         sid_parent = self._sid("client_parent_upload")
@@ -762,7 +791,8 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(items), 1)
         self.assertIn("abs-case", items[0].payload)
 
-        # 4. bird-interact dataset_directory upload via eval_client
+        # 4. bird-interact dataset_directory uploads only schema/kb files,
+        # skips prompts_file duplicate and unrelated YAML/text files.
         bird_dir = os.path.join(self.outside, "bird_local")
         os.makedirs(os.path.join(bird_dir, "db1"))
         bird_prompts = os.path.join(bird_dir, "prompts.jsonl")
@@ -772,6 +802,20 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             os.path.join(bird_dir, "db1", "db1_schema.txt"), "w", encoding="utf-8"
         ) as f:
             f.write("CREATE TABLE uploaded_tbl (x INT);\n")
+        with open(
+            os.path.join(bird_dir, "db1", "db1_kb.jsonl"), "w", encoding="utf-8"
+        ) as f:
+            f.write(json.dumps({"id": 1, "text": "kb_fact"}) + "\n")
+        with open(
+            os.path.join(bird_dir, "db1", "unused_extra.txt"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("should not upload\n")
+        with open(
+            os.path.join(bird_dir, "unrelated.yaml"), "w", encoding="utf-8"
+        ) as f:
+            f.write("secret: !ENV ${SHOULD_NOT_LOAD}\n")
         bird_cfg = os.path.join(self.outside, "bird_run.yaml")
         with open(bird_cfg, "w", encoding="utf-8") as f:
             yaml.safe_dump(
@@ -782,7 +826,16 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
                 },
                 f,
             )
-        bird_req = build_eval_config_request(bird_cfg)
+        bird_req = eval_client_mod.build_eval_config_request(bird_cfg)
+        bird_addrs = [r.address for r in bird_req.resources]
+        self.assertEqual(
+            bird_addrs,
+            [
+                "client_uploads/0_prompts.jsonl",
+                "google3/client_uploads/dataset_directory/db1/db1_schema.txt",
+                "google3/client_uploads/dataset_directory/db1/db1_kb.jsonl",
+            ],
+        )
         sid_bird = self._sid("client_bird_upload")
         resp = await self.stub.EvalConfig(
             bird_req, metadata=[("client-rpc-id", sid_bird)]
@@ -796,6 +849,29 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(bird_loaded["dql"]), 1)
         self.assertIn("uploaded_tbl", bird_loaded["dql"][0].payload["schema"])
+        self.assertIn("kb_fact", bird_loaded["dql"][0].payload["knowledge"])
+
+        # 5. Non-bird-interact format does not upload dataset_directory files.
+        non_bird_cfg = os.path.join(self.outside, "non_bird_run.yaml")
+        with open(non_bird_cfg, "w", encoding="utf-8") as f:
+            yaml.safe_dump(
+                {
+                    "dataset_config": abs_ds,
+                    "dataset_directory": bird_dir,
+                    "dataset_format": "dea-format",
+                },
+                f,
+            )
+        non_bird_req = eval_client_mod.build_eval_config_request(non_bird_cfg)
+        self.assertEqual(
+            [r.address for r in non_bird_req.resources],
+            ["client_uploads/0_local_abs_dea.json"],
+        )
+
+        # 6. Upload exceeding the 32 MiB cap fails fast with ValueError.
+        with patch.object(eval_client_mod, "_MAX_UPLOAD_BYTES", 32):
+            with self.assertRaises(ValueError):
+                eval_client_mod.build_eval_config_request(abs_cfg)
 
     def test_local_cli_load_dataset_from_json_remains_unconfined(self):
         # Local CLI callers omit session_dir and keep full local path support.

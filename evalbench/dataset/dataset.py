@@ -13,6 +13,7 @@ from dataset.dataengineeringagentinput import EvalDeaRequest
 from itertools import chain
 import os
 import re
+import stat
 
 from util.safepath import (
     SessionPathConfinementError,
@@ -123,7 +124,15 @@ def _safe_dataset_dir(session_dir: str, dataset_dir: object) -> str:
     resolved = safe_session_path(
         session_dir, dataset_dir, allow_directory=True
     )
-    if os.path.lexists(resolved) and not os.path.isdir(resolved):
+    try:
+        st = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"dataset_directory failed confinement check: {dataset_dir!r}"
+        ) from e
+    if not stat.S_ISDIR(st.st_mode):
         raise SessionPathConfinementError(
             f"dataset_directory must be a directory: {dataset_dir!r}"
         )
@@ -586,7 +595,10 @@ def load_dataset_from_json(
         )
 
     dataset_format = config.get("dataset_format", "evalbench-standard-format")
-    if dataset_format not in _RECOGNIZED_DATASET_FORMATS:
+    if (
+        not isinstance(dataset_format, str)
+        or dataset_format not in _RECOGNIZED_DATASET_FORMATS
+    ):
         raise ValueError("Dataset not in any of the recognised formats")
 
     input_items = {}
