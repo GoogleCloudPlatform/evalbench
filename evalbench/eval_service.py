@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import json
+import math
 import os
 from collections.abc import AsyncIterator
 from typing import AsyncGenerator
@@ -11,6 +12,7 @@ from absl import logging
 from typing import Awaitable, Callable, Optional
 import contextlib
 import contextvars
+import functools
 import yaml
 import grpc
 import pathlib
@@ -25,19 +27,29 @@ import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import (
     allow_yaml_env_var,
-    is_session_resource_path,
     update_google3_relative_paths,
     set_session_configs,
     config_to_df,
     redact_secrets,
 )
 from util.config import with_agent_version, with_containerization_override
+from util.config import get_script_timeout
 from util import callerauth
 from util import class_loader
 from util import get_SessionManager
-from util.scriptrunner import run_script
+from util.scriptrunner import (
+    run_script,
+    server_script_env_names,
+    TIMEOUT_RETURN_CODE,
+)
 import sys
-from util.sessionmgr import SESSION_RESOURCES_PATH
+from util.sessionmgr import (
+    SESSION_RESOURCES_PATH,
+    SessionActiveError,
+    safe_resource_path,
+    safe_script_path,
+    validate_session_id,
+)
 from util.eval_executor import get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
@@ -49,7 +61,11 @@ from container.config import (
     reject_server_owned_settings,
 )
 from container.pool_router import SlotWaitTimedOut
-from util.sessionmgr import validate_session_id
+from container.spec import (
+    MAX_SHIPPED_RESOURCE_BYTES,
+    MODEL_CONFIG_KEYS,
+    SESSION_ROOTS,
+)
 from dataset.dataset import load_dataset_from_json, server_env_names
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
@@ -68,20 +84,95 @@ from util.service import (
     load_session_configs,
     get_dataset_from_request,
 )
+from generators.models import gcp_data_engineering_agent
 from generators.models.grpc_proxy import PROXY_QUEUES
 from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 
 import threading
-from util.context import rpc_id_var
+from util.context import (
+    confined_session_dir_var,
+    enable_server_session_confinement,
+    rpc_id_var,
+)
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+    read_confined_text,
+    safe_session_path,
+)
 from util import get_SessionManager
 
 
 SESSIONMANAGER = get_SessionManager()
 
+# Server default and maximum time limit (in seconds) for set_up_script and
+# tear_down_script. Set EVALBENCH_SCRIPT_TIMEOUT_SECONDS to override.
+SCRIPT_TIMEOUT_ENV = "EVALBENCH_SCRIPT_TIMEOUT_SECONDS"
+DEFAULT_SCRIPT_TIMEOUT_SECONDS = 1800.0
+
+
+def server_script_timeout_seconds() -> float:
+    """Returns the server default and cap for script timeouts in seconds."""
+    raw = os.environ.get(SCRIPT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_SCRIPT_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as e:
+        raise ValueError(
+            f"{SCRIPT_TIMEOUT_ENV} must be a positive number of seconds, "
+            f"got {raw!r}."
+        ) from e
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(
+            f"{SCRIPT_TIMEOUT_ENV} must be a finite number greater than 0, "
+            f"got {raw!r}."
+        )
+    return val
+
 
 class EmptyEvalResultError(Exception):
     """Raised when an Eval run produces no result rows — a client/config issue,
     not a server fault. Translated to gRPC FAILED_PRECONDITION."""
+
+
+class SetUpScriptError(Exception):
+    """Raised when set_up_script fails, so that the evaluation does not run on
+    a broken set-up. Translated to gRPC FAILED_PRECONDITION."""
+
+    def __init__(self, script_path: str, return_code: int, timeout_seconds: float):
+        if return_code == TIMEOUT_RETURN_CODE:
+            reason = f"timed out after {timeout_seconds:g}s (script_timeout)"
+        else:
+            reason = f"failed with return code {return_code}"
+        super().__init__(
+            f"set_up_script '{script_path}' {reason}. The evaluation did not "
+            "run. The script output is in the server log and in "
+            "setup_execution.log of the session directory.")
+
+
+async def _run_script_off_loop(
+    script_path: str,
+    session_dir: str,
+    label: str,
+    timeout_seconds: float,
+    executor=None,
+) -> int:
+    """Runs a set-up or tear-down script on the evaluation thread pool.
+
+    run_script blocks until the script exits. A direct call from an RPC
+    handler stops the event loop, and every other RPC of the server waits.
+
+    If the RPC is cancelled, the script continues in its thread. The timeout
+    is the limit of that time.
+    """
+    pool = get_eval_executor() if executor is None else executor
+    ctx = contextvars.copy_context()
+    return await pool.run(ctx.run, functools.partial(
+        run_script, script_path, session_dir, label,
+        timeout_seconds=timeout_seconds,
+        allowed_env_names=server_script_env_names()))
 
 
 class ReportingError(RuntimeError):
@@ -146,6 +237,18 @@ def _guarded_handler(
             stream_response(handler.unary_stream), **kwargs)
     return grpc.unary_unary_rpc_method_handler(
         unary_response(handler.unary_unary), **kwargs)
+
+
+_SESSION_CREATING_METHODS = frozenset({
+    "Ping",
+    "Connect",
+    "EvalConfig",
+})
+
+
+def _rpc_method_name(method: str) -> str:
+    """Returns the bare RPC method name from a full gRPC method path."""
+    return method.rsplit("/", 1)[-1]
 
 
 class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
@@ -226,6 +329,12 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
             await context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
                 "The caller is not permitted to use this server.")
+        elif caller is None:
+            logging.warning(
+                "Rejecting RPC %s: missing ALTS caller identity.", method)
+            await context.abort(
+                grpc.StatusCode.UNAUTHENTICATED,
+                "Missing authenticated ALTS caller identity.")
         elif policy.allowed_callers:
             logging.warning(
                 "RPC %s: caller %r is not in %s. %s=%s rejects this caller.",
@@ -242,33 +351,44 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
         caller: Optional[str],
         context: grpc.aio.ServicerContext,
     ) -> None:
-        """Creates the session for the caller, or checks that the caller owns it.
+        """Opens or validates the session for `method` and `caller`.
 
-        Aborts the RPC if the policy rejects a caller that is not the owner.
+        Only Ping, Connect, and EvalConfig create a new session. Execution and
+        input-listing RPCs require an existing live session. On all ALTS
+        servers (including log mode), only the session owner may use it.
+        Pre-restart disk tombstones are rejected in all modes.
         """
-        session = SESSIONMANAGER.create_session(session_id, owner=caller)
+        can_create = _rpc_method_name(method) in _SESSION_CREATING_METHODS
+        if can_create:
+            session = SESSIONMANAGER.create_session(session_id, owner=caller)
+        else:
+            session = SESSIONMANAGER.get_session(session_id)
+            if session is None:
+                logging.warning(
+                    "Rejecting RPC %s: session %s does not exist.",
+                    method, session_id)
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Session not configured",
+                )
+
         policy = self.caller_policy
         owner = session.get("owner")
-        if policy is None or owner == caller:
-            return
-        if not policy.enforce:
+        if session.get("tombstone") or (policy is not None and owner is None):
+            # The server restarted and restored this directory from disk as a
+            # reaper-only tombstone without its config or owner. Return the
+            # same status and details as an unconfigured session so that a
+            # client recovers by starting a new session.
             logging.warning(
-                "RPC %s: caller %r uses session %s of owner %r. %s=%s "
-                "rejects this RPC.",
-                method, caller, session_id, owner,
-                callerauth.CALLER_CHECK_SETTING, callerauth.ENFORCE)
-            return
-        logging.warning(
-            "Rejecting RPC %s: caller %r uses session %s of owner %r.",
-            method, caller, session_id, owner)
-        if owner is None:
-            # The server restarted, and restored this session from disk
-            # without its config and its owner. This is the status of an RPC
-            # on a session without a config, with the same details, so that
-            # a client recovers in the same way: it starts a new session.
+                "Rejecting RPC %s: session %s is a pre-restart tombstone.",
+                method, session_id)
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION, "Session not configured")
-        else:
+
+        if policy is not None and owner != caller:
+            logging.warning(
+                "Rejecting RPC %s: caller %r uses session %s of owner %r.",
+                method, caller, session_id, owner)
             await context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
                 "The session belongs to a different caller.")
@@ -315,21 +435,119 @@ def _load_client_dataset(dataset_config_json, config) -> dict:
     )
 
 
+_SCRIPT_CONFIG_KEYS = ("set_up_script", "tear_down_script")
+
+
+class _ScriptCallerNotPermittedError(PermissionError):
+    """Raised when a caller is not permitted to run setup/teardown scripts."""
+
+
+def _configured_scripts(config) -> list[tuple[str, object]]:
+    """Returns (key, value) for each configured setup/teardown script."""
+    if not isinstance(config, dict):
+        return []
+    return [
+        (key, config[key])
+        for key in _SCRIPT_CONFIG_KEYS
+        if key in config and config[key] is not None and config[key] != ""
+    ]
+
+
+def _check_script_caller(
+    rpc_name: str,
+    config,
+    caller_policy: Optional[callerauth.CallerPolicy],
+    caller: Optional[str],
+) -> None:
+    """Checks that `caller` may run scripts requested by `config`."""
+    scripts = _configured_scripts(config)
+    if not scripts or caller_policy is None:
+        return
+    if caller_policy.permits_scripts(caller):
+        return
+    keys = ", ".join(key for key, _ in scripts)
+    missing_setting = (
+        callerauth.ALLOWED_CALLERS_SETTING
+        if caller is not None
+        and caller in caller_policy.script_allowed_callers
+        else callerauth.SCRIPT_ALLOWED_CALLERS_SETTING
+    )
+    if caller_policy.enforce:
+        logging.warning(
+            "Rejecting %s: caller %r requested %s, but is not in %s.",
+            rpc_name,
+            caller,
+            keys,
+            missing_setting,
+        )
+        raise _ScriptCallerNotPermittedError(
+            "The caller is not permitted to run setup or teardown scripts."
+        )
+    logging.warning(
+        "%s: caller %r requested %s, but is not in %s. %s=%s rejects "
+        "this RPC.",
+        rpc_name,
+        caller,
+        keys,
+        missing_setting,
+        callerauth.CALLER_CHECK_SETTING,
+        callerauth.ENFORCE,
+    )
+
+
+def _validate_script_paths(config, session_dir: str) -> dict[str, str]:
+    """Validates configured script paths stay inside `session_dir`."""
+    resolved: dict[str, str] = {}
+    for key, value in _configured_scripts(config):
+        resolved[key] = safe_script_path(session_dir, value)
+    return resolved
+
+
 def _run_tear_down_script(
-    config: Optional[dict], session_dir: Optional[str]
+    config: Optional[dict],
+    session_dir: Optional[str],
+    timeout_seconds: Optional[float] = None,
 ) -> None:
     if not config or not session_dir:
         return
     tear_down_script = config.get("tear_down_script")
-    if not tear_down_script:
+    if tear_down_script is None or tear_down_script == "":
         return
-    if os.path.exists(tear_down_script):
+    try:
+        resolved_script = safe_script_path(session_dir, tear_down_script)
+    except ValueError as e:
+        logging.warning("Eval: Refusing to run tear_down_script: %s", e)
+        return
+    if os.path.isfile(resolved_script):
         logging.info(
-            f"Eval: Executing tear_down_script '{tear_down_script}'")
-        run_script(tear_down_script, session_dir, "teardown")
+            f"Eval: Executing tear_down_script '{resolved_script}'")
+        run_script(
+            resolved_script,
+            session_dir,
+            "teardown",
+            timeout_seconds=timeout_seconds,
+            allowed_env_names=server_script_env_names(),
+        )
     else:
         logging.error(
-            f"Eval: Cannot run tear_down_script, file not found at '{tear_down_script}'")
+            f"Eval: Cannot run tear_down_script, file not found at '{resolved_script}'")
+
+
+async def _run_tear_down_script_off_loop(
+    config: Optional[dict],
+    session_dir: Optional[str],
+    timeout_seconds: float,
+    executor=None,
+) -> None:
+    """Runs tear_down_script on the chosen evaluation thread pool."""
+    # A run without the script has no work for the pool.
+    if not config or not config.get("tear_down_script"):
+        return
+    pool = get_eval_executor() if executor is None else executor
+    ctx = contextvars.copy_context()
+    await pool.run(ctx.run, functools.partial(
+        _run_tear_down_script, config, session_dir,
+        timeout_seconds=timeout_seconds))
 
 
 class _InvalidEvalConfigError(ValueError):
@@ -344,7 +562,76 @@ _EVAL_CONFIG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 
 
-def _apply_eval_config(request, session_id: str) -> None:
+# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py without importing
+# eval_server (whose top-level logging setup mutates the absl handler).
+_MAX_YAML_RESOURCE_BYTES = 32 * 1024 * 1024
+_SESSION_PATH_CONFINEMENT_MESSAGE = (
+    "Configured path must stay inside the session directory."
+)
+
+
+def _has_invalid_fs_chars(path: str) -> bool:
+    """Returns True if `path` contains NUL bytes or lone surrogates."""
+    if "\x00" in path:
+        return True
+    try:
+        os.fsencode(path)
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _resolve_rpc_session_dir(session_id: object) -> str:
+    """Validates `session_id` and returns its normalized session directory."""
+    if session_id in (None, ""):
+        raise ValueError(f"Invalid session_id: {session_id!r}")
+    valid_id = validate_session_id(session_id)
+    return os.path.normpath(os.path.join(SESSION_RESOURCES_PATH, valid_id))
+
+
+def _is_session_scoped_path(path: str) -> bool:
+    """Returns True if `path` targets a session resource root or `google3/`."""
+    if not path:
+        return False
+    if _has_invalid_fs_chars(path):
+        return True
+    if path.startswith("google3/") or path.startswith(SESSION_ROOTS):
+        return True
+    norm_root = os.path.normpath(os.path.abspath(SESSION_RESOURCES_PATH))
+    roots = [norm_root]
+    for sroot in SESSION_ROOTS:
+        trimmed = os.path.normpath(sroot)
+        if trimmed not in roots:
+            roots.append(trimmed)
+    for root in roots:
+        if path == root or path.startswith(root + os.sep):
+            return True
+        stripped = root.lstrip("/")
+        if stripped and (
+            path == "//" + stripped or path.startswith("//" + stripped + "/")
+        ):
+            return True
+    # Resolve relative paths against cwd too (matching util.config.load_yaml_config)
+    # so `../tmp_sessions/<victim>/...` cannot bypass session confinement.
+    abs_path = os.path.abspath(path)
+    real_path = os.path.realpath(path)
+    for root in roots:
+        for resolved_root in (root, os.path.realpath(root)):
+            for candidate in (abs_path, real_path):
+                try:
+                    if os.path.commonpath([resolved_root, candidate]) == resolved_root:
+                        return True
+                except ValueError:
+                    continue
+    return False
+
+
+def _apply_eval_config(
+    request,
+    session_id: str,
+    caller_policy: Optional[callerauth.CallerPolicy] = None,
+    caller: Optional[str] = None,
+) -> None:
     """Validates, rewrites, and writes EvalConfig resources off the event loop."""
     resource_map = {r.address: r.address for r in request.resources}
     try:
@@ -355,28 +642,134 @@ def _apply_eval_config(request, session_id: str) -> None:
     try:
         # A run config that is sent here may only set run settings.
         reject_server_owned_settings(experiment_config)
+        if isinstance(experiment_config, dict):
+            get_script_timeout(experiment_config)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
-    session_dir = os.path.normpath(
-        os.path.join(SESSION_RESOURCES_PATH, session_id)
+    _check_script_caller("EvalConfig", experiment_config, caller_policy, caller)
+    try:
+        session_dir = _resolve_rpc_session_dir(session_id)
+    except ValueError as e:
+        logging.warning("EvalConfig rejected invalid session_id %r.", session_id)
+        raise _InvalidEvalConfigError("Missing or invalid session_id") from e
+
+    # Inspect raw referenced paths before rewriting or normpath so `..`
+    # segments (e.g. `google3/../../<own_sid>/x`) and NUL bytes cannot hide.
+    raw_referenced_yaml = _referenced_yaml_paths(experiment_config)
+    raw_top_level_models = (
+        {
+            key: experiment_config[key]
+            for key in MODEL_CONFIG_KEYS
+            if key in experiment_config
+        }
+        if isinstance(experiment_config, dict)
+        else {}
     )
-    referenced_yaml = {
-        os.path.normpath(path)
-        if os.path.isabs(path)
-        else os.path.normpath(os.path.join(session_dir, path))
-        for path in _referenced_yaml_paths(experiment_config)
-    }
+    for raw_path in raw_referenced_yaml:
+        if _has_invalid_fs_chars(raw_path):
+            logging.warning(
+                "EvalConfig rejected config path with invalid characters."
+            )
+            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+        if raw_path.startswith("google3/") and ".." in pathlib.PurePath(raw_path).parts:
+            logging.warning(
+                "EvalConfig rejected config path with traversal: %r", raw_path
+            )
+            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+
     update_google3_relative_paths(experiment_config, session_id, resource_map)
+    try:
+        _validate_script_paths(experiment_config, session_dir)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected script path: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+
+    # Confine top-level model configs for containerized runs before
+    # set_session_configs or write_resource_files touch disk.
+    is_containerized = isinstance(
+        experiment_config, dict
+    ) and containerization_requested(experiment_config)
+    container_model_canonical_paths: set[str] = set()
+    if is_containerized:
+        for key, raw_val in raw_top_level_models.items():
+            if not isinstance(raw_val, str) or (
+                key == "simulated_user_model_config" and not raw_val
+            ):
+                continue
+            post_val = experiment_config.get(key)
+            if (
+                _has_invalid_fs_chars(raw_val)
+                or ".." in pathlib.PurePath(raw_val).parts
+            ):
+                logging.warning(
+                    "EvalConfig rejected containerized %s path: %r",
+                    key,
+                    raw_val,
+                )
+                raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+            try:
+                canonical_model = safe_session_path(session_dir, post_val)
+            except SessionPathConfinementError as e:
+                logging.warning(
+                    "EvalConfig rejected containerized %s path %r: %s",
+                    key,
+                    post_val,
+                    e,
+                )
+                raise _InvalidEvalConfigError(
+                    _SESSION_PATH_CONFINEMENT_MESSAGE
+                ) from e
+            container_model_canonical_paths.add(canonical_model)
+
+    post_referenced_yaml = _referenced_yaml_paths(experiment_config)
+    for ref_path in post_referenced_yaml:
+        if _has_invalid_fs_chars(ref_path):
+            logging.warning(
+                "EvalConfig rejected config path with invalid characters."
+            )
+            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+    # Used only to match uploaded non-.yaml resource names, never for
+    # confinement checks or joining bare relative paths to `session_dir`.
+    # Do not call realpath on unvalidated paths here (avoids symlink oracles).
+    norm_post_referenced_yaml = {
+        os.path.normpath(path) for path in post_referenced_yaml
+    }
     validated_yaml_paths: set[str] = set()
     for resource in request.resources:
+        if _has_invalid_fs_chars(resource.address):
+            logging.warning(
+                "EvalConfig rejected resource address with invalid characters."
+            )
+            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+        try:
+            safe_resource = safe_resource_path(session_id, resource.address)
+        except ValueError as e:
+            logging.warning("EvalConfig rejected resources: %s", e)
+            raise _InvalidEvalConfigError(str(e)) from e
         resource_path = os.path.normpath(
             os.path.join(session_dir, resource.address)
         )
         if (
             resource.address.lower().endswith((".yaml", ".yml"))
-            or resource_path in referenced_yaml
+            or resource.address in raw_referenced_yaml
+            or resource_path in norm_post_referenced_yaml
+            or safe_resource in norm_post_referenced_yaml
         ):
+            if (
+                is_containerized
+                and safe_resource in container_model_canonical_paths
+                and len(resource.content) > MAX_SHIPPED_RESOURCE_BYTES
+            ):
+                logging.warning(
+                    "EvalConfig rejected oversized YAML resource %r "
+                    "(%d bytes).",
+                    resource.address,
+                    len(resource.content),
+                )
+                raise _InvalidEvalConfigError(
+                    f"YAML resource exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes."
+                )
             try:
                 yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
             except (UnicodeDecodeError, yaml.YAMLError) as e:
@@ -384,20 +777,61 @@ def _apply_eval_config(request, session_id: str) -> None:
                     f"EvalConfig rejected invalid YAML resource "
                     f"{resource.address!r}: {e}")
                 raise _InvalidEvalConfigError(str(e)) from e
-            validated_yaml_paths.add(resource_path)
+            validated_yaml_paths.add(safe_resource)
             update_google3_relative_paths(
                 yaml_config, session_id, resource_map)
             resource.content = yaml.dump(yaml_config).encode("utf-8")
-    for ref_path in referenced_yaml - validated_yaml_paths:
-        if is_session_resource_path(ref_path) and os.path.isfile(ref_path):
-            try:
-                with open(ref_path, encoding="utf-8") as conf_data:
-                    yaml.safe_load(conf_data)
-            except (UnicodeDecodeError, yaml.YAMLError) as e:
-                logging.warning(
-                    f"EvalConfig rejected invalid YAML resource "
-                    f"{ref_path!r}: {e}")
-                raise _InvalidEvalConfigError(str(e)) from e
+    for ref_path in post_referenced_yaml:
+        if not _is_session_scoped_path(ref_path):
+            continue
+        try:
+            canonical = safe_session_path(session_dir, ref_path)
+        except SessionPathConfinementError as e:
+            logging.warning(
+                "EvalConfig rejected confined YAML resource %r: %s",
+                ref_path,
+                e,
+            )
+            raise _InvalidEvalConfigError(
+                _SESSION_PATH_CONFINEMENT_MESSAGE
+            ) from e
+        if canonical in validated_yaml_paths:
+            continue
+        max_bytes = (
+            MAX_SHIPPED_RESOURCE_BYTES
+            if (is_containerized and canonical in container_model_canonical_paths)
+            else _MAX_YAML_RESOURCE_BYTES
+        )
+        try:
+            content = read_confined_text(
+                session_dir, ref_path, max_bytes=max_bytes
+            )
+            yaml.safe_load(content)
+        except FileNotFoundError:
+            continue
+        except (SessionPathConfinementError, IsADirectoryError) as e:
+            logging.warning(
+                "EvalConfig rejected confined YAML resource %r: %s",
+                ref_path,
+                e,
+            )
+            raise _InvalidEvalConfigError(
+                _SESSION_PATH_CONFINEMENT_MESSAGE
+            ) from e
+        except ConfinedFileTooLargeError as e:
+            logging.warning(
+                "EvalConfig rejected oversized YAML resource %r: %s",
+                ref_path,
+                e,
+            )
+            raise _InvalidEvalConfigError(
+                f"YAML resource exceeds {max_bytes} bytes."
+            ) from e
+        except (UnicodeDecodeError, yaml.YAMLError) as e:
+            logging.warning(
+                f"EvalConfig rejected invalid YAML resource "
+                f"{ref_path!r}: {e}")
+            raise _InvalidEvalConfigError(str(e)) from e
     session = SESSIONMANAGER.get_session(session_id)
     try:
         SESSIONMANAGER.write_resource_files(session_id, request.resources)
@@ -414,11 +848,24 @@ def _apply_eval_config(request, session_id: str) -> None:
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     """A gRPC servicer that handles EvalService requests."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        caller_policy: Optional[callerauth.CallerPolicy] = None,
+        allow_local_dea_env: bool = False,
+    ) -> None:
         super().__init__()
+        self.caller_policy = caller_policy
         logging.info("EvalBench v1.0.0")
+        # Validate server script timeout setting at startup so bad values fail fast.
+        server_script_timeout_seconds()
         # The configs of a session come from the client.
         class_loader.restrict_custom_classes()
+        enable_server_session_confinement()
+        # Client-supplied configs must not target local HTTP ports on the
+        # server unless the operator explicitly opted in at startup.
+        gcp_data_engineering_agent.configure_server_local_model_env(
+            allow_local=allow_local_dea_env
+        )
         try:
             containerization_allowed = is_containerization_allowed()
         except ValueError as e:
@@ -477,10 +924,26 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         context,
     ) -> eval_response_pb2.EvalResponse:
         session_id = rpc_id_var.get()
-        session = SESSIONMANAGER.get_session(session_id)
-        if session is not None:
+        try:
+            session = SESSIONMANAGER.acquire_config_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting Connect RPC for session %s: session is active.",
+                session_id,
+            )
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Session is currently active",
+            )
+        if session is None:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
+            )
+        try:
             session["streaming_eval"] = request.streaming_eval
             session["bidirectional_stream"] = request.bidirectional_stream
+        finally:
+            SESSIONMANAGER.release_config_lock(session_id)
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
     async def EvalConfig(
@@ -490,15 +953,52 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> eval_response_pb2.EvalResponse:
         session_id = rpc_id_var.get()
         try:
+            _resolve_rpc_session_dir(session_id)
+        except ValueError:
+            logging.warning(
+                "Rejecting EvalConfig RPC: invalid session_id %r", session_id
+            )
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "Missing or invalid session_id",
+            )
+            return eval_response_pb2.EvalResponse()
+        caller = (
+            callerauth.alts_identity(context.auth_context())
+            if self.caller_policy is not None
+            else None
+        )
+        try:
+            session = SESSIONMANAGER.acquire_config_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting EvalConfig RPC for session %s: session is active.",
+                session_id,
+            )
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Session is currently active",
+            )
+        if session is None:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
+            )
+        try:
             await asyncio.get_running_loop().run_in_executor(
                 _EVAL_CONFIG_EXECUTOR,
                 contextvars.copy_context().run,
                 _apply_eval_config,
                 request,
                 session_id,
+                self.caller_policy,
+                caller,
             )
+        except _ScriptCallerNotPermittedError as e:
+            await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(e))
         except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        finally:
+            SESSIONMANAGER.release_config_lock(session_id)
         return eval_response_pb2.EvalResponse(response="ack", session_id=session_id)
 
     async def ListEvalInputs(
@@ -506,8 +1006,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         request,
         context,
     ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
-        session = SESSIONMANAGER.get_session(rpc_id_var.get())
-        logging.info("Retrieving Evals for: %s.", rpc_id_var.get())
+        session_id = rpc_id_var.get()
+        session = SESSIONMANAGER.get_session(session_id)
+        if session is None or session.get("tombstone") or "config" not in session:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
+            )
+        logging.info("Retrieving Evals for: %s.", session_id)
         experiment_config = session["config"]
         # dataset_config is optional: some orchestrators drive their work from
         # the run config itself, in which case load_dataset_from_json returns {}.
@@ -528,11 +1033,35 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # it through its context, and a containerized run stops its cases.
         rpc_cancelled = new_rpc_token()
         session_id = rpc_id_var.get()
-        config = None
-        session_dir = None
-        set_up_ran = False
         try:
-            session = SESSIONMANAGER.get_session(session_id)
+            session_dir = _resolve_rpc_session_dir(session_id)
+        except ValueError:
+            logging.warning(
+                "Rejecting Eval RPC: invalid session_id %r", session_id
+            )
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details("Missing or invalid session_id")
+            return eval_response_pb2.EvalResponse()
+        config = None
+        set_up_ran = False
+        executor = None
+        script_timeout = DEFAULT_SCRIPT_TIMEOUT_SECONDS
+        try:
+            session = SESSIONMANAGER.acquire_execution_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting Eval RPC for session %s: session is already active.",
+                session_id,
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session is already active")
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+        if session is None:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session not configured")
+            return eval_response_pb2.EvalResponse()
+        token = confined_session_dir_var.set(session_dir)
+        try:
             config, db_configs, model_config, setup_config = load_session_configs(
                 session)
             if config is None:
@@ -541,7 +1070,29 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 return eval_response_pb2.EvalResponse()
 
             config["session_id"] = session_id
-            session_dir = os.path.join(SESSION_RESOURCES_PATH, session_id)
+            server_limit = server_script_timeout_seconds()
+            try:
+                script_timeout = get_script_timeout(
+                    config, default=server_limit, max_seconds=server_limit)
+            except ValueError as e:
+                logging.warning(f"Eval rejected invalid script_timeout: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
+
+            caller = (
+                callerauth.alts_identity(context.auth_context())
+                if self.caller_policy is not None
+                else None
+            )
+            _check_script_caller("Eval", config, self.caller_policy, caller)
+            try:
+                resolved_scripts = _validate_script_paths(config, session_dir)
+            except ValueError as e:
+                logging.warning(f"Eval rejected script path: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
 
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
@@ -586,13 +1137,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else get_eval_executor()
             )
 
-            set_up_script = config.get("set_up_script")
+            set_up_script = resolved_scripts.get("set_up_script")
             if set_up_script:
-                if os.path.exists(set_up_script):
+                if os.path.isfile(set_up_script):
                     logging.info(
                         f"Eval: Executing set_up_script '{set_up_script}'")
                     set_up_ran = True
-                    run_script(set_up_script, session_dir, "setup")
+                    return_code = await _run_script_off_loop(
+                        set_up_script, session_dir, "setup", script_timeout,
+                        executor=executor)
+                    if return_code != 0:
+                        raise SetUpScriptError(
+                            set_up_script, return_code, script_timeout)
                 else:
                     logging.error(
                         f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
@@ -659,7 +1215,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             else:
                 response = f"{job_id}"
 
-            _run_tear_down_script(config, session_dir)
+            await _run_tear_down_script_off_loop(
+                config, session_dir, script_timeout, executor=executor)
 
             # A containerized case that produced no result has a row in the
             # results but no scores, so the summary does not show it. The
@@ -692,17 +1249,66 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 f"before it finished.")
             raise
 
+        except _ScriptCallerNotPermittedError as e:
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except SetUpScriptError as e:
+            logging.warning(f"Eval did not run: {e}")
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except class_loader.CustomClassNotPermittedError as e:
             logging.warning(f"Eval rejected a custom class: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
+        except gcp_data_engineering_agent.LocalModelEnvNotPermittedError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning(f"Eval rejected DEA local model_env: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except (
+            gcp_data_engineering_agent.InvalidDeaConfigError,
+            gcp_data_engineering_agent.InvalidDeaConfigTypeError,
+        ) as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning(f"Eval rejected invalid DEA config: {e}")
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except (SessionPathConfinementError, ConfinedFileTooLargeError) as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning("Eval rejected confined path or resource: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except SessionConfinementContextError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.error("Eval missing confined session context: %s", e)
+            context.set_code(grpc.StatusCode.INTERNAL)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
         except SlotWaitTimedOut as e:
             if set_up_ran:
-                await asyncio.to_thread(
-                    _run_tear_down_script, config, session_dir
-                )
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
             details = str(e) or "Timed out waiting for a worker-pool slot."
             logging.warning(
                 "Eval RPC for session %s timed out waiting for capacity: %s",
@@ -748,6 +1354,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             logging.exception(
                 f"gRPC Eval failed for config/dataset '{display_config}': {e}")
             raise
+        finally:
+            try:
+                confined_session_dir_var.reset(token)
+            finally:
+                SESSIONMANAGER.release_execution_lock(session_id)
 
     async def Interact(
         self,
@@ -755,9 +1366,49 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         context: grpc.ServicerContext,
     ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
         """Bidirectional stream linking Google3 Agents to Evalbench Orchestrators."""
-
         session_id = rpc_id_var.get()
-        session = SESSIONMANAGER.get_session(session_id)
+        try:
+            session_dir = _resolve_rpc_session_dir(session_id)
+        except ValueError:
+            logging.warning(
+                "Rejecting Interact RPC: invalid session_id %r", session_id
+            )
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details("Missing or invalid session_id")
+            return
+        try:
+            session = SESSIONMANAGER.acquire_execution_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting Interact RPC for session %s: session is already active.",
+                session_id,
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session is already active")
+            return
+        if session is None:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session not configured")
+            return
+        try:
+            async with contextlib.aclosing(
+                self._interact_locked(
+                    session_id, session, session_dir, request_iterator, context
+                )
+            ) as responses:
+                async for response in responses:
+                    yield response
+        finally:
+            SESSIONMANAGER.release_execution_lock(session_id)
+
+    async def _interact_locked(
+        self,
+        session_id: str,
+        session: dict,
+        session_dir: str,
+        request_iterator: AsyncIterator[eval_request_pb2.EvalInputRequest],
+        context: grpc.ServicerContext,
+    ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
         config, db_configs, model_config, setup_config = load_session_configs(
             session)
 
@@ -812,16 +1463,30 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         if num_evals and int(num_evals) > 0:
             dataset = dataset[:int(num_evals)]
 
-        orchestrator = get_orchestrator(
-            config, db_configs, setup_config, report_progress=True)
-        executor = get_eval_executor()
-        ctx = contextvars.copy_context()
-
+        # Keep set/reset synchronous (no await/yield) so closing this async
+        # generator from another task cannot fail ContextVar.reset().
+        token = confined_session_dir_var.set(session_dir)
         try:
-            PROXY_QUEUES[session_id] = (in_queue, out_queue)
+            orchestrator = get_orchestrator(
+                config, db_configs, setup_config, report_progress=True)
+            ctx = contextvars.copy_context()
+        except (SessionPathConfinementError, ConfinedFileTooLargeError) as e:
+            logging.warning(
+                "Interact rejected confined path or resource: %s", e
+            )
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
+        finally:
+            confined_session_dir_var.reset(token)
+        executor = get_eval_executor()
+
+        queue_entry = (in_queue, out_queue)
+        try:
+            PROXY_QUEUES[session_id] = queue_entry
 
             def _cleanup_on_drop(ctx):
-                if session_id in PROXY_QUEUES:
+                if PROXY_QUEUES.get(session_id) is queue_entry:
                     PROXY_QUEUES.pop(session_id, None)
                     logging.info(
                         f"Cleaned up proxy queues for session {session_id} via disconnect callback")
@@ -856,6 +1521,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         "Evaluator task finished for session %s.", session_id)
                     try:
                         eval_task.result()  # Propagate exceptions
+                    except (
+                        SessionPathConfinementError,
+                        ConfinedFileTooLargeError,
+                    ) as e:
+                        logging.warning(
+                            "Interact rejected confined path or resource: %s",
+                            e,
+                        )
+                        read_task.cancel()
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
                     except Exception as e:
                         logging.error(
                             "Orchestrator/Evaluator task failed: %s", e, exc_info=True)
@@ -941,8 +1618,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         finally:
             # Clean up the global registry to prevent memory leaks.
-            PROXY_QUEUES.pop(session_id, None)
-            logging.info(f"Cleaned up proxy queues for session {session_id}")
+            if PROXY_QUEUES.get(session_id) is queue_entry:
+                PROXY_QUEUES.pop(session_id, None)
+                logging.info(f"Cleaned up proxy queues for session {session_id}")
 
     async def AgentInteract(
         self,
@@ -953,7 +1631,48 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         AgentEvaluator.
         """
         session_id = rpc_id_var.get()
-        session = SESSIONMANAGER.get_session(session_id)
+        try:
+            session_dir = _resolve_rpc_session_dir(session_id)
+        except ValueError:
+            logging.warning(
+                "Rejecting AgentInteract RPC: invalid session_id %r", session_id
+            )
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details("Missing or invalid session_id")
+            return
+        try:
+            session = SESSIONMANAGER.acquire_execution_lock(session_id)
+        except SessionActiveError:
+            logging.warning(
+                "Rejecting AgentInteract RPC for session %s: session is already active.",
+                session_id,
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session is already active")
+            return
+        if session is None:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Session not configured")
+            return
+        try:
+            async with contextlib.aclosing(
+                self._agent_interact_locked(
+                    session_id, session, session_dir, request_iterator, context
+                )
+            ) as responses:
+                async for response in responses:
+                    yield response
+        finally:
+            SESSIONMANAGER.release_execution_lock(session_id)
+
+    async def _agent_interact_locked(
+        self,
+        session_id: str,
+        session: dict,
+        session_dir: str,
+        request_iterator: AsyncIterator[eval_agent_pb2.AgentStreamMessage],
+        context: grpc.ServicerContext,
+    ) -> AsyncGenerator[eval_agent_pb2.AgentStreamMessage, None]:
         config, db_configs, model_config, setup_config = load_session_configs(
             session
         )
@@ -997,7 +1716,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         config["agent_inboxes"] = inboxes
         config["agent_out_queue"] = out_queue
-        AGENT_GRPC_PROXY_QUEUES[session_id] = (inboxes, out_queue)
+        queue_entry = (inboxes, out_queue)
 
         # Load dataset and instantiate orchestrator
         dataset_config_json = config.get("dataset_config")
@@ -1011,16 +1730,31 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         if num_evals and int(num_evals) > 0:
             dataset = dataset[:int(num_evals)]
 
-        orchestrator = get_orchestrator(
-            config, db_configs, setup_config, report_progress=True
-        )
+        # Keep set/reset synchronous (no await/yield) so closing this async
+        # generator from another task cannot fail ContextVar.reset().
+        token = confined_session_dir_var.set(session_dir)
+        try:
+            orchestrator = get_orchestrator(
+                config, db_configs, setup_config, report_progress=True
+            )
+            ctx = contextvars.copy_context()
+        except (SessionPathConfinementError, ConfinedFileTooLargeError) as e:
+            logging.warning(
+                "AgentInteract rejected confined path or resource: %s", e
+            )
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
+        finally:
+            confined_session_dir_var.reset(token)
         executor = get_eval_executor()
-        ctx = contextvars.copy_context()
 
         read_task = None
         try:
+            AGENT_GRPC_PROXY_QUEUES[session_id] = queue_entry
+
             def _cleanup_on_drop(ctx):
-                if session_id in AGENT_GRPC_PROXY_QUEUES:
+                if AGENT_GRPC_PROXY_QUEUES.get(session_id) is queue_entry:
                     AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
                     logging.info(
                         "Cleaned up agent proxy queues for session %s",
@@ -1091,6 +1825,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except (
+                        SessionPathConfinementError,
+                        ConfinedFileTooLargeError,
+                    ) as e:
+                        logging.warning(
+                            "AgentInteract rejected confined path or "
+                            "resource: %s",
+                            e,
+                        )
+                        context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
                     except ReportingConfigError as e:
                         logging.warning(
                             "AgentInteract rejected invalid reporting config: %s",
@@ -1179,11 +1925,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         finally:
             if read_task is not None and not read_task.done():
                 read_task.cancel()
-            AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
-            logging.info(
-                "Cleaned up agent proxy queues for session %s",
-                session_id,
-            )
+            if AGENT_GRPC_PROXY_QUEUES.get(session_id) is queue_entry:
+                AGENT_GRPC_PROXY_QUEUES.pop(session_id, None)
+                logging.info(
+                    "Cleaned up agent proxy queues for session %s",
+                    session_id,
+                )
 
 
 def _summary_count(value) -> float | int:

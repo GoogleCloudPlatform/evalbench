@@ -1,3 +1,4 @@
+from . import mcp_client
 from .agent_cli import AgentCliGenerator
 from .tool_naming import canonicalize_gemini_tool_name
 import subprocess
@@ -6,10 +7,7 @@ import json
 import logging
 import re
 import shutil
-import sys
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 # Quota and server errors in a Gemini "[API Error: ...]" message. A bare
 # "quota" does not match, because a missing quota project is a config error.
@@ -57,12 +55,8 @@ class GeminiCliGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         # If running via eval_server.py (gRPC), use session-specific path in shared volume
-        if sys.argv[0].endswith("eval_server.py"):
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+        if self._is_shared_sandbox():
+            session_id = self._server_session_id()
             self.fake_home = os.path.join("/tmp_sessions", session_id, "fake_home")
         else:
             self.fake_home = os.path.abspath(os.path.join(".venv", "fake_home"))
@@ -408,6 +402,10 @@ class GeminiCliGenerator(AgentCliGenerator):
                 del current_settings["mcpServers"][server]
 
         for server_name, config in mcp_servers_config.items():
+            # Gemini CLI sends Google credentials to httpUrl or url directly.
+            mcp_client.validate_google_credentials_mcp_config(
+                config, url_keys=("httpUrl", "url")
+            )
             current_settings["mcpServers"][server_name] = config
 
         with open(settings_path, "w") as f:
@@ -894,11 +892,18 @@ class GeminiCliGenerator(AgentCliGenerator):
         if cli_cmd.yolo:
             command.append("--yolo")
 
+        # The CLI reads a prompt that starts with `-` as an option, so such a
+        # prompt gets a space in front. The other forms do not work with each
+        # CLI version: with `--` before the prompt, Gemini CLI 0.25.1 finds
+        # no prompt, and `--prompt=` adds a deprecation warning to the reply.
+        prompt = cli_cmd.prompt
+        if prompt.startswith("-"):
+            prompt = " " + prompt
         command.extend(
             [
                 "--output-format",
                 "stream-json",
-                cli_cmd.prompt,
+                prompt,
             ]
         )
 

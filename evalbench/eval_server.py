@@ -3,7 +3,7 @@ import sys
 from absl import logging
 
 import logging as py_logging
-from util.context import rpc_id_var
+from util.context import enable_server_session_confinement, rpc_id_var
 
 
 # --- Logging Initialization (MUST happen before other imports) ---
@@ -53,8 +53,6 @@ from util import bindhost
 from util import callerauth
 from util import health
 from util.config import disable_yaml_env_expansion
-from eval_service import EvalServicer
-from eval_service import SessionManagerInterceptor
 from evalproto import eval_service_pb2_grpc
 
 _LOCALHOST = flags.DEFINE_bool(
@@ -63,6 +61,13 @@ _LOCALHOST = flags.DEFINE_bool(
     "Serve without ALTS on the loopback interface. ALTS is only available on "
     "GCP, so this is useful for local testing. Set EVALBENCH_HOST to bind "
     "another interface.",
+)
+_ALLOW_LOCAL_DEA_ENV = flags.DEFINE_bool(
+    "allow_local_dea_env",
+    False,
+    "Allow DataEngineeringAgentGenerator model_env='local' on this server. "
+    "Disabled by default so client configs cannot target local ports on "
+    "the eval server.",
 )
 
 PORT = os.getenv("PORT", 50051)
@@ -78,11 +83,17 @@ async def _serve():
     """Starts the server."""
     logging.info("Starting server")
     disable_yaml_env_expansion()
+    enable_server_session_confinement()
 
     # Only ALTS gives the identity of a caller, so only the ALTS server has a
     # caller policy. Settings that give no usable policy stop the start here.
     use_alts = not _LOCALHOST.value
     caller_policy = callerauth.CallerPolicy.from_env() if use_alts else None
+
+    # Import eval_service after caller policy validation so invalid settings
+    # exit before loading heavy dependencies and reach supervisord FATAL.
+    from eval_service import EvalServicer
+    from eval_service import SessionManagerInterceptor
 
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
@@ -99,7 +110,11 @@ async def _serve():
             ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
         ],
     )
-    servicer = EvalServicer()
+    servicer = (
+        EvalServicer(caller_policy=caller_policy, allow_local_dea_env=True)
+        if _ALLOW_LOCAL_DEA_ENV.value
+        else EvalServicer(caller_policy=caller_policy)
+    )
     eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
     host = bindhost.resolve_bind_host(
         localhost=_LOCALHOST.value,
@@ -116,10 +131,24 @@ async def _serve():
     else:
         logging.info("Using ALTS server credentials")
         logging.info(
-            "Caller check: %s. Permitted callers: %s",
+            "Caller check: %s. Permitted callers: %s. "
+            "Permitted script callers: %s",
             callerauth.ENFORCE if caller_policy.enforce else callerauth.LOG,
             ", ".join(sorted(caller_policy.allowed_callers)) or "none",
+            ", ".join(sorted(caller_policy.script_allowed_callers)) or "none",
         )
+        if caller_policy.allowed_callers:
+            unlisted_script_callers = sorted(
+                caller_policy.script_allowed_callers
+                - caller_policy.allowed_callers
+            )
+            if unlisted_script_callers:
+                logging.warning(
+                    "%s includes callers not in %s: %s",
+                    callerauth.SCRIPT_ALLOWED_CALLERS_SETTING,
+                    callerauth.ALLOWED_CALLERS_SETTING,
+                    ", ".join(unlisted_script_callers),
+                )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)
 

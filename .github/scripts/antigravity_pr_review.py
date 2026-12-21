@@ -56,6 +56,11 @@ MAX_EMBEDDED_DIFF_CHARS = 120_000
 MAX_FILE_CONTENT_CHARS = 80_000
 MAX_AGENT_MODEL_CALLS = 40
 MAX_AGENT_TOOL_CALLS = 80
+# Matches the planner default API retry count and extends context compaction
+# retries (which otherwise stop after 4 attempts and abort the whole run).
+# Leave initial_sleep_duration_ms, exponential_multiplier, and jitter_range
+# unset so backend defaults are preserved.
+MAX_API_RETRIES = 8
 MAX_PR_FILES_PAGES = 30
 
 Severity = Literal["critical", "high", "medium", "low"]
@@ -1070,7 +1075,11 @@ def build_agent_config(
         LocalAgentConfig,
     )
     from google.antigravity.hooks import policy
-    from google.antigravity.types import BudgetConfig
+    from google.antigravity.types import (
+        BudgetConfig,
+        ModelAPIRetryConfig,
+        RetryConfig,
+    )
 
     skills_dir = repo_root / "skills"
     filesystem_builtin_tools = [
@@ -1134,6 +1143,9 @@ def build_agent_config(
         budget_config=BudgetConfig(
             max_model_calls=MAX_AGENT_MODEL_CALLS,
             max_tool_calls=MAX_AGENT_TOOL_CALLS,
+        ),
+        retry_config=RetryConfig(
+            api_retry=ModelAPIRetryConfig(max_retries=MAX_API_RETRIES),
         ),
         **auth_kwargs,
     )
@@ -1636,11 +1648,28 @@ async def run_from_env() -> int:
     return 0
 
 
+def _escape_github_workflow_command_value(value: str) -> str:
+    """Escapes a message for a GitHub Actions workflow command."""
+    return (
+        value.replace("%", "%25")
+        .replace("\r", "%0D")
+        .replace("\n", "%0A")
+    )
+
+
 def main() -> int:
     try:
         return asyncio.run(run_from_env())
     except Exception as exc:
         LOGGER.error("EvalBench PR review failed: %s", exc, exc_info=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            detail = str(exc)
+            message = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+            escaped = _escape_github_workflow_command_value(message)
+            print(
+                f"::error title=EvalBench PR review failed::{escaped}",
+                flush=True,
+            )
         return 1
 
 

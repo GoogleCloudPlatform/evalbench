@@ -7,7 +7,7 @@ dataset_format: gemini-cli-format
 # Orchestrator Configuration
 orchestrator: geminicli
 model_config: datasets/model_configs/gemini_cli_fake_model.yaml
-simulated_user_model_config: datasets/model_configs/gemini_2.5_pro_model.yaml
+simulated_user_model_config: datasets/model_configs/gemini_4_neon_model.yaml
 
 # Per-scenario evaluation timeout duration (e.g., '300s', '5m', '1h30m')
 eval_case_timeout: 5m

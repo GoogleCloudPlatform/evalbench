@@ -59,6 +59,12 @@ spec:
         # `connector_class` in client configs. Empty blocks all custom classes.
         - name: EVALBENCH_CUSTOM_CLASS_MODULES
           value: ""
+        # Optional Secret for caller policy settings (EVALBENCH_CALLER_CHECK,
+        # EVALBENCH_ALLOWED_CALLERS).
+        envFrom:
+        - secretRef:
+            name: evalbench-caller-policy
+            optional: true
         imagePullPolicy: Always
         name: evalbench-test-eval
         # go/gke-shipshape

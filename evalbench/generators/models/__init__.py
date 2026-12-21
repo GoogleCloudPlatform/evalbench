@@ -31,7 +31,8 @@ def _get_grpc_proxy(config):
 
 def _get_agent_grpc_proxy(config):
     from .agent_grpc_proxy import AgentGrpcProxyGenerator
-    return AgentGrpcProxyGenerator(config)
+    # The session ID comes from the RPC context, not from the model config.
+    return AgentGrpcProxyGenerator(config, session_id=rpc_id_var.get(None))
 
 
 def get_generator(global_models, model_config_path: str, db: DB = None):

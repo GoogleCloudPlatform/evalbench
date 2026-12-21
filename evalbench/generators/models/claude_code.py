@@ -12,8 +12,6 @@ import threading
 import time
 from typing import Optional, Union, Dict, List
 import uuid
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 # Session sandboxes under eval_server.py. The volume is shared across sessions.
 SESSIONS_ROOT = "/tmp_sessions"
@@ -42,11 +40,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # If running via eval_server.py (gRPC), use session-specific path in shared volume
         self._shared_sandbox = self._is_shared_sandbox()
         if self._shared_sandbox:
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+            session_id = self._server_session_id()
             self.fake_home = os.path.join(
                 SESSIONS_ROOT, session_id, "fake_home")
         else:
@@ -335,6 +329,8 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         config.pop("oauth", None)
 
         if auth_provider == "google_credentials":
+            # Claude Code sends the token to this URL on every connection.
+            mcp_client.validate_google_credentials_url(config.get("url"))
             headers = config.get("headers", {}) or {}
 
             # Refresh the token on every MCP connection via `headersHelper`.
@@ -880,8 +876,9 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         else:
             command = [cli]
 
-        # -p "prompt" for non-interactive single-prompt mode
-        command.extend(["-p", cli_cmd.prompt])
+        # -p for non-interactive single-prompt mode. The prompt is the last
+        # argument (see below).
+        command.append("-p")
 
         # Auto-accept all tool uses (like --yolo in Gemini CLI)
         command.append("--dangerously-skip-permissions")
@@ -910,6 +907,10 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         if allowed_tools:
             for tool in allowed_tools:
                 command.extend(["--allowedTools", tool])
+
+        # `--` ends the options. Without it, the CLI reads a prompt that
+        # starts with `-` as an option.
+        command.extend(["--", cli_cmd.prompt])
 
         # Claude Code refuses --dangerously-skip-permissions when running as
         # root.  Wrap with `su` to drop privileges to a non-root user.

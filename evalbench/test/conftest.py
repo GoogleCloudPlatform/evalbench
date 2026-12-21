@@ -1,8 +1,13 @@
 """Fixtures for all tests in this directory."""
 
+import sys
+
 import pytest
 
 from util import class_loader
+from util import context
+
+_DEA_MODULE = "generators.models.gcp_data_engineering_agent"
 
 
 @pytest.fixture(autouse=True)
@@ -14,3 +19,39 @@ def _restore_custom_class_limit():
     restricted = class_loader._restricted
     yield
     class_loader._restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_dea_local_env_restriction():
+    """Resets the DEA local model_env server restriction after each test.
+
+    EvalServicer and the container case runner restrict model_env='local' for
+    the process; restoring prevents state from leaking across tests. Looking up
+    the module lazily avoids eagerly importing A2A/GCP dependencies for
+    unrelated tests.
+    """
+    mod = sys.modules.get(_DEA_MODULE)
+    restricted = mod._local_env_restricted if mod is not None else False
+    allowed_by_flag = (
+        mod._local_env_allowed_by_flag if mod is not None else False
+    )
+    yield
+    mod = sys.modules.get(_DEA_MODULE)
+    if mod is not None:
+        mod._local_env_restricted = restricted
+        mod._local_env_allowed_by_flag = allowed_by_flag
+
+
+@pytest.fixture(autouse=True)
+def _restore_server_session_confinement():
+    """Resets server session confinement state after each test.
+
+    EvalServicer and eval_server enable confinement for the process.
+    """
+    enabled = context._server_session_confinement_enabled
+    prev_session_dir = context.confined_session_dir_var.get()
+    try:
+        yield
+    finally:
+        context.confined_session_dir_var.set(prev_session_dir)
+        context._server_session_confinement_enabled = enabled

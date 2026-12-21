@@ -3,9 +3,8 @@
 `case_runner.py` is what the eval-case container actually executes, so these
 run the real script as a subprocess: they cover the sentinel discipline (result
 on stdout, logs on stderr) that the orchestrator depends on to get results back
-out of pod logs. The `noop_agent` generator stands in for Claude Code so the
-whole path -- spec load, AgentEvaluator, scoring, payload emit -- runs without
-launching a CLI or calling a model.
+out of pod logs. Tests use `noop_agent` or a local CLI stub so they never
+call a live model.
 """
 
 import contextlib
@@ -17,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -151,11 +151,13 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         )
         env["EVALBENCH_CASE_ID"] = "test-case"
         env["EVALBENCH_WORKER_POOL"] = "pool-a"
+        env["HOME"] = self.tmp
+        env["PATH"] = self.tmp + os.pathsep + env["PATH"]
         return subprocess.run(
             [sys.executable, _CASE_RUNNER, f"--case_dir={case_dir}"],
             capture_output=True,
             text=True,
-            cwd=_REPO_ROOT,
+            cwd=self.tmp,
             env=env,
             timeout=300,
         )
@@ -189,6 +191,53 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(payload["scoring_results"], [])
         self.assertIn("agent_version", payload)
 
+    def test_gemini_cli_resumes_in_the_case_sandbox(self):
+        version = "@google/gemini-cli@0.73.0"
+        model = self._write_yaml("gemini.yaml", {
+            "generator": "gemini_cli",
+            "gemini_cli_version": version,
+            "env": {"GOOGLE_GENAI_USE_VERTEXAI": "true"},
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "Hello", "max_turns": 2},
+            config=dict(self.config, orchestrator="geminicli", model_config=model),
+        )
+        # Only stub npm. The real generator creates the sandbox, parses the
+        # stream and passes the first turn's session ID to the second turn.
+        npm = os.path.join(self.tmp, "npm")
+        with open(npm, "w") as f:
+            f.write(textwrap.dedent('''\
+                #!/bin/sh
+                set -eu
+                test -f "$GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+                test "$GOOGLE_GENAI_USE_VERTEXAI" = true
+                echo '{"type":"init","session_id":"case-session"}'
+                if [ ! -f "$HOME/last_args" ]; then
+                    echo '{"type":"tool_use","tool_id":"1","tool_name":"write_file"}'
+                    echo '{"type":"tool_result","tool_id":"1","status":"success"}'
+                fi
+                printf '%s\\n' "$@" > "$HOME/last_args"
+                echo '{"type":"message","role":"assistant","content":"Hello!"}'
+                echo '{"type":"result","stats":{}}'
+            '''))
+        os.chmod(npm, 0o700)
+
+        proc = self._run(case_dir)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNone(payload["error"])
+        self.assertEqual(payload["agent_version"], version)
+        row, = payload["agent_results"]
+        self.assertEqual(row["returncode"], 0, row["stderr"])
+        self.assertEqual(json.loads(row["stdout"])["response"], "Hello!")
+        self.assertEqual(row["accumulated_tools"], ["write_file"])
+        self.assertIsNone(row["fake_home"])
+        with open(os.path.join(self.tmp, ".venv", "fake_home", "last_args")) as f:
+            args = f.read().splitlines()
+        self.assertIn(version, args)
+        self.assertEqual(args[args.index("--resume") + 1], "case-session")
+
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
         case_dir = self._case_dir({"id": "cuj_01", "starting_prompt": "hi"})
         proc = self._run(case_dir)
@@ -220,10 +269,23 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         self.assertEqual(payload["agent_results"], [])
 
     def test_a_case_that_produces_no_row_is_reported_as_failed(self):
-        # The evaluator swallows an exception raised while running the
-        # scenario and returns no row. Exiting 0 with no error made the case
-        # count as a success and vanish from the run. Use a pod-local scorer
-        # (`skills_best_practices` without `skills_dir`) so it runs in-pod.
+        # A missing starting prompt raises during scenario execution,
+        # before an execution record can be produced.
+        case_dir = self._case_dir(
+            {"id": "cuj_01", "max_turns": 1})
+        proc = self._run(case_dir)
+
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNotNone(payload, proc.stderr)
+        self.assertEqual(payload["agent_results"], [])
+        self.assertEqual(payload["scoring_results"], [])
+        self.assertIn("produced no result row", payload["error"])
+        self.assertIn("starting_prompt", payload["error"])
+        self.assertEqual(proc.returncode, 1)
+
+    def test_scorer_failure_preserves_execution_evidence(self):
+        # A scorer-construction failure must not discard a completed
+        # execution or represent it as a valid scoring verdict.
         config = dict(self.config, scorers={"skills_best_practices": {}})
         case_dir = self._case_dir(
             {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
@@ -232,11 +294,57 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
 
         payload = extract_result_payload(proc.stdout)
         self.assertIsNotNone(payload, proc.stderr)
-        self.assertEqual(payload["agent_results"], [])
-        self.assertIn("produced no result row", payload["error"])
-        # The cause the evaluator logged travels with it.
-        self.assertIn("model_config is required", payload["error"])
-        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(payload["error"])
+
+        self.assertEqual(len(payload["agent_results"]), 1)
+        execution = payload["agent_results"][0]
+        self.assertEqual(execution["eval_id"], "cuj_01")
+        self.assertEqual(execution["returncode"], 0)
+        self.assertIsNone(execution["generated_error"])
+
+        self.assertEqual(len(payload["scoring_results"]), 1)
+        row = payload["scoring_results"][0]
+        self.assertEqual(row["id"], "cuj_01")
+        self.assertEqual(row["comparator"], "skills_best_practices")
+        self.assertEqual(row["score"], 0)
+        self.assertIn("model_config is required", row["comparison_error"])
+        self.assertIsNone(row["generated_error"])
+
+    def test_scorer_failure_preserves_independent_score(self):
+        config = dict(self.config, scorers={
+            "broken_skills": {
+                "type": "skills_best_practices",
+            },
+            "skills_best_practices": {
+                "model_config": self.user_model,
+            },
+        })
+        case_dir = self._case_dir(
+            {"id": "cuj_01", "starting_prompt": "hello", "max_turns": 1},
+            config=config)
+        proc = self._run(case_dir)
+
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNotNone(payload, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(payload["error"])
+        self.assertEqual(len(payload["agent_results"]), 1)
+        self.assertEqual(len(payload["scoring_results"]), 2)
+
+        rows = {
+            row["comparator"]: row
+            for row in payload["scoring_results"]
+        }
+        self.assertEqual(set(rows), {"broken_skills", "skills_best_practices"})
+        self.assertEqual(rows["broken_skills"]["score"], 0)
+        self.assertIn(
+            "model_config is required",
+            rows["broken_skills"]["comparison_error"])
+        self.assertIsNone(rows["skills_best_practices"]["comparison_error"])
+        self.assertEqual(rows["skills_best_practices"]["score"], 100)
+        self.assertIsNone(rows["broken_skills"]["generated_error"])
+        self.assertIsNone(rows["skills_best_practices"]["generated_error"])
 
     def test_creates_the_scenario_work_dir(self):
         work_dir = os.path.join(self.tmp, "work", "cuj")

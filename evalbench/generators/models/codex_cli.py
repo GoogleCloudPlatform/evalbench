@@ -10,8 +10,6 @@ import shutil
 import threading
 import time
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 
 _SECRET_MANAGER_PATH_RE = re.compile(
@@ -78,11 +76,7 @@ class CodexCliGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         if self._is_shared_sandbox():
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+            session_id = self._server_session_id()
             self.fake_home = os.path.join(
                 "/tmp_sessions", session_id, "fake_home")
         else:
@@ -623,6 +617,8 @@ class CodexCliGenerator(AgentCliGenerator):
 
         auth_provider = config.get("authProviderType")
         if auth_provider == "google_credentials" and "Authorization" not in headers:
+            # Codex sends the token to this URL on every turn.
+            mcp_client.validate_google_credentials_url(url)
             # Supply the bearer token via `bearer_token_env_var` rather than a
             # static header so it can be refreshed on every turn: each
             # `codex exec` is a fresh process that re-reads the env var, and
@@ -922,7 +918,9 @@ class CodexCliGenerator(AgentCliGenerator):
         if self.profile:
             command.extend(["--profile", self.profile])
 
-        command.append(cli_cmd.prompt)
+        # `--` ends the options. Without it, the CLI reads a prompt that
+        # starts with `-` as an option.
+        command.extend(["--", cli_cmd.prompt])
 
         logging.info(f"Running Codex CLI: {' '.join(command)}")
 

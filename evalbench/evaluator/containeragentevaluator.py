@@ -7,9 +7,8 @@ server pod, it packages each scenario (or each trial when `num_trials > 1`) as
 an `EvalCaseSpec`, dispatches it to a container on a worker pool (round-robin),
 and collects the rows the container produced.
 
-Only Claude Code is supported today: it is the generator whose sandbox
-(a shared `fake_home`, `--fork-session` to keep concurrent scenarios from
-colliding) benefits most from real per-case isolation.
+Claude Code and Gemini CLI each get a fresh sandbox home per case. All
+turns of a scenario run in the same container so the CLI can resume its session.
 """
 
 from typing import Any, Optional
@@ -24,6 +23,8 @@ import math
 import os
 import sys
 import threading
+
+import yaml
 
 from container.backend import (
     CaseResult,
@@ -47,18 +48,27 @@ from container.pool_router import (
 )
 from container.spec import (
     EvalCaseSpec,
+    MAX_SHIPPED_RESOURCE_BYTES,
     expected_pod_comparators,
     partition_scorers,
 )
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
 from util.config import get_eval_case_timeout, load_yaml_config
-from util.context import rpc_id_var
+from util.context import (
+    confined_session_dir_var,
+    is_server_session_confinement_enabled,
+)
 from util.eval_executor import size_from_env
-from util.sessionmgr import SESSION_RESOURCES_PATH, validate_session_id
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+    read_confined_text,
+)
 from work.agentscorework import AgentScoreWork
 
-SUPPORTED_GENERATORS = frozenset({"claude_code"})
+SUPPORTED_GENERATORS = frozenset({"claude_code", "gemini_cli"})
 
 # Max concurrent threads for server-side scoring of completed case rows.
 _SERVER_SCORING_MAX_WORKERS = 10
@@ -122,7 +132,9 @@ class ContainerAgentEvaluator:
             raise ValueError(
                 "ContainerAgentEvaluator requires `containerization.enabled: true`")
 
-        self.generator_name = self._validate_generator(config)
+        self.generator_name = self._validate_generator(
+            config, allowed_root=self._confined_session_dir()
+        )
         self.num_trials = _check_num_trials(
             config.get("num_trials", 1), "the run config")
         # Slots are process-wide: the server runs many eval sessions at once
@@ -148,20 +160,90 @@ class ContainerAgentEvaluator:
         self.expected_trials: dict[str, int] = {}
 
     @staticmethod
-    def _validate_generator(config: dict) -> str:
+    def _is_eval_server_argv() -> bool:
+        return bool(
+            sys.argv
+            and isinstance(sys.argv[0], str)
+            and os.path.basename(sys.argv[0]) == "eval_server.py"
+        )
+
+    @classmethod
+    def _confined_session_dir(cls) -> Optional[str]:
+        """Returns the request's confined session directory, or None locally.
+
+        In server mode (when server session confinement is enabled or when
+        invoked via `eval_server.py`), raises `SessionConfinementContextError`
+        if no session directory is bound in `confined_session_dir_var` instead
+        of falling back to `.venv`, `config["session_id"]`, `rpc_id_var`, or
+        `"default"`.
+        """
+        session_dir = confined_session_dir_var.get()
+        if session_dir is not None:
+            if not isinstance(session_dir, str) or not session_dir.strip():
+                raise SessionConfinementContextError(
+                    "Server mode requires a non-empty confined session "
+                    "directory."
+                )
+            return session_dir
+        if (
+            is_server_session_confinement_enabled()
+            or cls._is_eval_server_argv()
+        ):
+            raise SessionConfinementContextError(
+                "Session directory confinement is required in server mode, "
+                "but no confined session directory is bound in context."
+            )
+        return None
+
+    @staticmethod
+    def _validate_generator(
+        config: dict, allowed_root: Optional[str] = None
+    ) -> str:
         """Checks the model config names a supported generator.
 
-        Reads the YAML rather than instantiating the generator: constructing
-        `ClaudeCodeGenerator` sets up a sandbox home, copies credentials and
-        starts MCP servers, all of which belong in the case container, not the
-        orchestrator.
+        Read the YAML without constructing the generator. Sandbox and MCP
+        setup belong in the case container, not on the eval server.
         """
+        if allowed_root is None and (
+            is_server_session_confinement_enabled()
+            or ContainerAgentEvaluator._is_eval_server_argv()
+        ):
+            raise SessionConfinementContextError(
+                "Session directory confinement is required in server mode."
+            )
         model_config_path = config.get("model_config")
         if not isinstance(model_config_path, str):
             raise ValueError(
                 "Containerized agent evaluation requires `model_config` to be "
                 "a path to a model YAML")
-        model_config = load_yaml_config(model_config_path) or {}
+        if allowed_root is not None:
+            try:
+                raw_yaml = read_confined_text(
+                    allowed_root,
+                    model_config_path,
+                    max_bytes=MAX_SHIPPED_RESOURCE_BYTES,
+                )
+            except (SessionPathConfinementError, IsADirectoryError) as e:
+                raise SessionPathConfinementError(
+                    f"Model config {model_config_path} "
+                    f"(outside session directory)"
+                ) from e
+            except ConfinedFileTooLargeError as e:
+                raise ConfinedFileTooLargeError(
+                    f"Model config {model_config_path} exceeds "
+                    f"{MAX_SHIPPED_RESOURCE_BYTES} bytes."
+                ) from e
+            except UnicodeDecodeError as e:
+                raise ValueError(
+                    f"Model config {model_config_path} is not valid UTF-8."
+                ) from e
+            model_config = yaml.safe_load(raw_yaml) or {}
+        else:
+            model_config = load_yaml_config(model_config_path) or {}
+        if not isinstance(model_config, dict):
+            raise ValueError(
+                f"Model config {model_config_path} must be a YAML mapping."
+            )
         if model_config.get("generator_class"):
             # get_generator uses `generator_class` and ignores `generator`.
             raise ValueError(
@@ -914,7 +996,10 @@ class ContainerAgentEvaluator:
         job_id: str,
         run_time: datetime.datetime,
     ) -> list[EvalCaseSpec]:
-        session_dir = self._session_dir()
+        confined_root = self._confined_session_dir()
+        session_dir = (
+            confined_root if confined_root is not None else self._session_dir()
+        )
         run_time_iso = run_time.isoformat()
         return [
             EvalCaseSpec.build(
@@ -923,6 +1008,7 @@ class ContainerAgentEvaluator:
                 job_id=job_id,
                 run_time_iso=run_time_iso,
                 session_dir=session_dir,
+                allowed_root=confined_root,
             )
             for scenario in scenarios
         ]
@@ -930,15 +1016,13 @@ class ContainerAgentEvaluator:
     def _session_dir(self) -> Optional[str]:
         """Where this run's `env_files/` live, mirroring the CLI generators.
 
-        Under the gRPC server each session gets `<SESSION_RESOURCES_PATH>/<id>`;
-        a local run keeps them next to the sandbox home in `.venv`.
+        Under the gRPC server this comes strictly from
+        `confined_session_dir_var` (failing closed if unset); a local run keeps
+        them next to the sandbox home in `.venv`.
         """
-        if sys.argv and sys.argv[0].endswith("eval_server.py"):
-            session_id = (
-                self.config.get("session_id") or rpc_id_var.get() or "default"
-            )
-            validate_session_id(session_id)
-            return os.path.join(SESSION_RESOURCES_PATH, session_id)
+        confined = self._confined_session_dir()
+        if confined is not None:
+            return confined
         local = os.path.abspath(".venv")
         return local if os.path.isdir(local) else None
 
