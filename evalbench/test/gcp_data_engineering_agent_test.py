@@ -1258,11 +1258,11 @@ async def _call_eval_rpc_with_dea_config(
         if False:
             yield None
 
-    token = rpc_id_var.set("dea-grpc-sess")
+    token = rpc_id_var.set("dea-grpc-session-0123456789ab")
     try:
         with patch.object(
             eval_service.SESSIONMANAGER,
-            "get_session",
+            "acquire_execution_lock",
             return_value={"streaming_eval": False},
         ), patch.object(
             eval_service,
@@ -1281,7 +1281,7 @@ async def test_eval_rpc_returns_permission_denied_for_blocked_local_dea_env(
 ):
     monkeypatch.delenv(ALLOW_LOCAL_MODEL_ENV_SETTING, raising=False)
     monkeypatch.setattr(eval_service, "SESSION_RESOURCES_PATH", str(tmp_path))
-    session_dir = tmp_path / "dea-grpc-sess"
+    session_dir = tmp_path / "dea-grpc-session-0123456789ab"
     session_dir.mkdir()
     setup_script = session_dir / "setup.sh"
     teardown_script = session_dir / "teardown.sh"
@@ -1303,7 +1303,7 @@ async def test_eval_rpc_returns_permission_denied_for_blocked_local_dea_env(
             teardown_script=str(teardown_script),
         )
 
-    assert response.session_id == "dea-grpc-sess"
+    assert response.session_id == "dea-grpc-session-0123456789ab"
     context.set_code.assert_called_once_with(grpc.StatusCode.PERMISSION_DENIED)
     details = context.set_details.call_args[0][0]
     assert "model_env='local' is disabled" in details
@@ -1333,7 +1333,7 @@ async def test_eval_rpc_returns_invalid_argument_for_invalid_dea_config(
     servicer = EvalServicer(allow_local_dea_env=allow_local)
     response, context = await _call_eval_rpc_with_dea_config(servicer, bad_cfg)
 
-    assert response.session_id == "dea-grpc-sess"
+    assert response.session_id == "dea-grpc-session-0123456789ab"
     context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
     assert expected_substr in context.set_details.call_args[0][0]
 
