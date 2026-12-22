@@ -7,6 +7,8 @@ URL or command.
 
 import functools
 import re
+from typing import Any
+import urllib.parse
 
 import anyio
 
@@ -15,6 +17,17 @@ from mcp import StdioServerParameters
 from mcp.client.session import ClientSession
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
+
+from util.config import redact_secrets
+from util.netguard import is_mcp_tools_restricted
+
+from .mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+    _make_restricted_httpx_client_factory,
+    _unwrap_mcp_tools_error,
+    _validate_timeout,
+)
 
 
 class McpToolsError(Exception):
@@ -164,22 +177,115 @@ def auth_headers(server_config: dict) -> dict | None:
     return headers or None
 
 
+_SCHEME_WITH_SLASHES_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.ASCII
+)
+
+
+def _validate_http_url(raw_url: Any) -> str:
+    """Validates an explicit HTTP(S) MCP URL without altering its path."""
+    if not isinstance(raw_url, str):
+        raise McpToolsInvalidConfigError(
+            f"MCP server URL must be a string, got {type(raw_url).__name__}"
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+        raise McpToolsInvalidConfigError(
+            "MCP server URL must not contain control characters"
+        )
+    stripped_url = raw_url.strip(" ")
+    if not stripped_url:
+        raise McpToolsInvalidConfigError("MCP server URL must not be empty")
+    if any(ch.isspace() for ch in stripped_url) or "\\" in stripped_url:
+        raise McpToolsInvalidConfigError(
+            "MCP server URL contains invalid whitespace or backslash characters"
+        )
+
+    scheme_match = _SCHEME_WITH_SLASHES_RE.match(stripped_url)
+    if not scheme_match:
+        raise McpToolsInvalidConfigError(
+            "MCP server URL must include an http:// or https:// scheme"
+        )
+    scheme = scheme_match.group(1).lower()
+    if scheme not in ("http", "https"):
+        raise McpToolsInvalidConfigError(
+            f"Unsupported MCP server URL scheme '{scheme}'"
+        )
+    normalized = f"{scheme}://{scheme_match.group(2)}"
+
+    try:
+        parsed = urllib.parse.urlsplit(normalized)
+    except ValueError as exc:
+        raise McpToolsInvalidConfigError(
+            "MCP server URL is not a valid URL"
+        ) from exc
+
+    if not parsed.hostname:
+        raise McpToolsInvalidConfigError(
+            "MCP server URL must include a hostname"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise McpToolsInvalidConfigError(
+            "MCP server URL has an invalid port"
+        ) from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise McpToolsInvalidConfigError(
+            "MCP server URL port must be between 1 and 65535"
+        )
+
+    if is_mcp_tools_restricted():
+        if parsed.scheme != "https":
+            raise McpToolsNotPermittedError(
+                "Only https:// URLs are permitted for MCP tool sources "
+                "on eval_server"
+            )
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+            raise McpToolsNotPermittedError(
+                "URLs with userinfo are not permitted for MCP tool "
+                "sources on eval_server"
+            )
+
+    return normalized
+
+
 def fetch_tools_http(
-    raw_url: str, headers: dict | None = None, timeout: int = 30
+    raw_url: str, headers: dict | None = None, timeout: float = 30
 ) -> list[mcp_types.Tool]:
     """``tools/list`` over Streamable HTTP."""
-    url = (raw_url or "").strip()
+    effective_timeout = _validate_timeout(timeout)
+    url = _validate_http_url(raw_url)
+    policy_errors: list[McpToolsNotPermittedError] = []
     try:
         return anyio.run(
-            functools.partial(_async_fetch_http, url, headers, timeout)
+            functools.partial(
+                _async_fetch_http,
+                url,
+                headers,
+                effective_timeout,
+                policy_errors,
+            )
         )
     except McpToolsError:
         raise
-    except Exception as e:
-        err = _format_error(e)
-        raise McpToolsError(
-            f"Failed to fetch tools from {url}: {err}"
-        ) from e
+    except BaseException as e:
+        mcp_err = _unwrap_mcp_tools_error(e)
+        if mcp_err is e:
+            raise
+        if mcp_err is not None:
+            raise mcp_err from None
+        if policy_errors:
+            raise policy_errors[0] from None
+        if isinstance(e, Exception):
+            err = _format_error(e)
+            raise McpToolsError(
+                f"Failed to fetch tools from {redact_secrets(url)}: {err}"
+            ) from e
+        raise
 
 
 def fetch_tools_stdio(
@@ -187,6 +293,14 @@ def fetch_tools_stdio(
     cwd: str | None = None,
 ) -> list[mcp_types.Tool]:
     """``tools/list`` from a locally launched MCP server over stdio."""
+    if is_mcp_tools_restricted():
+        raise McpToolsNotPermittedError(
+            "MCP stdio tool sources are disabled on eval_server"
+        )
+    if not isinstance(command, str) or not command:
+        raise McpToolsInvalidConfigError(
+            "MCP stdio tool source requires a non-empty string 'command'"
+        )
     server_params = StdioServerParameters(
         command=command, args=list(args or []), env=env, cwd=cwd
     )
@@ -196,23 +310,41 @@ def fetch_tools_stdio(
         )
     except McpToolsError:
         raise
-    except Exception as e:
-        err = _format_error(e)
-        raise McpToolsError(
-            f"Failed to fetch tools from stdio server '{command}': {err}"
-        ) from e
+    except BaseException as e:
+        mcp_err = _unwrap_mcp_tools_error(e)
+        if mcp_err is e:
+            raise
+        if mcp_err is not None:
+            raise mcp_err from None
+        if isinstance(e, Exception):
+            err = _format_error(e)
+            raise McpToolsError(
+                f"Failed to fetch tools from stdio server '{command}': {err}"
+            ) from e
+        raise
 
 
 async def _async_fetch_http(
-    url: str, headers: dict | None, timeout: int
+    url: str,
+    headers: dict | None,
+    timeout: float,
+    policy_errors: list[McpToolsNotPermittedError] | None = None,
 ) -> list[mcp_types.Tool]:
-    async with streamablehttp_client(
-        url, headers=headers, timeout=timeout
-    ) as streams:
-        reader, writer, _ = streams
-        async with ClientSession(reader, writer) as session:
-            await session.initialize()
-            tools_response = await session.list_tools()
+    client_kwargs: dict[str, Any] = {
+        "headers": headers,
+        "timeout": timeout,
+        "sse_read_timeout": timeout,
+    }
+    if is_mcp_tools_restricted():
+        client_kwargs["httpx_client_factory"] = (
+            _make_restricted_httpx_client_factory(policy_errors)
+        )
+    with anyio.fail_after(timeout):
+        async with streamablehttp_client(url, **client_kwargs) as streams:
+            reader, writer, _ = streams
+            async with ClientSession(reader, writer) as session:
+                await session.initialize()
+                tools_response = await session.list_tools()
     return list(tools_response.tools)
 
 

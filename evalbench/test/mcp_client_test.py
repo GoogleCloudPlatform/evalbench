@@ -1,15 +1,29 @@
-"""Unit tests for mcp_client auth and scope extraction."""
+"""Unit tests for mcp_client auth, scope extraction, and SSRF restrictions."""
 
+import socket
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
+import httpcore
+
+from generators.models import mcp_client, mcp_tools
+from generators.models.agent_cli import AgentCliGenerator
 from generators.models.mcp_client import (
     McpToolsError,
     auth_headers,
     extract_mcp_oauth_scopes,
+    fetch_tools_http,
+    fetch_tools_stdio,
     validate_google_credentials_url,
     validate_oauth_scopes,
 )
+from generators.models.mcp_tools import (
+    MAX_RESTRICTED_TIMEOUT_SECONDS,
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
+from util import netguard
 
 
 class ExtractMcpOauthScopesTest(unittest.TestCase):
@@ -244,6 +258,208 @@ class ValidateGoogleCredentialsUrlTest(unittest.TestCase):
                 with self.assertRaises(ValueError) as ctx:
                     validate_google_credentials_url(url)
                 self.assertIn("cannot use google_credentials auth", str(ctx.exception))
+
+
+class _RedirectDummyStream(httpcore.AsyncNetworkStream):
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        chunk = self._payload[:max_bytes]
+        self._payload = self._payload[max_bytes:]
+        return chunk
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def start_tls(
+        self, ssl_context, server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return self
+
+    def get_extra_info(self, info: str):
+        return None
+
+
+class _SingleStreamBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, stream: httpcore.AsyncNetworkStream):
+        self._stream = stream
+
+    async def connect_tcp(
+        self, host: str, port: int, timeout: float | None = None,
+        local_address: str | None = None, socket_options=None,
+    ) -> httpcore.AsyncNetworkStream:
+        return self._stream
+
+    async def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options=None
+    ) -> httpcore.AsyncNetworkStream:
+        raise AssertionError("connect_unix_socket must not be called")
+
+    async def sleep(self, seconds: float) -> None:
+        await anyio.sleep(seconds)
+
+
+class FetchToolsServerRestrictionsTest(unittest.TestCase):
+    """Tests SSRF guard, URL/timeout validation, and stdio blocking in mcp_client."""
+
+    def test_invalid_urls_and_timeouts_raise_invalid_config(self):
+        for bad_url in (
+            "",
+            "   ",
+            None,
+            123,
+            "example.com/mcp",
+            "file:///etc/passwd",
+            "ftp://example.com/mcp",
+            "https:///mcp",
+            "https://example.com:0/mcp",
+            "https://example.com:99999/mcp",
+            "https://example.com/mcp\r\nX-Injected: 1",
+            "https://example.com /mcp",
+            "https://example.com\\@internal/mcp",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    fetch_tools_http(bad_url)
+
+        for bad_timeout in (True, False, None, "30", 0, -5, float("nan"), float("inf")):
+            with self.subTest(timeout=bad_timeout):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    fetch_tools_http("https://example.com/mcp", timeout=bad_timeout)
+
+    def test_restricted_http_rejects_non_https_and_userinfo(self):
+        netguard.restrict_mcp_tools()
+        for url in (
+            "http://169.254.169.254/latest/meta-data/",
+            "HTTP://example.com/mcp",
+            "http://localhost:8080/mcp",
+            "https://user:secret@example.com/mcp",
+            "https://@example.com/mcp",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(McpToolsNotPermittedError):
+                    fetch_tools_http(url)
+
+    def test_restricted_http_preserves_path_caps_timeout_and_passes_factory(self):
+        netguard.restrict_mcp_tools()
+        captured = {}
+
+        def _fake_streamable(url, **kwargs):
+            captured["url"] = url
+            captured["kwargs"] = kwargs
+            raise RuntimeError("stop")
+
+        with patch.object(
+            mcp_client, "streamablehttp_client", side_effect=_fake_streamable
+        ):
+            with self.assertRaises(McpToolsError):
+                fetch_tools_http(
+                    "https://example.googleapis.com/custom/path",
+                    headers={"X-Test": "1"},
+                    timeout=999,
+                )
+
+        self.assertEqual(
+            captured["url"], "https://example.googleapis.com/custom/path"
+        )
+        self.assertEqual(captured["kwargs"]["headers"], {"X-Test": "1"})
+        self.assertEqual(
+            captured["kwargs"]["timeout"], MAX_RESTRICTED_TIMEOUT_SECONDS
+        )
+        self.assertEqual(
+            captured["kwargs"]["sse_read_timeout"],
+            MAX_RESTRICTED_TIMEOUT_SECONDS,
+        )
+        self.assertIn("httpx_client_factory", captured["kwargs"])
+
+    def test_restricted_http_blocks_private_ip_and_unwraps_taskgroup(self):
+        netguard.restrict_mcp_tools()
+        addr_info = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))
+        ]
+        with patch.object(
+            mcp_tools.anyio,
+            "getaddrinfo",
+            new=AsyncMock(return_value=addr_info),
+        ):
+            with self.assertRaises(McpToolsNotPermittedError) as raised:
+                fetch_tools_http("https://metadata.example/mcp", timeout=5)
+        self.assertNotIn("169.254.169.254", str(raised.exception))
+
+    def test_restricted_http_blocks_redirect_and_unwraps_taskgroup(self):
+        netguard.restrict_mcp_tools()
+        addr_info = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ]
+        redirect_resp = (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: http://169.254.169.254/latest/meta-data/\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        )
+        backend = _SingleStreamBackend(_RedirectDummyStream(redirect_resp))
+        with (
+            patch.object(
+                mcp_tools.anyio,
+                "getaddrinfo",
+                new=AsyncMock(return_value=addr_info),
+            ),
+            patch.object(
+                mcp_tools.httpcore, "AnyIOBackend", return_value=backend
+            ),
+        ):
+            with self.assertRaises(McpToolsNotPermittedError) as raised:
+                fetch_tools_http("https://redirect.example/mcp", timeout=5)
+        self.assertIn("302", str(raised.exception))
+
+    def test_http_fail_after_bounds_hung_sse_stream(self):
+        class _HangingClient:
+            async def __aenter__(self):
+                await anyio.sleep(5)
+                return None
+
+            async def __aexit__(self, *args):
+                return False
+
+        with patch.object(
+            mcp_client, "streamablehttp_client", return_value=_HangingClient()
+        ):
+            with self.assertRaises(McpToolsError):
+                fetch_tools_http("https://example.com/mcp", timeout=0.05)
+
+    def test_unrestricted_http_error_redacts_url_credentials(self):
+        with patch.object(
+            mcp_client,
+            "streamablehttp_client",
+            side_effect=RuntimeError("boom"),
+        ):
+            with self.assertRaises(McpToolsError) as raised:
+                fetch_tools_http("https://user:top-secret@example.com/mcp")
+        self.assertNotIn("top-secret", str(raised.exception))
+
+    def test_restricted_stdio_blocked_before_process_launch(self):
+        netguard.restrict_mcp_tools()
+        with patch.object(mcp_client, "stdio_client") as mock_stdio:
+            with self.assertRaises(McpToolsNotPermittedError):
+                fetch_tools_stdio("/bin/sh", args=["-c", "exit 0"])
+            mock_stdio.assert_not_called()
+
+    def test_unrestricted_stdio_rejects_empty_or_non_string_command(self):
+        for bad_cmd in ("", None, 123):
+            with self.subTest(command=bad_cmd):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    fetch_tools_stdio(bad_cmd)
+
+    def test_agent_cli_fetch_mcp_tools_propagates_not_permitted(self):
+        netguard.restrict_mcp_tools()
+        with self.assertRaises(McpToolsNotPermittedError):
+            AgentCliGenerator.fetch_mcp_tools(
+                {"internal": {"httpUrl": "http://169.254.169.254/mcp"}}
+            )
 
 
 if __name__ == "__main__":
