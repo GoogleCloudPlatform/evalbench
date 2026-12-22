@@ -222,6 +222,20 @@ def verify(results_dir):
         rt.run_path(ROOT_PAGE)
         check_drawn(label, ["Run AI comparison"])
 
+    def check_list_job_ids(label):
+        # Numeric-looking directory names must stay distinct even with a blank ID.
+        from io import StringIO
+
+        data = StringIO(
+            "job_id,run_time,product,requester,latency,exact_match,llmrater,trajectory,"
+            "turn_count,executable,tokens\n"
+            + "".join(f"{job_id},2026-01-05,example,user,10,1,2,3,4,5,6\n"
+                      for job_id in ("000723", "", "723"))
+        )
+        ids = [row["id"] for row in viewer_app._read_list_summaries(data)]
+        if ids != ["000723", "723"]:
+            failures.append(f"{label} changed the job IDs to {ids!r}")
+
     def check_list_refresh(label):
         from unittest.mock import patch
 
@@ -348,6 +362,7 @@ def verify(results_dir):
         attempt(f"rendering tab {tab!r}", partial(render_tab, tab))
 
     attempt("the chart page", check_chart_script)
+    attempt("reading numeric List job IDs", check_list_job_ids)
     # Last, since these checks modify the temporary fixture.
     attempt("switching tabs after a cache update", check_tab_change)
     attempt("refreshing the List tab", check_list_refresh)

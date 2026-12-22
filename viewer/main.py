@@ -2011,7 +2011,9 @@ def _read_list_summaries(cache_file):
     def percent(value):
         return "N/A" if pd.isna(value) else f"{value:.0f}%"
 
-    runs = precompute_trends.filter_valid_cache_rows(pd.read_csv(cache_file))
+    runs = precompute_trends.filter_valid_cache_rows(
+        pd.read_csv(cache_file, dtype={"job_id": str})
+    )
     summaries = []
     for _, row in runs.iterrows():
         score = row.get("ai_score", 0.0)
