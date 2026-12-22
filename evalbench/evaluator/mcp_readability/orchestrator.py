@@ -15,10 +15,18 @@ config declares (via ``scorers.mcp_readability.registry``) and merges their
 contributions. Adding a new scorer (e.g. conformance testing) needs only a
 registry entry and a run-config block -- no changes here.
 
-Failure handling is fail-fast: if any endpoint cannot be fetched or scored, the
-exception propagates and the whole job aborts with nothing persisted. There is no
-per-endpoint status; the failure surfaces in the run log. Isolate flaky or
-experimental endpoints with a separate run config rather than per-row state.
+Failure handling depends on what failed:
+
+  - The run config is wrong. A malformed endpoint entry aborts the run before
+    any endpoint is fetched. An endpoint that the tools generator rejects as not
+    permitted or as an invalid config aborts the run when it is reached. Nothing
+    is persisted.
+  - An endpoint cannot be fetched or scored. The other endpoints still run and
+    their rows are persisted. The failed endpoint gets no result row. It gets
+    one score row per configured scorer with ``comparison_error`` set, and the
+    run sets ``incomplete_reason``, so the job counts as failed after its
+    results are stored.
+  - Every endpoint fails. The first failure propagates and nothing is persisted.
 
 Like the standard EvalBench orchestrators, :meth:`process` dumps the result rows
 to a temp JSON and returns it as ``results_tf``; ``evalbench.py`` then hands that
@@ -26,12 +34,15 @@ to the shared reporters (CSV / BigQuery). The orchestrator performs no direct
 CSV or BigQuery writes itself.
 """
 
+import collections
 import concurrent.futures
 import datetime
 import json
 import logging
+import re
 import tempfile
 import threading
+from typing import NamedTuple
 
 from evaluator.orchestrator import Orchestrator
 from generators.models import get_generator
@@ -42,13 +53,13 @@ from generators.models.mcp_tools import (
 from scorers.mcp_readability.fingerprint import tool_fingerprints
 from scorers.mcp_readability.registry import SCORER_REGISTRY
 from scorers.mcp_readability.scoring import EndpointContext
-from util.config import load_yaml_config, redact_secrets
+from util.config import REDACTED, load_yaml_config, redact_secrets
 
 from evaluator.mcp_readability import exceptions as exceptions_mod
 
 
 # Allowed endpoint_type values (deployment channel / dashboard categorization).
-# Validated at load time; an unknown value fails the run fast.
+# Validated at the start of evaluate(); an unknown value fails the run fast.
 ALLOWED_ENDPOINT_TYPES = ("PROD", "AUTOPUSH", "STAGING", "DEV")
 
 
@@ -64,8 +75,9 @@ RUN_TAGS = (DAILY_RUN_TAG, DEFAULT_RUN_TAG)
 # canonical schema for a run is ``self.columns``. Columns are prefixed
 # ``mcp_readability_`` so rows coexist with other eval types in the shared
 # ``<project>.evalbench.results`` table (``mcp_readability_score`` non-null is the
-# readability-row discriminator). No per-endpoint status column: a fetch/scoring
-# failure aborts the whole job (fail-fast), so every persisted row is successful.
+# readability-row discriminator). No per-endpoint status column: an endpoint that
+# fails to fetch or score gets no result row, so every persisted row is
+# successful.
 BASE_COLUMNS = [
     "mcp_readability_product_name",
     "mcp_readability_source_url",
@@ -94,6 +106,126 @@ def _validate_endpoint_type(value) -> str:
     return name
 
 
+def _validate_endpoint(endpoint) -> str:
+    """Validate one endpoints_config entry; return its normalized endpoint_type."""
+    if not isinstance(endpoint, dict):
+        raise McpToolsInvalidConfigError(
+            "mcp_readability: each endpoint entry must be a mapping"
+        )
+    return _validate_endpoint_type(endpoint.get("endpoint_type"))
+
+
+# The longest error text kept on a score row.
+MAX_ERROR_TEXT_CHARS = 500
+
+# The longest endpoint label and error line kept in incomplete_reason, which
+# goes to the run log and to the gRPC status details.
+_MAX_REASON_LABEL_CHARS = 100
+_MAX_REASON_ERROR_CHARS = 300
+
+# The query string of a URL. It can carry an API key. The pattern starts at
+# "://" and not at the scheme: a pattern that starts with \w+ takes quadratic
+# time on a long run of word characters, such as a base64 blob in an error.
+_URL_QUERY_RE = re.compile(r"(://[^\s?#'\"]*)\?[^\s'\"]*")
+
+
+# Errors that indicate a bad or disallowed run config rather than an endpoint
+# health issue. Raised from _check_endpoint and re-raised in evaluate() to abort
+# the run without storing partial results.
+_ABORT_ERRORS = (McpToolsNotPermittedError, McpToolsInvalidConfigError)
+
+
+def _redact_text(text: str) -> str:
+    """Return text without the password or the query string of any URL in it."""
+    text = _URL_QUERY_RE.sub(lambda m: m.group(1) + "?" + REDACTED, text)
+    return redact_secrets(text)
+
+
+def _redact_source_ref(source_ref) -> str:
+    """Return an endpoint's source without its password or its query string.
+
+    The source is a URL or a file path. A URL in an endpoints config needs no
+    scheme, and _redact_text finds a query string only after a scheme.
+    """
+    base, query, _ = str(source_ref or "").partition("?")
+    if "://" in base:
+        base = redact_secrets(base)
+    else:
+        base = redact_secrets("://" + base)[3:]
+    return base + query + REDACTED if query else base
+
+
+def _error_text(error: BaseException) -> str:
+    """Return ``<type>: <message>`` for an error, safe to persist.
+
+    The text is redacted before it is cut, so a cut cannot split a URL in a way
+    that hides its secret from the redaction.
+    """
+    text = _redact_text(f"{type(error).__name__}: {error}")
+    if len(text) > MAX_ERROR_TEXT_CHARS:
+        text = text[: MAX_ERROR_TEXT_CHARS - 3] + "..."
+    return text
+
+
+def _sort_key(product_name, source_ref) -> tuple[str, str]:
+    """The order endpoints are reported in: product name, then source."""
+    return (str(product_name or ""), str(source_ref or ""))
+
+
+def _score_row(product_name, source_ref, comparator, score, logs, error) -> dict:
+    """One (endpoint, scorer) row for the shared analyzer."""
+    return {
+        "id": product_name or _redact_source_ref(source_ref),
+        "comparator": comparator,
+        "score": score,
+        "comparison_logs": logs,
+        "comparison_error": error,
+    }
+
+
+class _EndpointFailure(NamedTuple):
+    """An endpoint that could not be fetched or scored."""
+
+    product_name: str
+    source_ref: str
+    error: Exception
+
+
+def _incomplete_reason(failures: list[_EndpointFailure], total: int) -> str:
+    """Say how many endpoints have no result row, and why.
+
+    ``failures`` is not empty and is in report order, so the text is the same
+    for the same failures on every run.
+    """
+    counts = collections.Counter(type(f.error).__name__ for f in failures)
+    breakdown = ", ".join(
+        f"{name}: {count}" for name, count in sorted(counts.items())
+    )
+    first = failures[0]
+    label = (
+        str(first.product_name or "")
+        or _redact_source_ref(first.source_ref)
+        or "unnamed endpoint"
+    )
+    first_msg_line = next(
+        (
+            line.strip()
+            for line in _redact_text(str(first.error)).splitlines()
+            if line.strip()
+        ),
+        "",
+    )
+    error_type = type(first.error).__name__
+    first_line = (
+        f"{error_type}: {first_msg_line}" if first_msg_line else error_type
+    )
+    return (
+        f"{len(failures)} of {total} endpoint(s) failed and have no result row "
+        f"({breakdown}). First: {label[:_MAX_REASON_LABEL_CHARS]}: "
+        f"{first_line[:_MAX_REASON_ERROR_CHARS]}"
+    )
+
+
 def _run_tag(config) -> str:
     """Normalize + validate the run config's ``run_tag``; default to ad-hoc."""
     value = str(config.get("run_tag") or "").strip().lower()
@@ -109,6 +241,10 @@ def _run_tag(config) -> str:
 
 class McpReadabilityOrchestrator(Orchestrator):
     """Checks a list of MCP endpoints against an MCP tool style guide."""
+
+    # A run with a failed endpoint stores the other endpoints' results and then
+    # counts as failed, on the Eval RPC as on the command line.
+    fails_rpc_when_incomplete = True
 
     def __init__(self, config, db_configs, setup_config, report_progress=False):
         super().__init__(config, db_configs, setup_config, report_progress)
@@ -195,45 +331,92 @@ class McpReadabilityOrchestrator(Orchestrator):
 
         self.rows = []
         self.score_rows = []
+        # Set by evaluate() when some endpoints failed and the others did not.
+        self.incomplete_reason = None
 
     # ------------------------------------------------------------------
     # Public lifecycle
     # ------------------------------------------------------------------
     def evaluate(self, dataset=None):
         """Run the readability check for every (filtered) endpoint."""
+        self.rows = []
+        self.score_rows = []
+        self.incomplete_reason = None
+
+        # Every entry is validated here, before any endpoint is fetched.
         endpoints = self._filtered_endpoints()
         if not endpoints:
             logging.warning(
                 "mcp_readability: no endpoints to check after filtering."
             )
-            self.rows = []
-            self.score_rows = []
             return
 
+        # Pre-sort into report order once so outputs and the re-raised error do
+        # not depend on which endpoint finished first.
+        endpoints = sorted(
+            endpoints, key=lambda ep: _sort_key(*self._endpoint_names(ep))
+        )
+
         workers = max(1, int(self.endpoint_runners))
-        results = []  # list[(row, score_rows)]
+        outcomes: list = [None] * len(endpoints)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(self._check_endpoint, ep): ep for ep in endpoints
+                pool.submit(self._check_endpoint, ep): (i, ep)
+                for i, ep in enumerate(endpoints)
             }
-            # fail-fast: _check_endpoint lets exceptions propagate, so the first
-            # failed future re-raises here and aborts the run.
             for future in concurrent.futures.as_completed(futures):
-                results.append(future.result())
+                idx, ep = futures[future]
+                product_name, source_ref = self._endpoint_names(ep)
+                try:
+                    outcomes[idx] = future.result()
+                except _ABORT_ERRORS:
+                    # The run config asked for something that is not allowed
+                    # or not valid. That is not an endpoint's health: abort.
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+                except Exception as e:
+                    outcomes[idx] = _EndpointFailure(
+                        product_name, source_ref, e
+                    )
 
-        # Deterministic ordering (by product_name then source url).
-        results.sort(
-            key=lambda rs: (
-                rs[0].get("mcp_readability_product_name", ""),
-                rs[0].get("mcp_readability_source_url", ""),
+        failures = [o for o in outcomes if isinstance(o, _EndpointFailure)]
+        if len(failures) == len(endpoints):
+            # Nothing to store, and likely one cause for all of them.
+            raise failures[0].error
+
+        for outcome in outcomes:
+            if isinstance(outcome, _EndpointFailure):
+                self.score_rows.extend(self._error_score_rows(outcome))
+            else:
+                row, score_rows = outcome
+                self.rows.append(row)
+                self.score_rows.extend(score_rows)
+
+        if failures:
+            self.incomplete_reason = _incomplete_reason(
+                failures, len(endpoints)
             )
-        )
-        self.rows = [row for row, _ in results]
-        self.score_rows = [s for _, score_rows in results for s in score_rows]
+            logging.error("mcp_readability: %s", self.incomplete_reason)
         if self.report_progress:
             logging.info(
                 "mcp_readability: checked %d endpoints.", len(self.rows)
             )
+
+    def _error_score_rows(self, failure: _EndpointFailure) -> list[dict]:
+        """Build one error score row per configured scorer for a failed endpoint."""
+        error = _error_text(failure.error)
+        return [
+            _score_row(
+                failure.product_name,
+                failure.source_ref,
+                scorer.name,
+                0,
+                "",
+                error,
+            )
+            for scorer in self.scorers
+        ]
 
     def process(self):
         """Dump result + score rows to temp JSONs and return them.
@@ -241,11 +424,13 @@ class McpReadabilityOrchestrator(Orchestrator):
         Matches the standard orchestrator contract so ``evalbench.py`` + the
         shared reporters handle the CSV / BigQuery writes with no special casing:
 
-        - ``results_tf`` holds the full per-endpoint readability rows (drives the
-          evals output).
+        - ``results_tf`` holds the full readability row of each endpoint that
+          was fetched and scored (drives the evals output). A failed endpoint
+          has no row here.
         - ``scores_tf`` holds one score row per (endpoint, scorer) so the shared
           analyzer aggregates a pass rate for each scorer key declared under
-          ``scorers:`` (drives the scores / summary output).
+          ``scorers:`` (drives the scores / summary output). A failed endpoint
+          has its rows here, with ``comparison_error`` set and a score of 0.
         """
         results_tf = self._dump_temp_json(self.rows)
         scores_tf = self._dump_temp_json(self.score_rows)
@@ -257,15 +442,11 @@ class McpReadabilityOrchestrator(Orchestrator):
     def _check_endpoint(self, endpoint: dict):
         """Fetch + score one endpoint. Returns ``(row, score_rows)``.
 
-        Any failure propagates (fail-fast); the run aborts and nothing persists.
+        Any failure is logged here and propagates. :meth:`evaluate` decides
+        whether it aborts the run or is recorded for this endpoint only.
         """
-        if not isinstance(endpoint, dict):
-            raise McpToolsInvalidConfigError(
-                "mcp_readability: each endpoint entry must be a mapping"
-            )
-        product_name = endpoint.get("product_name", "")
-        endpoint_type = _validate_endpoint_type(endpoint.get("endpoint_type"))
-        endpoint_url = self._endpoint_ref(endpoint)
+        endpoint_type = _validate_endpoint(endpoint)
+        product_name, endpoint_url = self._endpoint_names(endpoint)
 
         row = self._base_row(product_name, endpoint_url, endpoint_type)
         row["mcp_readability_run_tag"] = self.run_tag
@@ -298,27 +479,29 @@ class McpReadabilityOrchestrator(Orchestrator):
                 contribution = scorer.run(context)
                 row.update(contribution.row_fields)
                 score_rows.append(
-                    {
-                        "id": product_name or endpoint_url,
-                        "comparator": scorer.name,
-                        "score": contribution.score,
-                        "comparison_logs": contribution.logs,
-                        "comparison_error": None,
-                    }
+                    _score_row(
+                        product_name,
+                        endpoint_url,
+                        scorer.name,
+                        contribution.score,
+                        contribution.logs,
+                        None,
+                    )
                 )
-        except (McpToolsNotPermittedError, McpToolsInvalidConfigError) as e:
+        except _ABORT_ERRORS as e:
             logging.warning(
                 "mcp_readability: rejected endpoint %s (%s): %s",
                 product_name,
-                redact_secrets(endpoint_url),
-                e,
+                _redact_source_ref(endpoint_url),
+                _redact_text(str(e)),
             )
             raise
         except Exception:
             logging.exception(
-                "mcp_readability: check failed for %s (%s); aborting run.",
+                "mcp_readability: check failed for %s (%s); "
+                "the other endpoints still run.",
                 product_name,
-                redact_secrets(endpoint_url),
+                _redact_source_ref(endpoint_url),
             )
             raise
 
@@ -327,6 +510,11 @@ class McpReadabilityOrchestrator(Orchestrator):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    @classmethod
+    def _endpoint_names(cls, endpoint: dict) -> tuple[str, str]:
+        """The product name and source an endpoint is reported under."""
+        return endpoint.get("product_name", ""), cls._endpoint_ref(endpoint)
+
     @staticmethod
     def _endpoint_ref(endpoint: dict) -> str:
         """A stable human-readable reference for an endpoint's tool source.
@@ -355,19 +543,19 @@ class McpReadabilityOrchestrator(Orchestrator):
             return f.name
 
     def _filtered_endpoints(self) -> list[dict]:
+        """Validate every entry, then keep those the endpoint_types filter allows.
+
+        An entry the filter excludes is validated too, so a malformed entry
+        fails the run whether or not a filter is set.
+        """
+        typed = [(ep, _validate_endpoint(ep)) for ep in self.endpoints]
         if not self.endpoint_type_filter:
-            return list(self.endpoints)
-        kept = []
-        for ep in self.endpoints:
-            if not isinstance(ep, dict):
-                raise McpToolsInvalidConfigError(
-                    "mcp_readability: each endpoint entry must be a mapping"
-                )
-            if _validate_endpoint_type(ep.get("endpoint_type")) in (
-                self.endpoint_type_filter
-            ):
-                kept.append(ep)
-        return kept
+            return [ep for ep, _ in typed]
+        return [
+            ep
+            for ep, endpoint_type in typed
+            if endpoint_type in self.endpoint_type_filter
+        ]
 
     @staticmethod
     def _base_row(product_name, endpoint_url, endpoint_type) -> dict:
