@@ -1,7 +1,9 @@
-"""Tests for an Eval RPC whose run stored its results and is incomplete."""
+"""Tests for incomplete and cancelled Eval RPCs."""
 
+import asyncio
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +13,8 @@ from mcp import types as mcp_types
 
 import eval_service
 import evaluator
+from container.cancellation import cancellation_scope
+from evalproto import eval_request_pb2
 from evaluator.orchestrator import Orchestrator
 from generators.models.mcp_tools import (
     McpToolsError,
@@ -19,6 +23,7 @@ from generators.models.mcp_tools import (
 )
 from reporting.report import STORETYPE
 from util.context import rpc_id_var
+from util.eval_executor import EvalExecutor
 
 _SESSION_ID = "eval_incomplete_session_01234567"
 _REASON = "1 of 2 endpoint(s) failed and have no result row."
@@ -101,6 +106,52 @@ class _EvalRpcFixture:
                 _no_requests(), self.context)
         finally:
             rpc_id_var.reset(token)
+
+
+class TestStreamingCancellation(_EvalRpcFixture, unittest.IsolatedAsyncioTestCase):
+
+    async def test_cancellation_drains_workers_before_off_loop_cleanup(self):
+        self._set_up_session()
+        eval_service.SESSIONMANAGER.acquire_execution_lock.return_value = {
+            "streaming_eval": True
+        }
+        # A second thread lets premature cleanup run while the worker waits.
+        pool = EvalExecutor("test-stream", max_workers=2)
+        self.addCleanup(pool.shutdown)
+        self._patch(patch.object(eval_service, "get_eval_executor", return_value=pool))
+        orchestrator = self._patch(patch.object(
+            eval_service, "get_streaming_orchestrator")).return_value
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        started = asyncio.Event()
+        order = []
+
+        def evaluate_item(item):
+            with cancellation_scope(_SESSION_ID) as cancelled:
+                loop.call_soon_threadsafe(started.set)
+                if cancelled.wait(timeout=10):
+                    order.append("worker stopped")
+
+        def cleanup():
+            self.assertIsNot(threading.current_thread(), loop_thread)
+            order.append("cleanup")
+
+        async def requests():
+            yield eval_request_pb2.EvalInputRequest()
+
+        orchestrator.evaluate_item.side_effect = evaluate_item
+        orchestrator.cleanup.side_effect = cleanup
+        token = rpc_id_var.set(_SESSION_ID)
+        try:
+            rpc = asyncio.create_task(eval_service.EvalServicer().Eval(
+                requests(), self.context))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            rpc.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await rpc
+        finally:
+            rpc_id_var.reset(token)
+        self.assertEqual(order, ["worker stopped", "cleanup"])
 
 
 class TestIncompleteEvalRpc(_EvalRpcFixture, unittest.IsolatedAsyncioTestCase):

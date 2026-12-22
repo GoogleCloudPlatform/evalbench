@@ -99,9 +99,7 @@ def access_secret(secret_path: str, *, purpose: str = PURPOSE_DB) -> str:
 def get_db_secret(secret: Any, *, purpose: str = PURPOSE_DB) -> str:
     """Fetches a Secret Manager secret after strict path and policy checks."""
     if not _is_db_secret_path(secret):
-        raise ValueError(
-            "secret manager path not parsable. Could not recover password for DB."
-        )
+        raise ValueError("Invalid Secret Manager resource path.")
     return access_secret(secret, purpose=purpose)
 
 

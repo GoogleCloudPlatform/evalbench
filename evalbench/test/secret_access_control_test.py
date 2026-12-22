@@ -139,6 +139,7 @@ from dataset.evalinput import EvalInputRequest
 import eval_service
 from evaluator.agentevaluator import AgentEvaluator
 from evaluator.dataagentorchestrator import DataAgentOrchestrator
+from evaluator.db_manager import managed_core_db
 from evaluator.interactorchestrator import InteractOrchestrator
 from evaluator.oneshotorchestrator import OneShotOrchestrator
 from evaluator.streamingorchestrator import StreamingOrchestrator
@@ -1280,6 +1281,49 @@ class TestSecretErrorPropagation(unittest.TestCase):
         )
         with self.assertRaises(SecretNotPermittedError):
             streaming.evaluate_item(item)
+
+    def test_batch_denials_survive_database_cleanup_failures(self):
+        for batch_class, evaluator_name in (
+            (OneShotOrchestrator, "Evaluator"),
+            (InteractOrchestrator, "InteractEvaluator"),
+            (DataAgentOrchestrator, "DataAgentEvaluator"),
+        ):
+            module = sys.modules[batch_class.__module__]
+            for stage in ("model", "evaluate"):
+                db = MagicMock(spec=PGDB)
+                db.clean_tmp_creations.side_effect = RuntimeError("cleanup failed")
+                denied = SecretNotPermittedError("denied")
+                batch = batch_class({"model_config": "unused"}, {}, {})
+                with (
+                    self.subTest(batch=batch_class.__name__, stage=stage),
+                    patch.object(module.databases, "get_database", return_value=db),
+                    patch.object(module.prompts, "get_generator"),
+                    patch.object(module.models, "get_generator") as model,
+                    patch.object(module, "build_db_queue"),
+                    patch.object(module, evaluator_name, autospec=True) as evaluator,
+                ):
+                    if stage == "model":
+                        model.side_effect = denied
+                    else:
+                        evaluator.return_value.evaluate.side_effect = denied
+
+                    with self.assertRaises(SecretNotPermittedError) as caught:
+                        batch.evaluate_sub_dataset(
+                            {"sql": {"db1": {"dql": [{}]}}}, {}, "sql", "db1", None, {}
+                        )
+
+                    self.assertIs(caught.exception, denied)
+                    db.clean_tmp_creations.assert_called_once()
+                    db.close_connections.assert_called_once()
+
+    def test_batch_cleanup_reports_first_failure_after_success(self):
+        db = MagicMock(spec=PGDB)
+        db.clean_tmp_creations.side_effect = RuntimeError("cleanup failed")
+        db.close_connections.side_effect = RuntimeError("close failed")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            with managed_core_db(db):
+                pass
+        db.close_connections.assert_called_once()
 
     def test_agent_evaluator_propagates_scenario_env_secret_error(self):
         with tempfile.TemporaryDirectory() as tmp:

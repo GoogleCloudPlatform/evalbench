@@ -128,6 +128,7 @@ class AgentEvaluator:
         }
 
         self.agentrunner = mprunner.MPRunner(self.agent_runners)
+        wait_for_workers = False
         snapshot = None
         try:
             # Trials run one after another, and each trial runs the full
@@ -170,8 +171,12 @@ class AgentEvaluator:
                 scoring_results.extend(scores)
 
             return eval_outputs, scoring_results
+        except SecretNotPermittedError:
+            # Active scenarios share the sandbox. Finish them before RPC teardown.
+            wait_for_workers = True
+            raise
         finally:
-            self.agentrunner.shutdown()
+            self.agentrunner.shutdown(wait=wait_for_workers)
             if snapshot is not None:
                 snapshot.remove()
 

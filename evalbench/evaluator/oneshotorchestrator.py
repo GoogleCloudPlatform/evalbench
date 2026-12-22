@@ -10,7 +10,7 @@ import uuid
 
 import databases
 from dataset.evalinput import EvalInputRequest, breakdown_datasets
-from evaluator.db_manager import build_db_queue
+from evaluator.db_manager import build_db_queue, managed_core_db
 from evaluator.evaluator import Evaluator
 from evaluator.orchestrator import Orchestrator
 from evaluator.progress_reporter import (
@@ -194,12 +194,12 @@ class OneShotOrchestrator(Orchestrator):
             )
             return [], [], []
 
-        prompt_generator = prompts.get_generator(core_db, self.config)
-        model_generator = models.get_generator(
-            global_models, self.config["model_config"], core_db
-        )
+        with managed_core_db(core_db):
+            prompt_generator = prompts.get_generator(core_db, self.config)
+            model_generator = models.get_generator(
+                global_models, self.config["model_config"], core_db
+            )
 
-        try:
             for query_type in ["dql", "dml", "ddl"]:
                 if query_type not in sub_datasets[dialect][database]:
                     continue
@@ -249,19 +249,13 @@ class OneShotOrchestrator(Orchestrator):
                     total_scoring_results.extend(scoring_results)
                     total_multi_trial_scoring_results.extend(
                         multi_trial_scoring_results)
+                except SecretNotPermittedError:
+                    raise
                 except Exception as e:
                     logging.error(
                         f"Failed to evaluate {sub_dataset_len} {query_type} queries "
                         + f"on DB {database} on {dialect}. Due to {e}"
                     )
-        finally:
-            # Cleanup all the tmp creations that were built from the core
-            # connection
-            if core_db:
-                if hasattr(core_db, "clean_tmp_creations"):
-                    core_db.clean_tmp_creations()
-                if hasattr(core_db, "close_connections"):
-                    core_db.close_connections()
 
         return (
             total_eval_outputs,

@@ -1445,18 +1445,25 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             ctx.run, evaluator.evaluate_item, eval_input
                         )
                         tasks.append(task)
-                    if tasks:
-                        results = await asyncio.gather(
-                            *tasks, return_exceptions=True
-                        )
-                        for res in results:
-                            if isinstance(res, BaseException):
-                                raise res
+                except asyncio.CancelledError:
+                    # The caller left while we were still reading requests.
+                    rpc_cancelled.set()
+                    raise
                 finally:
-                    pending = [t for t in tasks if not t.done()]
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    await executor.run(evaluator.cleanup)
+                    # Cancelling an executor future does not stop its thread.
+                    # Signal the workers, then wait before closing their DBs.
+                    workers = asyncio.gather(*tasks, return_exceptions=True)
+                    try:
+                        results = await asyncio.shield(workers)
+                    except asyncio.CancelledError:
+                        rpc_cancelled.set()
+                        await workers
+                        raise
+                    finally:
+                        await executor.run(evaluator.cleanup)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
             else:
                 dataset = await get_dataset_from_request(request_iterator)
                 evaluator = get_orchestrator(

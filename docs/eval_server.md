@@ -84,13 +84,16 @@ Each allowlist entry must use one of these formats:
 - `projects/<project>/secrets/<secret>` (any numeric version of that secret)
 - `projects/<project>/secrets/<secret>/versions/<version>` (one specific version)
 
-Start with `log` to see which secret paths your runs use, add them to the matching allowlist, and switch to `enforce`. When secret checks apply, the server does not start if `EVALBENCH_SECRET_CHECK` or any allowlist entry is invalid (loopback `--localhost` without `EVALBENCH_SECRET_CHECK` skips `SecretPolicy.from_env()`).
+Start with `log` to identify unlisted paths. Add each required path to the appropriate allowlist. Then switch to `enforce`.
+
+The mode controls only how EvalBench handles unlisted paths. Both modes validate Secret Manager paths, database connectors, and Codex settings. When secret checks apply, an invalid mode or allowlist entry prevents server startup.
 
 Notes:
 
 - Project IDs and project numbers match as literal strings. List the exact form that your configs use.
 - In `enforce` mode, an empty allowlist is valid and blocks all Secret Manager reads for that type.
-- Checks apply to ALTS servers, `--localhost` servers bound to a non-loopback `EVALBENCH_HOST`, servers with `EVALBENCH_SECRET_CHECK` set, and containerized case pods. Custom `containerization.inherit_env` overrides `DEFAULT_INHERITED_ENV`, so include the secret policy variables if you override it.
+- Allowlist checks apply to ALTS servers, `--localhost` servers with a non-loopback `EVALBENCH_HOST`, and case pods. A loopback `--localhost` server checks allowlists only if `EVALBENCH_SECRET_CHECK` has a nonblank value.
+- If you customize `containerization.inherit_env`, include all three policy variables. A custom list replaces `DEFAULT_INHERITED_ENV`.
 - In Kubernetes, add these variables to the `evalbench-caller-policy` Secret alongside the caller settings.
 - `secret_manager_path` works only with managed Google Cloud connectors (`postgres` and `mysql` via Cloud SQL, `alloydb`, and `sqlserver`); this managed-connector guard also applies on local CLI runs. Direct-host configs fail with `PERMISSION_DENIED`, and connectors that do not use passwords ignore `secret_manager_path`.
 
