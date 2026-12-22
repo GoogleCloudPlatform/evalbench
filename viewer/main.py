@@ -8,8 +8,6 @@ import subprocess
 import precompute_trends
 import dataset_quality
 import run_index
-from summarizer import summarize_eval_scoring
-from ai_comparer import compare_evals
 
 
 @me.stateclass
@@ -26,6 +24,7 @@ class State:
     sort_descending: bool = True
     open_dropdown: str = ""
     selected_main_tab: str = "Status"
+    job_count_label: str = "Show total jobs"
     trends_product_filter: str = ""
     trends_requester_filter: str = ""
     cache_cleared_message: str = ""
@@ -224,13 +223,25 @@ def get_color_for_pct(val_str):
         return "#334155"
 
 
+def _job_count_label(results_dir, *, refresh=False):
+    if refresh:
+        count = run_index.refresh_run_count(results_dir)
+    else:
+        count = run_index.cached_run_count(results_dir)
+    if count is None:
+        return "Count unavailable. Retry" if refresh else "Show total jobs"
+    return f"Total Evaluation Jobs: {count}"
+
+
+def on_count_jobs_click(e: me.ClickEvent):
+    me.state(State).job_count_label = _job_count_label(get_results_dir(), refresh=True)
+
+
 def on_load(e: me.LoadEvent):
     state = me.state(State)
     results_dir = get_results_dir()
-    directories = run_index.list_run_directories(results_dir)
-
     job_id = me.query_params.get("job_id") or me.query_params.get("jobid")
-    if job_id and job_id in directories:
+    if job_id and run_index.is_run_directory(results_dir, job_id):
         state.selected_directory = job_id
 
     tab = me.query_params.get("tab")
@@ -248,11 +259,12 @@ def on_load(e: me.LoadEvent):
         state.compare_evals = json.dumps([eval1, eval2])
         # A page load must not start a model call. The user starts the AI
         # comparison with the button on the Compare tab.
+    elif not state.selected_directory:
+        state.job_count_label = _job_count_label(results_dir)
 
 
-def status_component():
-    results_dir = get_results_dir()
-    directories = run_index.list_run_directories(results_dir)
+def status_component(results_dir):
+    state = me.state(State)
 
     with me.box(
         style=me.Style(
@@ -267,14 +279,13 @@ def status_component():
     ):
         me.text("Product status", type="headline-5")
         me.box(style=me.Style(height="16px"))
-        me.text(f"Total Evaluation Jobs: {len(directories)}")
+        # Keep the count in the page state until the next explicit recount.
+        # Another worker handling a tab change can have an older listing or none.
+        me.button(state.job_count_label, on_click=on_count_jobs_click)
 
         me.box(style=me.Style(height="24px"))
         me.text("Product Performance (Latest Eval per Product)", type="headline-6")
         me.box(style=me.Style(height="8px"))
-
-        # Add agent tabs
-        state = me.state(State)
 
         def on_agent_tab_change(e):
             st = me.state(State)
@@ -1539,24 +1550,7 @@ def list_view_component(directories, results_dir):
                         st = me.state(State)
                         st.compare_tab_visible = True
                         st.compare_evals = st.selected_evals
-                        st.selected_main_tab = "Compare"
-
-                        if not st.ai_comparison:
-                            st.ai_comparison = "Comparing..."
-                            logging.info("Set ai_comparison to Comparing... in on_compare_click")
-                            yield
-
-                            try:
-                                comp_evals = json.loads(st.compare_evals)
-                            except Exception:
-                                comp_evals = []
-
-                            logging.info(f"comp_evals in on_compare_click: {comp_evals}")
-                            if len(comp_evals) == 2:
-                                logging.info("Starting compare_evals in on_compare_click...")
-                                st.ai_comparison = compare_evals(comp_evals[0], comp_evals[1])
-                                logging.info("Finished compare_evals in on_compare_click.")
-                                yield
+                        yield from on_compare_tab_click(e)
 
                     with me.box(style=me.Style(display="flex", gap="8px")):
                         me.button(
@@ -2038,6 +2032,9 @@ def on_compare_tab_click(e: me.ClickEvent):
 
         logging.info(f"comp_evals: {comp_evals}")
         if len(comp_evals) == 2:
+            # Both AI actions import the model registry. Keep it off the startup path.
+            from ai_comparer import compare_evals
+
             logging.info("Starting compare_evals...")
             st.ai_comparison = compare_evals(comp_evals[0], comp_evals[1])
             logging.info("Finished compare_evals.")
@@ -2058,8 +2055,6 @@ def render_app_content():
                 "Rejected the run directory %r.", state.selected_directory
             )
             state.selected_directory = ""
-
-        directories = run_index.list_run_directories(results_dir)
 
         def on_title_click(e: me.ClickEvent):
             state.selected_directory = ""
@@ -2086,6 +2081,9 @@ def render_app_content():
             except Exception as ex:
                 logging.error(f"Error refreshing run list: {ex}")
                 state.cache_cleared_message = f"Error refreshing run list: {ex}"
+
+            if not state.selected_directory and state.selected_main_tab == "Status":
+                state.job_count_label = _job_count_label(results_dir, refresh=True)
 
         # Full-width header bar
         with me.box(
@@ -2204,6 +2202,8 @@ def render_app_content():
                     if not run_dir:
                         state.ai_summary = "Error: invalid run directory."
                         return
+                    from summarizer import summarize_eval_scoring
+
                     state.ai_summary = summarize_eval_scoring(run_dir)
                     # Parse score
                     import re
@@ -2448,7 +2448,6 @@ def render_app_content():
                         )
 
             else:
-                from trends import trends_component
                 state = me.state(State)
 
                 def on_main_tab_change(e: me.ButtonToggleChangeEvent):
@@ -2474,16 +2473,19 @@ def render_app_content():
 
                 if state.selected_main_tab == "List":
                     try:
+                        directories = run_index.list_run_directories(results_dir)
                         list_view_component(directories, results_dir)
                     except Exception as e:
                         logging.exception("Failed to call list_view_component")
                         me.text(f"Error: {e}")
                 elif state.selected_main_tab == "Charts":
+                    from trends import trends_component
+
                     trends_component()
                 elif state.selected_main_tab == "Dataset Quality":
                     dataset_quality.dataset_quality_component()
                 elif state.selected_main_tab == "Status":
-                    status_component()
+                    status_component(results_dir)
                 elif state.selected_main_tab == "Compare":
                     try:
                         comp_evals = json.loads(state.compare_evals)
