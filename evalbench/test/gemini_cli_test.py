@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sys
@@ -881,3 +882,102 @@ def test_init_rejects_unsafe_string_skill_before_touching_host(tmp_path, monkeyp
 
     assert outside_dir.is_dir()
     assert marker.read_text() == "keep"
+
+
+def test_setup_skills_rejects_overlong_skill_name_without_host_path(
+    tmp_path, monkeypatch
+):
+    generator, _, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    long_name = "a" * 300
+
+    with pytest.raises(
+        SessionPathConfinementError, match="exceeds maximum length"
+    ) as exc_info:
+        generator._setup_skills([long_name])
+
+    msg = str(exc_info.value)
+    assert str(tmp_path) not in msg
+    assert long_name not in msg
+    assert list(fake_skills_dir.iterdir()) == []
+
+
+def test_setup_skills_wraps_lstat_oserror_on_skill_root_without_host_path(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(
+        tmp_path, monkeypatch
+    )
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    dest = fake_skills_dir / "my-skill"
+    dest.mkdir(parents=True)
+    (dest / "SKILL.md").write_text("# Keep")
+
+    real_skill_resolved = os.path.realpath(str(real_skill))
+    orig_lstat = os.lstat
+
+    def _failing_lstat(path, *args, **kwargs):
+        if os.fspath(path) == real_skill_resolved:
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(real_skill))
+        return orig_lstat(path, *args, **kwargs)
+
+    with patch("generators.models.gemini_cli.os.lstat", side_effect=_failing_lstat):
+        with pytest.raises(
+            SessionPathConfinementError, match="Unable to inspect skill path"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Keep"
+
+
+def test_setup_skills_fails_on_unreadable_subdir_or_entry_before_deleting_dest(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(
+        tmp_path, monkeypatch
+    )
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    sub = real_skill / "restricted"
+    sub.mkdir(parents=True)
+    entry = real_skill / "SKILL.md"
+    entry.write_text("# New")
+
+    dest = fake_skills_dir / "my-skill"
+    dest.mkdir(parents=True)
+    (dest / "SKILL.md").write_text("# Keep")
+
+    sub_resolved = os.path.realpath(str(sub))
+    orig_scandir = os.scandir
+
+    def _failing_scandir(path=".", *args, **kwargs):
+        if os.fspath(path) == sub_resolved:
+            raise PermissionError(errno.EACCES, "Permission denied", str(sub))
+        return orig_scandir(path, *args, **kwargs)
+
+    with patch("os.scandir", side_effect=_failing_scandir):
+        with pytest.raises(
+            SessionPathConfinementError, match="Unable to inspect skill directory"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Keep"
+
+    entry_resolved = os.path.realpath(str(entry))
+    orig_lstat = os.lstat
+
+    def _failing_entry_lstat(path, *args, **kwargs):
+        if os.fspath(path) == entry_resolved:
+            raise PermissionError(errno.EACCES, "Permission denied", str(entry))
+        return orig_lstat(path, *args, **kwargs)
+
+    with patch("generators.models.gemini_cli.os.lstat", side_effect=_failing_entry_lstat):
+        with pytest.raises(
+            SessionPathConfinementError, match="Unable to inspect skill entry"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+
+    assert str(tmp_path) not in str(exc_info.value)
+    assert "SKILL.md" in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Keep"

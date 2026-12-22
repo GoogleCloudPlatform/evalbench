@@ -265,9 +265,20 @@ class GeminiCliGenerator(AgentCliGenerator):
     @staticmethod
     def _validate_skill_name(skill_name: str) -> str:
         """Validates a string skill entry as a single directory name."""
+        if not isinstance(skill_name, str):
+            raise SessionPathConfinementError(
+                f"Invalid skill name: {skill_name!r}"
+            )
+        try:
+            encoded_len = len(os.fsencode(skill_name))
+        except UnicodeEncodeError as e:
+            raise SessionPathConfinementError("Invalid skill name") from e
+        if encoded_len > 255:
+            raise SessionPathConfinementError(
+                "Invalid skill name: exceeds maximum length of 255 bytes"
+            )
         if (
-            not isinstance(skill_name, str)
-            or not skill_name.strip()
+            not skill_name.strip()
             or "\x00" in skill_name
             or "/" in skill_name
             or "\\" in skill_name
@@ -340,11 +351,24 @@ class GeminiCliGenerator(AgentCliGenerator):
         """Ensures a skill directory contains only regular files, directories,
         and internal regular-file symlinks."""
         real_root = os.path.realpath(skill_root)
-        for dirpath, dirnames, filenames in os.walk(real_root, followlinks=False):
+
+        def _on_walk_error(err: OSError) -> None:
+            raise SessionPathConfinementError(
+                "Unable to inspect skill directory"
+            ) from err
+
+        for dirpath, dirnames, filenames in os.walk(
+            real_root, followlinks=False, onerror=_on_walk_error
+        ):
             for entry in (*dirnames, *filenames):
                 entry_path = os.path.join(dirpath, entry)
                 rel_path = os.path.relpath(entry_path, real_root)
-                st = os.lstat(entry_path)
+                try:
+                    st = os.lstat(entry_path)
+                except OSError as e:
+                    raise SessionPathConfinementError(
+                        f"Unable to inspect skill entry: {rel_path!r}"
+                    ) from e
                 if stat.S_ISLNK(st.st_mode):
                     try:
                         target_path = contained_path(real_root, rel_path)
@@ -387,6 +411,10 @@ class GeminiCliGenerator(AgentCliGenerator):
                         f"Requested skill '{skill_name}' not found at {real_skill_path}."
                     )
                     continue
+                except OSError as e:
+                    raise SessionPathConfinementError(
+                        f"Unable to inspect skill path: {skill_name!r}"
+                    ) from e
 
                 if not stat.S_ISDIR(real_skill_stat.st_mode):
                     raise SessionPathConfinementError(
