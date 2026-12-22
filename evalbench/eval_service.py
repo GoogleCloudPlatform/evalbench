@@ -1170,17 +1170,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     "Streaming eval mode: evaluating items as they arrive..."
                 )
                 tasks = []
-                async for request in request_iterator:
-                    eval_input = evalinput.EvalInputRequest.init_from_proto(
-                        request
-                    )
-                    ctx = contextvars.copy_context()
+                try:
+                    async for request in request_iterator:
+                        eval_input = evalinput.EvalInputRequest.init_from_proto(
+                            request
+                        )
+                        ctx = contextvars.copy_context()
 
-                    task = executor.run(
-                        ctx.run, evaluator.evaluate_item, eval_input
-                    )
-                    tasks.append(task)
-                await asyncio.gather(*tasks)
+                        task = executor.run(
+                            ctx.run, evaluator.evaluate_item, eval_input
+                        )
+                        tasks.append(task)
+                    await asyncio.gather(*tasks)
+                finally:
+                    evaluator.cleanup()
             else:
                 dataset = await get_dataset_from_request(request_iterator)
                 evaluator = get_orchestrator(
@@ -1614,6 +1617,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             "Interact rejected a secret request: %s", e
                         )
                         read_task.cancel()
+                        try:
+                            await read_task
+                        except asyncio.CancelledError:
+                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return

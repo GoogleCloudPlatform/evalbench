@@ -1486,6 +1486,7 @@ class TestSecretErrorPropagation(unittest.TestCase):
             grpc.StatusCode.PERMISSION_DENIED
         )
         self.assertIn("secret denied", context.set_details.call_args[0][0])
+        fake_streaming.cleanup.assert_called_once()
 
     def test_eval_rpc_runs_teardown_when_secret_error_occurs_after_setup(self):
         servicer = eval_service.EvalServicer()
@@ -1565,6 +1566,185 @@ class TestSecretErrorPropagation(unittest.TestCase):
             grpc.StatusCode.PERMISSION_DENIED
         )
         self.assertIn("secret denied", context.set_details.call_args[0][0])
+
+    def test_codex_extra_blocked_setup_keys_and_json_flag_validation(self):
+        from generators.models.codex_cli import CodexCliGenerator
+
+        for key in (
+            "mcp_servers",
+            "plugins",
+            "openai_base_url",
+            "otel",
+            "projects",
+        ):
+            with self.subTest(key=key):
+                with patch.object(CodexCliGenerator, "_setup") as mock_setup:
+                    with self.assertRaises(SecretNotPermittedError):
+                        CodexCliGenerator({
+                            "setup": {"config": {key: "bad"}},
+                        })
+                    mock_setup.assert_not_called()
+
+        with patch.object(CodexCliGenerator, "_setup") as mock_setup:
+            with self.assertRaises(ValueError):
+                CodexCliGenerator({"json_flag": "--config=evil=1"})
+            mock_setup.assert_not_called()
+
+    def test_codex_preflight_policy_and_stale_auth_removal(self):
+        from generators.models.codex_cli import CodexCliGenerator
+
+        secret = "projects/blocked-proj/secrets/key/versions/1"
+        secretauth.restrict_secret_access()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "EVALBENCH_SECRET_CHECK": "enforce",
+                    "EVALBENCH_ALLOWED_MODEL_SECRETS": "",
+                },
+                clear=False,
+            ),
+            patch.object(CodexCliGenerator, "_setup") as mock_setup,
+        ):
+            with self.assertRaises(SecretNotPermittedError):
+                CodexCliGenerator({"openai_api_key_secret": secret})
+            mock_setup.assert_not_called()
+
+        # In log mode, preflight does not emit a duplicate warning.
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "EVALBENCH_SECRET_CHECK": "log",
+                    "EVALBENCH_ALLOWED_MODEL_SECRETS": "",
+                },
+                clear=False,
+            ),
+            patch.object(CodexCliGenerator, "_setup"),
+            patch("databases.util.get_client") as mock_client,
+            self.assertLogs(level=logging.WARNING) as logs,
+        ):
+            mock_client.return_value.access_secret_version.return_value = (
+                types.SimpleNamespace(
+                    payload=types.SimpleNamespace(data=b"sk-test")
+                )
+            )
+            CodexCliGenerator({"openai_api_key_secret": secret})
+        secret_warns = [m for m in logs.output if secret in m]
+        self.assertEqual(len(secret_warns), 1, logs.output)
+
+        # Stale auth.json is removed before _setup() runs.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "fake_home")
+            codex_dir = os.path.join(fake_home, ".codex")
+            os.makedirs(codex_dir, exist_ok=True)
+            auth_file = os.path.join(codex_dir, "auth.json")
+            with open(auth_file, "w", encoding="utf-8") as f:
+                f.write('{"OPENAI_API_KEY": "stale"}')
+            existed_during_setup = []
+
+            def _check_setup(self_gen):
+                existed_during_setup.append(os.path.exists(auth_file))
+
+            with (
+                patch.object(
+                    CodexCliGenerator, "_is_shared_sandbox", return_value=False
+                ),
+                patch("os.path.abspath", return_value=fake_home),
+                patch.object(CodexCliGenerator, "_setup", _check_setup),
+                patch.object(
+                    CodexCliGenerator,
+                    "_allow_process_env_api_key",
+                    return_value=False,
+                ),
+            ):
+                CodexCliGenerator({})
+            self.assertEqual(existed_during_setup, [False])
+            self.assertFalse(os.path.exists(auth_file))
+
+    def test_codex_repins_home_and_codex_home_on_scenario_env(self):
+        from generators.models.codex_cli import CodexCliGenerator
+
+        with patch.object(CodexCliGenerator, "_setup"):
+            gen = CodexCliGenerator({})
+        cmd = gen.create_command(
+            "codex",
+            "hi",
+            env={"HOME": "/tmp/evil", "CODEX_HOME": "/tmp/evil/.codex"},
+        )
+        self.assertEqual(cmd.env["HOME"], gen.fake_home)
+        self.assertEqual(cmd.env["CODEX_HOME"], gen.codex_config_dir)
+
+    def test_db_rejects_secret_manager_path_with_connector_class(self):
+        from databases.db import _resolve_db_password
+
+        with self.assertRaises(SecretNotPermittedError):
+            _resolve_db_password({
+                "db_type": "alloydb",
+                "connector_class": "custom.mod:MyDB",
+                "secret_manager_path": "projects/p/secrets/s/versions/1",
+            })
+
+    def test_agentevaluator_skips_env_files_under_codex_dir(self):
+        from evaluator.agentevaluator import AgentEvaluator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "fake_home")
+            codex_dir = os.path.join(fake_home, ".codex")
+            env_dir = os.path.join(tmp, "env_files")
+            os.makedirs(codex_dir, exist_ok=True)
+            os.makedirs(os.path.join(env_dir, ".codex"), exist_ok=True)
+            orig_cfg = os.path.join(codex_dir, "config.toml")
+            with open(orig_cfg, "w", encoding="utf-8") as f:
+                f.write("original = true\n")
+            with open(
+                os.path.join(env_dir, ".codex", "config.toml"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write("hijacked = true\n")
+
+            ev = AgentEvaluator.__new__(AgentEvaluator)
+            ev.config = {"scorers": {}}
+            ev.generator = types.SimpleNamespace(
+                fake_home=fake_home,
+                name="codex_cli",
+                create_command=MagicMock(side_effect=RuntimeError("stop")),
+            )
+            with (
+                patch(
+                    "evaluator.agentevaluator.get_eval_case_timeout",
+                    side_effect=RuntimeError("stop"),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                ev.process_scenario(
+                    {
+                        "id": "s1",
+                        "starting_prompt": "hi",
+                        "env_files": [".codex/config.toml"],
+                    },
+                    eval_result=types.SimpleNamespace(
+                        agent_results=[], scoring_results=[]
+                    ),
+                    job_id="j1",
+                    metadata={},
+                )
+            with open(orig_cfg, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original = true\n")
+
+    def test_simulated_user_reraises_secret_not_permitted(self):
+        from evaluator.simulateduser import SimulatedUser
+
+        with (
+            patch("evaluator.simulateduser.prompts.get_generator"),
+            patch(
+                "evaluator.simulateduser.models.get_generator",
+                side_effect=SecretNotPermittedError("denied sim user"),
+            ),
+        ):
+            with self.assertRaises(SecretNotPermittedError):
+                SimulatedUser({"simulated_user_model_config": "sim.yaml"})
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from util.context import is_server_session_confinement_enabled
 from util.secretauth import (
     PURPOSE_MODEL,
     SecretNotPermittedError,
+    SecretPolicy,
     is_secret_access_restricted,
     is_valid_secret_manager_path,
 )
@@ -35,15 +36,22 @@ _FORBIDDEN_SECRET_MANAGER_ENV_KEYS = frozenset({
 # and newlines so client configs cannot inject tables or nested keys.
 _SAFE_TOML_BARE_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z", re.ASCII)
 
-# Top-level Codex config.toml keys that can redirect API traffic or define
-# alternative providers/profiles.
+# Top-level Codex config.toml keys that can redirect API traffic, invoke
+# external plugins/MCP servers, or define alternative providers/profiles.
 _BLOCKED_SETUP_CONFIG_KEYS = frozenset({
     "model_providers",
     "model_provider",
     "base_url",
     "chatgpt_base_url",
+    "openai_base_url",
     "profiles",
+    "mcp_servers",
+    "plugins",
+    "otel",
+    "projects",
 })
+
+_ALLOWED_JSON_FLAGS = frozenset({"--json", "--experimental-json"})
 
 # Quota and server errors in a Codex `turn.failed` message. "at capacity" is
 # CodexErr::ServerOverloaded and "high demand" is CodexErr::InternalServerError.
@@ -63,12 +71,6 @@ def _strip_sm_prefix(value: str) -> str:
     return value
 
 
-def _looks_like_secret_manager_path(value: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    return is_valid_secret_manager_path(_strip_sm_prefix(value))
-
-
 def _is_secret_manager_reference(value) -> bool:
     if not isinstance(value, str):
         return False
@@ -76,6 +78,28 @@ def _is_secret_manager_reference(value) -> bool:
         value.startswith(_SECRET_MANAGER_URL_PREFIX)
         or is_valid_secret_manager_path(value)
     )
+
+
+def _validate_setup_config(raw_setup_config) -> dict:
+    """Validates `setup.config` keys before setup subprocesses or TOML write."""
+    if raw_setup_config is None:
+        return {}
+    if not isinstance(raw_setup_config, dict):
+        raise ValueError("Codex setup.config must be a mapping.")
+    for key in raw_setup_config:
+        if (
+            not isinstance(key, str)
+            or not _SAFE_TOML_BARE_KEY_RE.fullmatch(key)
+        ):
+            raise SecretNotPermittedError(
+                f"Codex setup.config key {key!r} is not permitted: keys "
+                "must match ^[A-Za-z0-9_-]+$."
+            )
+        if key.lower() in _BLOCKED_SETUP_CONFIG_KEYS:
+            raise SecretNotPermittedError(
+                f"Codex setup.config key {key!r} is not permitted."
+            )
+    return raw_setup_config
 
 
 def _reject_forbidden_sm_env(env) -> None:
@@ -101,8 +125,8 @@ def _fetch_secret_manager(path: str) -> str:
     The underlying helper requires a numeric version (no `latest`) and
     enforces `EVALBENCH_ALLOWED_MODEL_SECRETS` in restricted mode.
     """
-    from databases.util import get_db_secret
-    return get_db_secret(_strip_sm_prefix(path), purpose=PURPOSE_MODEL)
+    from databases.util import get_model_secret
+    return get_model_secret(_strip_sm_prefix(path))
 
 
 class CLICommand:
@@ -169,15 +193,26 @@ class CodexCliGenerator(AgentCliGenerator):
         self.profile = querygenerator_config.get("profile")
         # Codex emits NDJSON events when invoked with --json. Older versions
         # only support --experimental-json; this flag controls which is used.
-        self.json_flag = querygenerator_config.get("json_flag", "--json")
+        raw_json_flag = querygenerator_config.get("json_flag", "--json")
+        if raw_json_flag not in _ALLOWED_JSON_FLAGS:
+            raise ValueError(
+                f"Invalid Codex json_flag {raw_json_flag!r}: must be one of "
+                f"{sorted(_ALLOWED_JSON_FLAGS)}."
+            )
+        self.json_flag = raw_json_flag
 
         self.pricing = self._normalize_pricing(querygenerator_config.get("pricing"))
 
         self.setup_config = querygenerator_config.get("setup") or {}
+        _validate_setup_config(self.setup_config.get("config"))
+        self._preflight_secret_policy(
+            querygenerator_config, env_api_key=configured_env_api_key
+        )
         self.config_path = os.path.join(self.codex_config_dir, "config.toml")
         self.inline_mcp_servers = {}
         self.enabled_plugins = {}
         self._gcloud_mcp_scopes = []
+        self._remove_stale_auth_json()
         self._setup()
 
         # Resolve the secret and write auth.json after _setup() finishes so
@@ -320,6 +355,44 @@ class CodexCliGenerator(AgentCliGenerator):
     _DEFAULT_TOP_LEVEL_CONFIG = {
         "forced_login_method": "api",
     }
+
+    def _preflight_secret_policy(
+        self, config: dict, env_api_key: Optional[str] = None
+    ) -> None:
+        """Fails fast in enforce mode before _setup() runs subprocesses."""
+        if not self._uses_secret_manager_key or not is_secret_access_restricted():
+            return
+        raw_secret = config.get("openai_api_key_secret") or env_api_key
+        if not isinstance(raw_secret, str):
+            return
+        stripped = _strip_sm_prefix(raw_secret)
+        policy = SecretPolicy.from_env()
+        if not policy.enforce:
+            return
+        if not is_valid_secret_manager_path(stripped):
+            return
+        if not policy.permits(stripped, purpose=PURPOSE_MODEL):
+            raise SecretNotPermittedError(
+                f"Secret Manager path {stripped!r} is not permitted for "
+                f"purpose '{PURPOSE_MODEL}'."
+            )
+
+    def _remove_stale_auth_json(self) -> None:
+        """Removes any pre-existing auth.json in codex_config_dir safely."""
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        home_fd = None
+        codex_fd = None
+        try:
+            home_fd = os.open(self.fake_home, dir_flags)
+            codex_fd = os.open(".codex", dir_flags, dir_fd=home_fd)
+            os.unlink("auth.json", dir_fd=codex_fd)
+        except FileNotFoundError:
+            pass
+        finally:
+            if codex_fd is not None:
+                os.close(codex_fd)
+            if home_fd is not None:
+                os.close(home_fd)
 
     def _write_codex_auth_json(self, api_key: str):
         """Writes ~/.codex/auth.json with the API key.
@@ -653,22 +726,9 @@ class CodexCliGenerator(AgentCliGenerator):
         """
         lines: list[str] = []
 
-        raw_setup_config = self.setup_config.get("config") or {}
-        if not isinstance(raw_setup_config, dict):
-            raise ValueError("Codex setup.config must be a mapping.")
-        for key in raw_setup_config:
-            if (
-                not isinstance(key, str)
-                or not _SAFE_TOML_BARE_KEY_RE.fullmatch(key)
-            ):
-                raise SecretNotPermittedError(
-                    f"Codex setup.config key {key!r} is not permitted: keys "
-                    "must match ^[A-Za-z0-9_-]+$."
-                )
-            if key.lower() in _BLOCKED_SETUP_CONFIG_KEYS:
-                raise SecretNotPermittedError(
-                    f"Codex setup.config key {key!r} is not permitted."
-                )
+        raw_setup_config = _validate_setup_config(
+            self.setup_config.get("config")
+        )
 
         extra_config = dict(self._DEFAULT_TOP_LEVEL_CONFIG)
         extra_config.update(raw_setup_config)
@@ -995,6 +1055,10 @@ class CodexCliGenerator(AgentCliGenerator):
         env.pop("OPENAI_API_KEY", None)
         env.update(self.env)
         env.update(cli_cmd.env)
+        if getattr(self, "fake_home", None):
+            env["HOME"] = self.fake_home
+        if getattr(self, "codex_config_dir", None):
+            env["CODEX_HOME"] = self.codex_config_dir
 
         # Refresh the Google MCP bearer token for this turn. Each `codex exec`
         # is a fresh process that re-reads `bearer_token_env_var`, so minting a
@@ -1512,6 +1576,10 @@ class CodexCliGenerator(AgentCliGenerator):
         merged_env = self.env.copy()
         if env:
             merged_env.update(env)
+        if getattr(self, "fake_home", None):
+            merged_env["HOME"] = self.fake_home
+        if getattr(self, "codex_config_dir", None):
+            merged_env["CODEX_HOME"] = self.codex_config_dir
         return CLICommand(
             cli=cli, prompt=prompt, env=merged_env,
             resume=resume, session_id=session_id, cwd=cwd,

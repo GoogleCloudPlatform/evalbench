@@ -35,6 +35,10 @@ def _resolve_db_password(db_config: dict) -> Optional[str]:
     secret_path = db_config.get("secret_manager_path")
     if not secret_path:
         return None
+    if db_config.get("connector_class"):
+        raise SecretNotPermittedError(
+            "secret_manager_path is not permitted when connector_class is set."
+        )
 
     db_type = db_config.get("db_type")
     if db_type in _NOOP_PASSWORD_DB_TYPES:

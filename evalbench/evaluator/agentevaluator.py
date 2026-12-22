@@ -340,6 +340,17 @@ class AgentEvaluator:
                         "Skipped an env file of scenario %s: %s",
                         scenario.get("id"), e)
                     continue
+                rel_dest = os.path.relpath(dest_path, os.path.realpath(fake_home))
+                if rel_dest == ".codex" or rel_dest.startswith(
+                    ".codex" + os.sep
+                ):
+                    logging.warning(
+                        "Skipped env file %r of scenario %s: destination "
+                        "cannot overwrite .codex.",
+                        env_file,
+                        scenario.get("id"),
+                    )
+                    continue
                 if os.path.exists(src_path):
                     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                     shutil.copy2(src_path, dest_path)

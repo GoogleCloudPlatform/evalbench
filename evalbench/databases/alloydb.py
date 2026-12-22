@@ -68,6 +68,12 @@ def _normalize_api_endpoint(raw_endpoint: Any) -> str:
 
 
 def get_connector(api_endpoint: str | None = None):
+    """Returns an AlloyDBConnector for `api_endpoint`.
+
+    Returns the shared module-level singleton for the default endpoint, and a
+    new uncached connector (owned by the caller, who is responsible for closing
+    it) for non-default validated endpoints.
+    """
     # Built on first use: the constructor resolves ADC, which would make
     # importing evalbench fail on machines without credentials.
     endpoint = _validate_api_endpoint(api_endpoint)

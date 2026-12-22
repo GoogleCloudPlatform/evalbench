@@ -18,7 +18,7 @@ The YAML configuration file is structured as follows:
 | `ip_type`                   | No                           | Optional AlloyDB connector IP type (`PUBLIC`, `PRIVATE`, or `PSC`, case-insensitive; defaults to `PUBLIC`).                                           |
 | `user_name`                 | Conditionally (if needed)    | Required only for databases that need authentication (e.g., MySQL, PostgreSQL). Not needed for databases like SQLite or when using IAM authentication (username derived from ADC).                                 |
 | `password`                  | Conditionally (if needed)    | The password for the database. Can be interchanged with `secret_manager_path` if you prefer using GCP Secret Manager for secure storage. Omit if using IAM authentication.           |
-| `secret_manager_path`       | No (alternative to password) | An alternative to `password` that specifies the path to your secret in GCP Secret Manager. Use this if you prefer not to store the password directly. |
+| `secret_manager_path`       | No (alternative to password) | An alternative to `password` that specifies the path to your secret in GCP Secret Manager. Supported only for managed Google Cloud connectors (`postgres`/`mysql` via Cloud SQL, `alloydb`, and `sqlserver`) on both server and local CLI runs. |
 | `extension`                 | Conditionally (if needed)    | Required only for SQLite when datasets do not use the default `.db` extension. |
 | `location`                  | Conditionally (if needed)    | Specifies the location of your dataset. Required for BigQuery. Default is "US".|
 

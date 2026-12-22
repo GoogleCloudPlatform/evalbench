@@ -75,15 +75,15 @@ Each allowlist entry must use one of these formats:
 - `projects/<project>/secrets/<secret>` (any numeric version of that secret)
 - `projects/<project>/secrets/<secret>/versions/<version>` (one specific version)
 
-Start with `log` to see which secret paths your runs use, add them to the matching allowlist, and switch to `enforce`. The server does not start if `EVALBENCH_SECRET_CHECK` or any allowlist entry is invalid.
+Start with `log` to see which secret paths your runs use, add them to the matching allowlist, and switch to `enforce`. When secret checks apply, the server does not start if `EVALBENCH_SECRET_CHECK` or any allowlist entry is invalid (loopback `--localhost` without `EVALBENCH_SECRET_CHECK` skips `SecretPolicy.from_env()`).
 
 Notes:
 
 - Project IDs and project numbers match as literal strings. List the exact form that your configs use.
 - In `enforce` mode, an empty allowlist is valid and blocks all Secret Manager reads for that type.
-- Checks apply to ALTS servers, `--localhost` servers bound to a non-loopback `EVALBENCH_HOST`, servers with `EVALBENCH_SECRET_CHECK` set, and containerized case pods.
+- Checks apply to ALTS servers, `--localhost` servers bound to a non-loopback `EVALBENCH_HOST`, servers with `EVALBENCH_SECRET_CHECK` set, and containerized case pods. Custom `containerization.inherit_env` overrides `DEFAULT_INHERITED_ENV`, so include the secret policy variables if you override it.
 - In Kubernetes, add these variables to the `evalbench-caller-policy` Secret alongside the caller settings.
-- `secret_manager_path` works only with managed Google Cloud connectors (`postgres` and `mysql` via Cloud SQL, `alloydb`, and `sqlserver`). Direct-host configs fail with `PERMISSION_DENIED`, and connectors that do not use passwords ignore `secret_manager_path`.
+- `secret_manager_path` works only with managed Google Cloud connectors (`postgres` and `mysql` via Cloud SQL, `alloydb`, and `sqlserver`); this managed-connector guard also applies on local CLI runs. Direct-host configs fail with `PERMISSION_DENIED`, and connectors that do not use passwords ignore `secret_manager_path`.
 
 ## Local server
 
