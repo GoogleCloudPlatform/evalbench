@@ -152,6 +152,9 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         env["EVALBENCH_CASE_ID"] = "test-case"
         env["EVALBENCH_WORKER_POOL"] = "pool-a"
         env["HOME"] = self.tmp
+        # Exercise the metadata path without reading a developer's ADC file.
+        env.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
+        env.pop("GOOGLE_CLOUD_QUOTA_PROJECT", None)
         env["PATH"] = self.tmp + os.pathsep + env["PATH"]
         return subprocess.run(
             [sys.executable, _CASE_RUNNER, f"--case_dir={case_dir}"],
@@ -237,6 +240,61 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
             args = f.read().splitlines()
         self.assertIn(version, args)
         self.assertEqual(args[args.index("--resume") + 1], "case-session")
+
+    def test_agy_cli_installs_and_resumes_in_the_case_sandbox(self):
+        model = self._write_yaml("agy.yaml", {
+            "generator": "agy_cli",
+            "env": {"GOOGLE_CLOUD_PROJECT": "case-project"},
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "Hello", "max_turns": 2},
+            config=dict(self.config, model_config=model),
+        )
+        # Supply an offline installer. The real generator chooses the install
+        # directory, probes the binary and parses its stream across turns.
+        curl = os.path.join(self.tmp, "curl")
+        with open(curl, "w") as f:
+            f.write(textwrap.dedent('''\
+                #!/bin/sh
+                set -eu
+                test "$2" = -o
+                echo 'install -m 700 agy-stub "$2/agy"' > "$3"
+            '''))
+        os.chmod(curl, 0o700)
+        with open(os.path.join(self.tmp, "agy-stub"), "w") as f:
+            f.write(textwrap.dedent('''\
+                #!/bin/sh
+                set -eu
+                if [ "$1" = --version ]; then echo 1.2.3; exit 0; fi
+                test "$PWD" = "$HOME"
+                test "$AGY_ADC_AUTH" = true
+                test "$GOOGLE_CLOUD_QUOTA_PROJECT" = case-project
+                if [ "$2" = ping ]; then touch "$HOME/probed"; exit 0; fi
+                test -f "$HOME/probed"
+                if [ ! -f "$HOME/last_args" ]; then
+                    echo '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"ACTIVE"}}'
+                    echo '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"DONE"}}'
+                fi
+                printf '%s\\n' "$@" > "$HOME/last_args"
+                echo '{"event":"result","result":{"conversation_id":"case-chat","response":"Hello!","status":"SUCCESS"}}'
+            '''))
+
+        proc = self._run(case_dir)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = extract_result_payload(proc.stdout)
+        self.assertIsNone(payload["error"])
+        self.assertEqual(payload["agent_version"], "agy@1.2.3")
+        row, = payload["agent_results"]
+        self.assertEqual(row["returncode"], 0, row["stderr"])
+        self.assertEqual(json.loads(row["stdout"])["response"], "Hello!")
+        self.assertEqual(row["accumulated_tools"], ["run_command"])
+        self.assertIsNone(row["fake_home"])
+        home = os.path.join(self.tmp, ".venv", "fake_home_agy")
+        with open(os.path.join(home, "last_args")) as f:
+            args = f.read().splitlines()
+        self.assertEqual(args[args.index("--add-dir") + 1], home)
+        self.assertEqual(args[args.index("--conversation") + 1], "case-chat")
 
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
         case_dir = self._case_dir({"id": "cuj_01", "starting_prompt": "hi"})

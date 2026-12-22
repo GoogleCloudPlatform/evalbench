@@ -194,7 +194,7 @@ The `reporting` section specifies how and where the evaluation results will be r
 
 For batch `agent` or `geminicli` runs, set `containerization: true` (or `containerization: {enabled: true}`). Each scenario or trial runs in a separate Kubernetes Job on GKE. The default is `false`.
 
-Choose a run config for your generator: [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml) or [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml).
+Choose a run config for your generator: [Antigravity CLI](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml), or [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml).
 
 In a remote run config, you can only enable or disable `containerization`. You can also set `eval_case_timeout` at the top level. The eval server controls worker pools, concurrency, resources, Job timeouts, image, namespace, and service account. See [containerized eval cases](/docs/containerized_evals.md) for cluster setup and limits.
 
