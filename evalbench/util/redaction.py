@@ -71,6 +71,7 @@ _PEM_TRUNCATED_RE = re.compile(
 # private-key-only structure (version=0 or OpenSSH magic) and never matches
 # X.509 certificates or SubjectPublicKeyInfo public keys.
 _ASN1_B64_CHAR = r"(?:[A-Za-z0-9+/_=-]|\\/)"
+_ASN1_PREFIX_CHAR = r"(?:[A-Za-z0-9+/_-]|\\/)"
 _ASN1_B64_LINE = r"[ \t]*" + _ASN1_B64_CHAR + r"{16,}"
 _ASN1_TAIL_LINE = (
     r"[ \t]*" + _ASN1_B64_CHAR + r"{4,}"
@@ -78,11 +79,13 @@ _ASN1_TAIL_LINE = (
 )
 _ASN1_PRIVATE_KEY_PREFIX = (
     r"(?:"
-    r"MII[A-Za-z0-9+/_-]{3}IBADANBgkq"               # PKCS#8 RSA (1024-4096)
-    r"|MII[A-Za-z0-9+/_-]{3}IBAAK(?:CA[QYg]EA|BgQ)"  # PKCS#1 RSA (1024-4096)
-    r"|MI[A-Za-z0-9+/_-]{2}AgEAMB[AM]GByqGSM49AgEG"  # PKCS#8 EC (P-256/384/521)
-    r"|MC4CAQAwBQYDK2VwBCIEI"                        # PKCS#8 Ed25519
-    r"|b3BlbnNzaC1rZXktdjEAAAA"                      # OpenSSH private key body
+    r"MII" + _ASN1_PREFIX_CHAR + r"{3}IBADANBgkq"         # PKCS#8 RSA
+    r"|MII" + _ASN1_PREFIX_CHAR + r"{3}IBAAK"             # PKCS#1 RSA
+    r"(?:CA[QYg]EA|BgQ)"
+    r"|MI" + _ASN1_PREFIX_CHAR + r"{2}AgEAMB[AM]"         # PKCS#8 EC
+    r"GByqGSM49AgEG"
+    r"|MC4CAQAwBQYDK2VwBCIEI"                             # PKCS#8 Ed25519
+    r"|b3BlbnNzaC1rZXktdjEAAAA"                           # OpenSSH body
     r")"
 )
 _ASN1_PRIVATE_KEY_RE = re.compile(
@@ -775,12 +778,25 @@ def _looks_like_json_container(stripped: str) -> bool:
 
 def _try_redact_json_str(text: str, stripped: str, depth: int) -> str | None:
     """Returns redacted JSON string when `stripped` parses as JSON, else None."""
+    shadowed_changed = False
+
+    def _dedup_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal shadowed_changed
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result and not shadowed_changed:
+                _, prev_changed = _redact_named_value(key, result[key], depth)
+                if prev_changed:
+                    shadowed_changed = True
+            result[key] = value
+        return result
+
     try:
-        parsed = json.loads(stripped)
+        parsed = json.loads(stripped, object_pairs_hook=_dedup_object_pairs)
         redacted_obj, changed = _redact_json_object(parsed, depth)
     except (ValueError, RecursionError):
         return None
-    if not changed:
+    if not changed and not shadowed_changed:
         return text
     try:
         dumped = json.dumps(redacted_obj, ensure_ascii=False, allow_nan=False)

@@ -1264,6 +1264,48 @@ class RedactionReviewRegressionTest(unittest.TestCase):
             redact_text(trunc_json), f'{{"blob": "{REDACTED_PRIVATE_KEY}'
         )
 
+    def test_duplicate_json_keys_do_not_bypass_redaction(self):
+        tok = f"{_YA29}a0AfH6SMB_shadowed_secret_token"
+        dup_private_key = '{"private_key": "raw-shadowed-secret", "private_key": ""}'
+        out_pk = redact_text(dup_private_key)
+        self.assertNotIn("raw-shadowed-secret", out_pk)
+        self.assertEqual(json.loads(out_pk), {"private_key": ""})
+
+        dup_token = '{"token": "' + tok + '", "token": "ok"}'
+        out_tok = redact_text(dup_token)
+        self.assertNotIn(tok, out_tok)
+        self.assertEqual(json.loads(out_tok), {"token": "ok"})
+
+        nested_dup = (
+            '{"outer": {"private_key": "' + self.pem.replace("\n", "\\n")
+            + '", "private_key": ""}}'
+        )
+        out_nested = redact_text(nested_dup)
+        self.assertNotIn("PRIVATE KEY", out_nested)
+        self.assertEqual(json.loads(out_nested), {"outer": {"private_key": ""}})
+
+        benign_dup = '{"a": 1, "a": 2}'
+        self.assertEqual(redact_text(benign_dup), benign_dup)
+
+    def test_rsa_3072_pkcs8_der_with_escaped_slash_in_prefix(self):
+        der_pkcs8 = self.rsa_3072.private_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        b64_pkcs8 = base64.b64encode(der_pkcs8).decode("ascii")
+        self.assertEqual(
+            redact_text(b64_pkcs8.replace("/", r"\/")), REDACTED_PRIVATE_KEY
+        )
+
+        # Deterministic RSA-3072 PKCS#8 DER prefix with '/' in length slot.
+        synthetic_pkcs8 = "MIIG/QIBADANBgkqhkiG9w0BAQEFAASCB" + "A" * 64
+        self.assertEqual(redact_text(synthetic_pkcs8), REDACTED_PRIVATE_KEY)
+        self.assertEqual(
+            redact_text(synthetic_pkcs8.replace("/", r"\/")),
+            REDACTED_PRIVATE_KEY,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
