@@ -154,10 +154,15 @@ async def _serve():
         logging.info("Using ALTS server credentials")
         logging.info(
             "Caller check: %s. Permitted callers: %s. "
-            "Permitted script callers: %s",
+            "Permitted script callers: %s. "
+            "Permitted host scorers: %s. "
+            "Permitted host scorer callers: %s",
             callerauth.ENFORCE if caller_policy.enforce else callerauth.LOG,
             ", ".join(sorted(caller_policy.allowed_callers)) or "none",
             ", ".join(sorted(caller_policy.script_allowed_callers)) or "none",
+            ", ".join(sorted(caller_policy.allowed_host_scorers)) or "none",
+            ", ".join(sorted(caller_policy.host_scorer_allowed_callers))
+            or "none",
         )
         if caller_policy.allowed_callers:
             unlisted_script_callers = sorted(
@@ -171,6 +176,25 @@ async def _serve():
                     callerauth.ALLOWED_CALLERS_SETTING,
                     ", ".join(unlisted_script_callers),
                 )
+            unlisted_host_scorer_callers = sorted(
+                caller_policy.host_scorer_allowed_callers
+                - caller_policy.allowed_callers
+            )
+            if unlisted_host_scorer_callers:
+                logging.warning(
+                    "%s includes callers not in %s: %s",
+                    callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING,
+                    callerauth.ALLOWED_CALLERS_SETTING,
+                    ", ".join(unlisted_host_scorer_callers),
+                )
+        if bool(caller_policy.allowed_host_scorers) != bool(
+            caller_policy.host_scorer_allowed_callers
+        ):
+            logging.warning(
+                "Host-executed scorers require both %s and %s to be non-empty.",
+                callerauth.ALLOWED_HOST_SCORERS_SETTING,
+                callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING,
+            )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)
 
