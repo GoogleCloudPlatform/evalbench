@@ -631,7 +631,9 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
         # 2 MiB clean JSON, 2 MiB base64, and adversarial unmatched inputs must
         # all finish in linear time without catastrophic backtracking.
         big_clean = json.dumps([{"turn": i, "text": "a" * 2048} for i in range(1000)])
+        big_clean_nl = big_clean + "\n"
         big_b64 = "A" * (2 * 1024 * 1024)
+        big_b64_nl = big_b64 + "\n"
         adversarial = [
             "-----BEGIN PRIVATE KEY-----" + " " * 20_000,
             "-----BEGIN PRIVATE KEY-----" + "\n" * 20_000,
@@ -640,7 +642,9 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
         ]
         start = time.monotonic()
         self.assertEqual(redact_text(big_clean), big_clean)
+        self.assertEqual(redact_text(big_clean_nl), big_clean_nl)
         self.assertEqual(redact_text(big_b64), big_b64)
+        self.assertEqual(redact_text(big_b64_nl), big_b64_nl)
         for sample in adversarial:
             redact_text(sample)
         self.assertLess(time.monotonic() - start, 2.0)
@@ -1201,6 +1205,64 @@ class RedactionReviewRegressionTest(unittest.TestCase):
         parsed = json.loads(out_lines[0])
         self.assertEqual(parsed["msg"], "a\u2028b\u2029c")
         self.assertEqual(parsed["token"], REDACTED_TOKEN)
+
+    def test_exact_width_final_lines_padded_and_delimited(self):
+        # 2-line exact-width (64 chars each) base64 blob with a split marker
+        # across the line break and trailing '=' padding on line 2.
+        # 94 raw bytes -> 126 b64 chars + "==" = 128 chars = 2 * 64 chars.
+        raw_padded_2 = b"A" * 39 + b"-----BEGIN PRIVATE KEY-----" + b"B" * 28
+        b64_padded_2 = base64.b64encode(raw_padded_2).decode("ascii")
+        self.assertEqual(len(b64_padded_2), 128)
+        self.assertTrue(b64_padded_2.endswith("=="))
+        wrapped_2_padded = f"{b64_padded_2[:64]}\n{b64_padded_2[64:]}"
+        self.assertEqual(redact_text(wrapped_2_padded), REDACTED_PRIVATE_KEY)
+        self.assertEqual(
+            redact_text(f"({wrapped_2_padded})."),
+            f"({REDACTED_PRIVATE_KEY}).",
+        )
+
+        # 2-line exact-width (76 chars each) base64 blob without padding,
+        # ending at a tail delimiter.
+        # 114 raw bytes -> 152 b64 chars = 2 * 76 chars.
+        raw_delim_2 = b"A" * 48 + b"-----BEGIN PRIVATE KEY-----" + b"B" * 39
+        b64_delim_2 = base64.b64encode(raw_delim_2).decode("ascii")
+        self.assertEqual(len(b64_delim_2), 152)
+        self.assertFalse(b64_delim_2.endswith("="))
+        wrapped_2_delim = f"{b64_delim_2[:76]}\n{b64_delim_2[76:]}"
+        self.assertEqual(
+            redact_text(f'"{wrapped_2_delim}"'),
+            f'"{REDACTED_PRIVATE_KEY}"',
+        )
+
+        # 3-line exact-width (64 chars each) base64 blob with trailing '='
+        # padding on line 3. 143 raw bytes -> 191 b64 chars + "=" = 192 chars.
+        raw_padded_3 = b"A" * 39 + b"-----BEGIN PRIVATE KEY-----" + b"C" * 77
+        b64_padded_3 = base64.b64encode(raw_padded_3).decode("ascii")
+        self.assertEqual(len(b64_padded_3), 192)
+        self.assertTrue(b64_padded_3.endswith("="))
+        wrapped_3_padded = "\n".join(
+            b64_padded_3[i:i + 64] for i in range(0, 192, 64)
+        )
+        self.assertEqual(redact_text(wrapped_3_padded), REDACTED_PRIVATE_KEY)
+
+    def test_scan_left_handles_escaped_slashes_and_backslash_pairs(self):
+        from util.redaction import _B64_DATA_CHARS, _scan_left
+
+        self.assertEqual(
+            _scan_left(r"abc\/def", 8, _B64_DATA_CHARS, True), 0
+        )
+        self.assertEqual(
+            _scan_left(r"abc\\/def", 9, _B64_DATA_CHARS, True), 5
+        )
+        # Truncated JSON string with escaped slash before a base64 key marker.
+        raw_bytes = b"\xff\xff\xff" + b"-----BEGIN PRIVATE KEY-----" + b"X" * 12
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        self.assertIn("/", b64)
+        escaped = b64.replace("/", r"\/")
+        trunc_json = '{"blob": "' + escaped
+        self.assertEqual(
+            redact_text(trunc_json), f'{{"blob": "{REDACTED_PRIVATE_KEY}'
+        )
 
 
 if __name__ == "__main__":

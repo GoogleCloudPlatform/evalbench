@@ -186,9 +186,6 @@ _TOKEN_RE = re.compile(
 
 _NEXT_LINE_BREAK_RE = re.compile(r"\r?\n|(?<!\\)\\+(?:r\\+n|[rn])")
 _NDJSON_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)?")
-_WRAPPED_LINE_HINT_RE = re.compile(
-    r"(?:[A-Za-z0-9+/_-]|\\/){60}(?:\r?\n|(?<!\\)\\+(?:r\\+n|[rn]))"
-)
 
 _B64_DATA_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-"
@@ -248,7 +245,15 @@ def _scan_left(
 ) -> int:
     while pos > 0:
         ch = text[pos - 1]
-        if ch in chars:
+        if (
+            allow_escaped_slash
+            and ch == "/"
+            and pos >= 2
+            and text[pos - 2] == "\\"
+            and _has_odd_backslashes_before(text, pos - 1)
+        ):
+            pos -= 2
+        elif ch in chars:
             if pos >= 2 and text[pos - 2] == "\\":
                 if ch in ("n", "r"):
                     break
@@ -257,8 +262,6 @@ def _scan_left(
                 ):
                     break
             pos -= 1
-        elif allow_escaped_slash and pos >= 2 and text[pos - 2:pos] == r"\/":
-            pos -= 2
         else:
             break
     return pos
@@ -540,15 +543,13 @@ def _redact_split_wrapped_spans(
             n_len = _normalized_len(
                 text[n_indent_end:n_scan_end], allow_escaped_slash
             )
-            if (
-                n_pad == 0
-                and n_scan_end == nle
-                and _is_full_wrapped_line(n_len, quantum)
-            ):
+            if _is_full_wrapped_line(n_len, quantum):
                 block_chunks.append((n_indent_end, n_scan_end))
                 width = n_len
                 j += 1
-                continue
+                if n_pad == 0 and n_scan_end == nle:
+                    continue
+                break
 
             if (
                 n_len < width
@@ -591,14 +592,47 @@ def _has_wrapped_line_hint(text: str) -> bool:
         and r"\r" not in text
     ):
         return False
-    return _WRAPPED_LINE_HINT_RE.search(text) is not None
+    pos = 0
+    for match in _NEXT_LINE_BREAK_RE.finditer(text):
+        le = match.start()
+        if le - pos >= _MIN_WRAP_WIDTH:
+            idx = le
+            logical_len = 0
+            while idx > pos and logical_len <= _MAX_WRAP_WIDTH:
+                ch = text[idx - 1]
+                if (
+                    ch == "/"
+                    and idx >= 2
+                    and text[idx - 2] == "\\"
+                    and _has_odd_backslashes_before(text, idx - 1)
+                ):
+                    idx -= 2
+                    logical_len += 1
+                elif ch in _B64_DATA_CHARS:
+                    if idx >= 2 and text[idx - 2] == "\\":
+                        if ch in ("n", "r"):
+                            break
+                        if ch in ("t", "b", "f") and _has_odd_backslashes_before(
+                            text, idx - 1
+                        ):
+                            break
+                    idx -= 1
+                    logical_len += 1
+                else:
+                    break
+            if _MIN_WRAP_WIDTH <= logical_len <= _MAX_WRAP_WIDTH and (
+                idx == pos or text[idx - 1] in _LEAD_DELIMITERS
+            ):
+                return True
+        pos = match.end()
+    return False
 
 
 def _redact_raw_text(text: str) -> str:
     """Applies regex-based secret redaction to an unparsed string."""
-    if not _QUICK_CANDIDATE_RE.search(text) and not _has_wrapped_line_hint(
-        text
-    ):
+    has_quick = _QUICK_CANDIDATE_RE.search(text) is not None
+    has_wrapped_hint = _has_wrapped_line_hint(text)
+    if not has_quick and not has_wrapped_hint:
         return text
 
     out = _JSON_PRIVATE_KEY_PLAIN_RE.sub(_replace_json_private_key, text)
@@ -607,27 +641,29 @@ def _redact_raw_text(text: str) -> str:
     out = _PEM_COMPLETE_RE.sub(REDACTED_PRIVATE_KEY, out)
     out = _PEM_TRUNCATED_RE.sub(REDACTED_PRIVATE_KEY, out)
     out = _ASN1_PRIVATE_KEY_RE.sub(REDACTED_PRIVATE_KEY, out)
-    out = _redact_split_wrapped_spans(
-        out,
-        _B64_PRIVATE_KEY_MARKER_RE,
-        chars=_B64_DATA_CHARS,
-        quantum=4,
-        allow_escaped_slash=True,
-        allow_padding=True,
-        replacement=REDACTED_PRIVATE_KEY,
-    )
+    if has_wrapped_hint:
+        out = _redact_split_wrapped_spans(
+            out,
+            _B64_PRIVATE_KEY_MARKER_RE,
+            chars=_B64_DATA_CHARS,
+            quantum=4,
+            allow_escaped_slash=True,
+            allow_padding=True,
+            replacement=REDACTED_PRIVATE_KEY,
+        )
     out = _redact_expanded_spans(
         out, _B64_PRIVATE_KEY_MARKER_RE, _expand_b64_span, REDACTED_PRIVATE_KEY
     )
-    out = _redact_split_wrapped_spans(
-        out,
-        _HEX_PRIVATE_KEY_MARKER_RE,
-        chars=_HEX_CHARS,
-        quantum=2,
-        allow_escaped_slash=False,
-        allow_padding=False,
-        replacement=REDACTED_PRIVATE_KEY,
-    )
+    if has_wrapped_hint:
+        out = _redact_split_wrapped_spans(
+            out,
+            _HEX_PRIVATE_KEY_MARKER_RE,
+            chars=_HEX_CHARS,
+            quantum=2,
+            allow_escaped_slash=False,
+            allow_padding=False,
+            replacement=REDACTED_PRIVATE_KEY,
+        )
     out = _redact_expanded_spans(
         out, _HEX_PRIVATE_KEY_MARKER_RE, _expand_hex_span, REDACTED_PRIVATE_KEY
     )
