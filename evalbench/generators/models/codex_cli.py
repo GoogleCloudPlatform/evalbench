@@ -387,6 +387,7 @@ class CodexCliGenerator(AgentCliGenerator):
             codex_fd = os.open(".codex", dir_flags, dir_fd=home_fd)
             os.unlink("auth.json", dir_fd=codex_fd)
         except FileNotFoundError:
+            # Absence of .codex or auth.json is expected when no prior run exists.
             pass
         finally:
             if codex_fd is not None:
