@@ -221,13 +221,15 @@ steps:
         DEADLINE=$$(( $$(date +%s) + 1440 ))
         POLL_FAILURES=0
         STATUS="unknown"
+        DESCRIBE_ERR=/tmp/smoke_gate_describe.err
         while true; do
           CURRENT_STATUS=$$(gcloud builds describe "$$CHILD_ID" \
             --project="$PROJECT_ID" --region="$LOCATION" \
-            --format='value(status)' 2>/dev/null) || CURRENT_STATUS=""
+            --format='value(status)' 2>"$$DESCRIBE_ERR") || CURRENT_STATUS=""
           if [[ -z "$$CURRENT_STATUS" ]]; then
             POLL_FAILURES=$$((POLL_FAILURES + 1))
             if (( POLL_FAILURES >= 10 )); then
+              cat "$$DESCRIBE_ERR" >&2 || true
               release_fail $$STAGE "Could not read status of smoke-gate child build $$CHILD_ID. Child build log: $$CHILD_LOG"
             fi
             echo "Could not read child build status (attempt $$POLL_FAILURES/10). Retrying."
