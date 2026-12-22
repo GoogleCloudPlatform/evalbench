@@ -1,6 +1,7 @@
 import logging
 import datetime
 import json
+import queue
 import tempfile
 import threading
 import uuid
@@ -53,6 +54,7 @@ class StreamingOrchestrator(Orchestrator):
             "registered_models": {}, "lock": threading.Lock()}
         self._cache_lock = threading.Lock()
         self._results_lock = threading.Lock()
+        self._closed = False
 
     def evaluate_item(self, eval_input: EvalInputRequest):
         """Evaluate a single item immediately using cached resources."""
@@ -68,6 +70,8 @@ class StreamingOrchestrator(Orchestrator):
     def _get_or_create_resources(self, db_key, queue_key, dialect, database, query_type, db_config):
         """Thread-safe lazy initialization of cached resources."""
         with self._cache_lock:
+            if self._closed:
+                raise RuntimeError("StreamingOrchestrator has been closed")
             # Get or create core_db
             core_db = self._core_db_cache.get(db_key)
             if core_db is None:
@@ -153,25 +157,35 @@ class StreamingOrchestrator(Orchestrator):
 
     def cleanup(self):
         """Clean up all cached connections."""
-        for core_db in self._core_db_cache.values():
+        with self._cache_lock:
+            self._closed = True
+            core_dbs = list(self._core_db_cache.values())
+            db_queues = list(self._db_queue_cache.values())
+            self._core_db_cache.clear()
+            self._prompt_gen_cache.clear()
+            self._model_gen_cache.clear()
+            self._db_queue_cache.clear()
+
+        for core_db in core_dbs:
             try:
                 core_db.clean_tmp_creations()
+            except Exception as e:
+                logging.error(f"Error cleaning tmp creations: {e}")
+            try:
                 core_db.close_connections()
             except Exception as e:
-                logging.error(f"Error cleaning up db connection: {e}")
+                logging.error(f"Error closing db connection: {e}")
 
-        for db_queue in self._db_queue_cache.values():
-            try:
-                while not db_queue.empty():
-                    db = db_queue.get()
+        for db_queue in db_queues:
+            while True:
+                try:
+                    db = db_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
                     db.close_connections()
-            except Exception as e:
-                logging.error(f"Error cleaning up db queue: {e}")
-
-        self._core_db_cache.clear()
-        self._prompt_gen_cache.clear()
-        self._model_gen_cache.clear()
-        self._db_queue_cache.clear()
+                except Exception as e:
+                    logging.error(f"Error cleaning up db queue: {e}")
 
     def process(self):
         self.cleanup()

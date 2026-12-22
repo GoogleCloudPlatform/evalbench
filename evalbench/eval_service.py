@@ -1309,9 +1309,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             ctx.run, evaluator.evaluate_item, eval_input
                         )
                         tasks.append(task)
-                    await asyncio.gather(*tasks)
+                    if tasks:
+                        results = await asyncio.gather(
+                            *tasks, return_exceptions=True
+                        )
+                        for res in results:
+                            if isinstance(res, BaseException):
+                                raise res
                 finally:
-                    evaluator.cleanup()
+                    pending = [t for t in tasks if not t.done()]
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    await executor.run(evaluator.cleanup)
             else:
                 dataset = await get_dataset_from_request(request_iterator)
                 evaluator = get_orchestrator(

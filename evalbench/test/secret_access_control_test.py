@@ -939,6 +939,116 @@ class TestCodexCliSecretGuards(unittest.TestCase):
         self.assertEqual(len(clone_envs), 1)
         self.assertNotIn("OPENAI_API_KEY", clone_envs[0])
 
+    def test_codex_extra_blocked_setup_keys_and_json_flag_validation(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENAI_API_KEY", None)
+            for key in (
+                "mcp_servers",
+                "plugins",
+                "openai_base_url",
+                "otel",
+                "projects",
+            ):
+                with self.subTest(key=key):
+                    with patch.object(CodexCliGenerator, "_setup") as mock_setup:
+                        with self.assertRaises(SecretNotPermittedError):
+                            self._make_generator({
+                                "setup": {"config": {key: "bad"}},
+                            })
+                        mock_setup.assert_not_called()
+
+            with patch.object(CodexCliGenerator, "_setup") as mock_setup:
+                with self.assertRaises(ValueError):
+                    self._make_generator({"json_flag": "--config=evil=1"})
+                mock_setup.assert_not_called()
+
+    def test_codex_preflight_policy_and_stale_auth_removal(self):
+        secret = "projects/blocked-proj/secrets/key/versions/1"
+        secretauth.restrict_secret_access()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "EVALBENCH_SECRET_CHECK": "enforce",
+                    "EVALBENCH_ALLOWED_MODEL_SECRETS": "",
+                },
+                clear=False,
+            ),
+            patch.object(CodexCliGenerator, "_setup") as mock_setup,
+        ):
+            os.environ.pop("OPENAI_API_KEY", None)
+            with self.assertRaises(SecretNotPermittedError):
+                self._make_generator({"openai_api_key_secret": secret})
+            mock_setup.assert_not_called()
+
+        # In log mode, preflight does not emit a duplicate warning.
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "EVALBENCH_SECRET_CHECK": "log",
+                    "EVALBENCH_ALLOWED_MODEL_SECRETS": "",
+                },
+                clear=False,
+            ),
+            patch.object(CodexCliGenerator, "_setup"),
+            patch("databases.util.get_client") as mock_client,
+            self.assertLogs(level=logging.WARNING) as logs,
+        ):
+            os.environ.pop("OPENAI_API_KEY", None)
+            mock_client.return_value.access_secret_version.return_value = (
+                types.SimpleNamespace(
+                    payload=types.SimpleNamespace(data=b"sk-test")
+                )
+            )
+            self._make_generator({"openai_api_key_secret": secret})
+        secret_warns = [m for m in logs.output if secret in m]
+        self.assertEqual(len(secret_warns), 1, logs.output)
+
+        # Stale auth.json is removed before _setup() runs.
+        fake_home = os.path.join(self.tmp, ".venv", "fake_home_codex")
+        codex_dir = os.path.join(fake_home, ".codex")
+        os.makedirs(codex_dir, exist_ok=True)
+        auth_file = os.path.join(codex_dir, "auth.json")
+        with open(auth_file, "w", encoding="utf-8") as f:
+            f.write('{"OPENAI_API_KEY": "stale"}')
+        existed_during_setup = []
+
+        def _check_setup(self_gen):
+            existed_during_setup.append(os.path.exists(auth_file))
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                CodexCliGenerator, "_is_shared_sandbox", return_value=False
+            ),
+            patch.object(CodexCliGenerator, "_setup", _check_setup),
+            patch.object(
+                CodexCliGenerator,
+                "_allow_process_env_api_key",
+                return_value=False,
+            ),
+        ):
+            os.environ.pop("OPENAI_API_KEY", None)
+            self._make_generator({})
+        self.assertEqual(existed_during_setup, [False])
+        self.assertFalse(os.path.exists(auth_file))
+
+    def test_codex_repins_home_and_codex_home_on_scenario_env(self):
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(CodexCliGenerator, "_setup"),
+        ):
+            os.environ.pop("OPENAI_API_KEY", None)
+            gen = self._make_generator({})
+        cmd = gen.create_command(
+            "codex",
+            "hi",
+            env={"HOME": "/tmp/evil", "CODEX_HOME": "/tmp/evil/.codex"},
+        )
+        self.assertEqual(cmd.env["HOME"], gen.fake_home)
+        self.assertEqual(cmd.env["CODEX_HOME"], gen.codex_config_dir)
+
 
 class TestServerAndContainerSecretPolicy(unittest.TestCase):
 
@@ -1567,113 +1677,36 @@ class TestSecretErrorPropagation(unittest.TestCase):
         )
         self.assertIn("secret denied", context.set_details.call_args[0][0])
 
-    def test_codex_extra_blocked_setup_keys_and_json_flag_validation(self):
-        from generators.models.codex_cli import CodexCliGenerator
+    def test_streaming_orchestrator_cleanup_is_locked_and_resilient(self):
+        import queue
+        from evaluator.streamingorchestrator import StreamingOrchestrator
 
-        for key in (
-            "mcp_servers",
-            "plugins",
-            "openai_base_url",
-            "otel",
-            "projects",
-        ):
-            with self.subTest(key=key):
-                with patch.object(CodexCliGenerator, "_setup") as mock_setup:
-                    with self.assertRaises(SecretNotPermittedError):
-                        CodexCliGenerator({
-                            "setup": {"config": {key: "bad"}},
-                        })
-                    mock_setup.assert_not_called()
+        orch = StreamingOrchestrator({}, {}, {})
+        core_db = MagicMock()
+        core_db.clean_tmp_creations.side_effect = RuntimeError("tmp fail")
+        orch._core_db_cache[("pg", "db1", 1)] = core_db
 
-        with patch.object(CodexCliGenerator, "_setup") as mock_setup:
-            with self.assertRaises(ValueError):
-                CodexCliGenerator({"json_flag": "--config=evil=1"})
-            mock_setup.assert_not_called()
+        db_q: queue.Queue = queue.Queue()
+        q_db1 = MagicMock()
+        q_db1.close_connections.side_effect = RuntimeError("close fail")
+        q_db2 = MagicMock()
+        db_q.put(q_db1)
+        db_q.put(q_db2)
+        orch._db_queue_cache[("pg", "db1", "dql", 1)] = db_q
 
-    def test_codex_preflight_policy_and_stale_auth_removal(self):
-        from generators.models.codex_cli import CodexCliGenerator
+        orch.cleanup()
 
-        secret = "projects/blocked-proj/secrets/key/versions/1"
-        secretauth.restrict_secret_access()
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "EVALBENCH_SECRET_CHECK": "enforce",
-                    "EVALBENCH_ALLOWED_MODEL_SECRETS": "",
-                },
-                clear=False,
-            ),
-            patch.object(CodexCliGenerator, "_setup") as mock_setup,
-        ):
-            with self.assertRaises(SecretNotPermittedError):
-                CodexCliGenerator({"openai_api_key_secret": secret})
-            mock_setup.assert_not_called()
-
-        # In log mode, preflight does not emit a duplicate warning.
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "EVALBENCH_SECRET_CHECK": "log",
-                    "EVALBENCH_ALLOWED_MODEL_SECRETS": "",
-                },
-                clear=False,
-            ),
-            patch.object(CodexCliGenerator, "_setup"),
-            patch("databases.util.get_client") as mock_client,
-            self.assertLogs(level=logging.WARNING) as logs,
-        ):
-            mock_client.return_value.access_secret_version.return_value = (
-                types.SimpleNamespace(
-                    payload=types.SimpleNamespace(data=b"sk-test")
-                )
+        core_db.clean_tmp_creations.assert_called_once()
+        core_db.close_connections.assert_called_once()
+        q_db1.close_connections.assert_called_once()
+        q_db2.close_connections.assert_called_once()
+        self.assertEqual(orch._core_db_cache, {})
+        self.assertEqual(orch._db_queue_cache, {})
+        self.assertTrue(orch._closed)
+        with self.assertRaises(RuntimeError):
+            orch._get_or_create_resources(
+                ("pg", "db1", 1), ("pg", "db1", "dql", 1), "pg", "db1", "dql", {}
             )
-            CodexCliGenerator({"openai_api_key_secret": secret})
-        secret_warns = [m for m in logs.output if secret in m]
-        self.assertEqual(len(secret_warns), 1, logs.output)
-
-        # Stale auth.json is removed before _setup() runs.
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_home = os.path.join(tmp, "fake_home")
-            codex_dir = os.path.join(fake_home, ".codex")
-            os.makedirs(codex_dir, exist_ok=True)
-            auth_file = os.path.join(codex_dir, "auth.json")
-            with open(auth_file, "w", encoding="utf-8") as f:
-                f.write('{"OPENAI_API_KEY": "stale"}')
-            existed_during_setup = []
-
-            def _check_setup(self_gen):
-                existed_during_setup.append(os.path.exists(auth_file))
-
-            with (
-                patch.object(
-                    CodexCliGenerator, "_is_shared_sandbox", return_value=False
-                ),
-                patch("os.path.abspath", return_value=fake_home),
-                patch.object(CodexCliGenerator, "_setup", _check_setup),
-                patch.object(
-                    CodexCliGenerator,
-                    "_allow_process_env_api_key",
-                    return_value=False,
-                ),
-            ):
-                CodexCliGenerator({})
-            self.assertEqual(existed_during_setup, [False])
-            self.assertFalse(os.path.exists(auth_file))
-
-    def test_codex_repins_home_and_codex_home_on_scenario_env(self):
-        from generators.models.codex_cli import CodexCliGenerator
-
-        with patch.object(CodexCliGenerator, "_setup"):
-            gen = CodexCliGenerator({})
-        cmd = gen.create_command(
-            "codex",
-            "hi",
-            env={"HOME": "/tmp/evil", "CODEX_HOME": "/tmp/evil/.codex"},
-        )
-        self.assertEqual(cmd.env["HOME"], gen.fake_home)
-        self.assertEqual(cmd.env["CODEX_HOME"], gen.codex_config_dir)
 
     def test_db_rejects_secret_manager_path_with_connector_class(self):
         from databases.db import _resolve_db_password
