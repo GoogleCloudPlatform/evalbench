@@ -23,7 +23,7 @@ _SECRET_REFERENCE_RE = re.compile(
 
 # PEM private-key blocks (plain, newline-escaped, or truncated). Requiring
 # PRIVATE KEY leaves public certificates and public keys untouched.
-_LINE_BREAK = r"(?:\r?\n|\\+[rn])"
+_LINE_BREAK = r"(?:\r?\n|(?<!\\)\\+(?:r\\+n|[rn]))"
 _PEM_BEGIN = (
     r"-----BEGIN(?:[ \t]+[A-Z0-9]+)*[ \t]+PRIVATE[ \t]+KEY"
     r"(?:[ \t]+BLOCK)?-----"
@@ -70,29 +70,39 @@ _PEM_TRUNCATED_RE = re.compile(
 # Headerless ASN.1 DER and OpenSSH private-key base64 prefixes. Each encodes
 # private-key-only structure (version=0 or OpenSSH magic) and never matches
 # X.509 certificates or SubjectPublicKeyInfo public keys.
+_ASN1_B64_CHAR = r"(?:[A-Za-z0-9+/_=-]|\\/)"
+_ASN1_B64_LINE = r"[ \t]*" + _ASN1_B64_CHAR + r"{16,}"
+_ASN1_TAIL_LINE = (
+    r"[ \t]*" + _ASN1_B64_CHAR + r"{4,}"
+    r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])]|\.\.\.))"
+)
 _ASN1_PRIVATE_KEY_PREFIX = (
     r"(?:"
-    r"MII[A-Za-z0-9+/]{3}IBADANBgkq"               # PKCS#8 RSA (1024-4096)
-    r"|MII[A-Za-z0-9+/]{3}IBAAK(?:CA[Qg]EA|BgQ)"   # PKCS#1 RSA (1024-4096)
-    r"|MI[A-Za-z0-9+/]{2}AgEAMB[AM]GByqGSM49AgEG"  # PKCS#8 EC (P-256/384/521)
-    r"|MC4CAQAwBQYDK2VwBCIEI"                      # PKCS#8 Ed25519
-    r"|b3BlbnNzaC1rZXktdjEAAAA"                    # OpenSSH private key body
+    r"MII[A-Za-z0-9+/_-]{3}IBADANBgkq"               # PKCS#8 RSA (1024-4096)
+    r"|MII[A-Za-z0-9+/_-]{3}IBAAK(?:CA[QYg]EA|BgQ)"  # PKCS#1 RSA (1024-4096)
+    r"|MI[A-Za-z0-9+/_-]{2}AgEAMB[AM]GByqGSM49AgEG"  # PKCS#8 EC (P-256/384/521)
+    r"|MC4CAQAwBQYDK2VwBCIEI"                        # PKCS#8 Ed25519
+    r"|b3BlbnNzaC1rZXktdjEAAAA"                      # OpenSSH private key body
     r")"
 )
 _ASN1_PRIVATE_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9+/])"
+    r"(?:(?<![A-Za-z0-9+/_-])|(?<=\\[nrt]))"
     + _ASN1_PRIVATE_KEY_PREFIX
-    + r"[A-Za-z0-9+/=]*"
-    + r"(?:" + _LINE_BREAK + _PEM_B64_LINE + r")*"
-    + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{2,}={1,2}"
-    + r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])])))?"
+    + _ASN1_B64_CHAR + r"*"
+    + r"(?:" + _LINE_BREAK + _ASN1_B64_LINE + r")*"
+    + r"(?:" + _LINE_BREAK + _ASN1_TAIL_LINE + r")?"
 )
 
-# Fallback matchers for JSON "private_key" fields in raw or truncated text at
-# nesting depth 0 ("private_key": "...") and depth 1 (\"private_key\": \"...\").
-# Valid JSON is redacted structurally via json.loads first.
+# Fallback matchers for JSON/Python-repr "private_key" fields in raw or
+# truncated text at nesting depth 0 ("private_key": "..." / 'private_key': '...')
+# and depth 1 (\"private_key\": \"...\"). Valid JSON is redacted structurally
+# via json.loads first.
 _JSON_PRIVATE_KEY_PLAIN_RE = re.compile(
-    r'(?<!\\)("private_key"[ \t]*:[ \t]*")((?:\\.|[^"\\])*)(")',
+    r'(?<!\\)("private_key"[ \t]*:[ \t]*")((?:\\.|[^"\\])*)("|$)',
+    re.IGNORECASE,
+)
+_PYTHON_PRIVATE_KEY_PLAIN_RE = re.compile(
+    r"(?<!\\)('private_key'[ \t]*:[ \t]*')((?:\\.|[^'\\])*)('|$)",
     re.IGNORECASE,
 )
 _JSON_PRIVATE_KEY_ESCAPED_RE = re.compile(
@@ -156,7 +166,7 @@ _AUTHORIZATION_BEARER_RE = re.compile(
 )
 _BEARER_VALUE_RE = re.compile(r"(?i)(\bbearer[ \t]+)(" + _BEARER_TOKEN + r")")
 
-_TOK_LEFT = r"(?<![A-Za-z0-9_\-])"
+_TOK_LEFT = r"(?:(?<![A-Za-z0-9_\-])|(?<=\\[nrt]))"
 _TOK_RIGHT = r"(?![A-Za-z0-9_\-])"
 _TOKEN_RE = re.compile(
     _TOK_LEFT
@@ -174,14 +184,18 @@ _TOKEN_RE = re.compile(
     + _TOK_RIGHT
 )
 
-_NEXT_LINE_BREAK_RE = re.compile(r"\r?\n|\\+[rn]")
+_NEXT_LINE_BREAK_RE = re.compile(r"\r?\n|(?<!\\)\\+(?:r\\+n|[rn])")
+_NDJSON_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)?")
+_WRAPPED_LINE_HINT_RE = re.compile(
+    r"(?:[A-Za-z0-9+/_-]|\\/){60}(?:\r?\n|(?<!\\)\\+(?:r\\+n|[rn]))"
+)
 
 _B64_DATA_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-"
 )
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-_LEAD_DELIMITERS = frozenset(("=", '"', "'", ":", " ", "\t"))
-_TAIL_DELIMITERS = frozenset(('"', "'", "}", "]", ",", " ", "\t"))
+_LEAD_DELIMITERS = frozenset(("=", '"', "'", ":", " ", "\t", "(", "[", "{", ","))
+_TAIL_DELIMITERS = frozenset(('"', "'", "}", "]", ",", " ", "\t", ";", ")", "."))
 # Standard wrapped widths emitted by xxd -p (60) and base64 / encodebytes
 # (64, 72, 76, 80). Restricting cross-line expansion to these widths avoids
 # absorbing unrelated lines after unpadded single-line blobs.
@@ -219,11 +233,29 @@ def _replace_json_private_key(match: re.Match[str]) -> str:
     return f"{prefix}{REDACTED_PRIVATE_KEY}{suffix}"
 
 
+def _has_odd_backslashes_before(text: str, pos: int) -> bool:
+    """Returns True when `pos` is preceded by an odd run of backslashes."""
+    count = 0
+    idx = pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count % 2 == 1
+
+
 def _scan_left(
     text: str, pos: int, chars: frozenset[str], allow_escaped_slash: bool
 ) -> int:
     while pos > 0:
-        if text[pos - 1] in chars:
+        ch = text[pos - 1]
+        if ch in chars:
+            if pos >= 2 and text[pos - 2] == "\\":
+                if ch in ("n", "r"):
+                    break
+                if ch in ("t", "b", "f") and _has_odd_backslashes_before(
+                    text, pos - 1
+                ):
+                    break
             pos -= 1
         elif allow_escaped_slash and pos >= 2 and text[pos - 2:pos] == r"\/":
             pos -= 2
@@ -270,6 +302,16 @@ def _prev_line_break_start(text: str, pos: int) -> int | None:
         idx = pos - 2
         while idx > 0 and text[idx - 1] == "\\":
             idx -= 1
+        if (
+            ch == "n"
+            and idx >= 2
+            and text[idx - 1] == "r"
+            and text[idx - 2] == "\\"
+        ):
+            r_idx = idx - 2
+            while r_idx > 0 and text[r_idx - 1] == "\\":
+                r_idx -= 1
+            return r_idx
         return idx
     return None
 
@@ -414,18 +456,177 @@ def _redact_expanded_spans(
     return "".join(parts)
 
 
+def _redact_split_wrapped_spans(
+    text: str,
+    marker_re: re.Pattern[str],
+    *,
+    chars: frozenset[str],
+    quantum: int,
+    allow_escaped_slash: bool,
+    allow_padding: bool,
+    replacement: str,
+) -> str:
+    """Finds markers split across consecutive 60-80 char wrapped lines."""
+    lines: list[tuple[int, int]] = []
+    pos = 0
+    for match in _NEXT_LINE_BREAK_RE.finditer(text):
+        lines.append((pos, match.start()))
+        pos = match.end()
+    if not lines:
+        return text
+    lines.append((pos, len(text)))
+
+    spans: list[tuple[int, int]] = []
+    num_lines = len(lines)
+    i = 0
+    while i < num_lines:
+        ls, le = lines[i]
+        indent_end = ls
+        while indent_end < le and text[indent_end] in (" ", "\t"):
+            indent_end += 1
+
+        first_start: int | None = None
+        indent: str | None = None
+        width = 0
+
+        scan_end, pad = _scan_right(
+            text, indent_end, chars, allow_escaped_slash, allow_padding=False
+        )
+        if scan_end == le and pad == 0:
+            chunk_len = _normalized_len(
+                text[indent_end:le], allow_escaped_slash
+            )
+            if _is_full_wrapped_line(chunk_len, quantum):
+                first_start = indent_end
+                indent = text[ls:indent_end]
+                width = chunk_len
+
+        if first_start is None and le > ls:
+            cand_start = _scan_left(text, le, chars, allow_escaped_slash)
+            if cand_start > ls and text[cand_start - 1] in _LEAD_DELIMITERS:
+                chunk_len = _normalized_len(
+                    text[cand_start:le], allow_escaped_slash
+                )
+                if _is_full_wrapped_line(chunk_len, quantum):
+                    first_start = cand_start
+                    indent = None
+                    width = chunk_len
+
+        if first_start is None:
+            i += 1
+            continue
+
+        block_chunks: list[tuple[int, int]] = [(first_start, le)]
+        j = i + 1
+        while j < num_lines:
+            nls, nle = lines[j]
+            n_indent_end = nls
+            while n_indent_end < nle and text[n_indent_end] in (" ", "\t"):
+                n_indent_end += 1
+            n_indent = text[nls:n_indent_end]
+            if indent is None:
+                indent = n_indent
+            elif n_indent != indent:
+                break
+
+            n_scan_end, n_pad = _scan_right(
+                text, n_indent_end, chars, allow_escaped_slash, allow_padding
+            )
+            if n_scan_end == n_indent_end:
+                break
+            if n_scan_end != nle and text[n_scan_end] not in _TAIL_DELIMITERS:
+                break
+
+            n_len = _normalized_len(
+                text[n_indent_end:n_scan_end], allow_escaped_slash
+            )
+            if (
+                n_pad == 0
+                and n_scan_end == nle
+                and _is_full_wrapped_line(n_len, quantum)
+            ):
+                block_chunks.append((n_indent_end, n_scan_end))
+                width = n_len
+                j += 1
+                continue
+
+            if (
+                n_len < width
+                and n_len >= quantum
+                and not (allow_padding and n_pad == 0 and n_len < 16)
+                and not (not allow_padding and n_len % 2 != 0)
+            ):
+                block_chunks.append((n_indent_end, n_scan_end))
+                j += 1
+            break
+
+        if len(block_chunks) >= 2:
+            joined = "".join(text[s:e] for s, e in block_chunks)
+            if allow_escaped_slash:
+                joined = joined.replace(r"\/", "/")
+            if marker_re.search(joined):
+                spans.append((block_chunks[0][0], block_chunks[-1][1]))
+        i = max(j, i + 1)
+
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for span_start, span_end in spans:
+        parts.append(text[cursor:span_start])
+        parts.append(replacement)
+        cursor = span_end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _has_wrapped_line_hint(text: str) -> bool:
+    """Fast O(n) prefilter for multi-line wrapped base64/hex blocks."""
+    if len(text) < _MIN_WRAP_WIDTH * 2:
+        return False
+    if (
+        "\n" not in text
+        and "\r" not in text
+        and r"\n" not in text
+        and r"\r" not in text
+    ):
+        return False
+    return _WRAPPED_LINE_HINT_RE.search(text) is not None
+
+
 def _redact_raw_text(text: str) -> str:
     """Applies regex-based secret redaction to an unparsed string."""
-    if not _QUICK_CANDIDATE_RE.search(text):
+    if not _QUICK_CANDIDATE_RE.search(text) and not _has_wrapped_line_hint(
+        text
+    ):
         return text
 
     out = _JSON_PRIVATE_KEY_PLAIN_RE.sub(_replace_json_private_key, text)
+    out = _PYTHON_PRIVATE_KEY_PLAIN_RE.sub(_replace_json_private_key, out)
     out = _JSON_PRIVATE_KEY_ESCAPED_RE.sub(_replace_json_private_key, out)
     out = _PEM_COMPLETE_RE.sub(REDACTED_PRIVATE_KEY, out)
     out = _PEM_TRUNCATED_RE.sub(REDACTED_PRIVATE_KEY, out)
     out = _ASN1_PRIVATE_KEY_RE.sub(REDACTED_PRIVATE_KEY, out)
+    out = _redact_split_wrapped_spans(
+        out,
+        _B64_PRIVATE_KEY_MARKER_RE,
+        chars=_B64_DATA_CHARS,
+        quantum=4,
+        allow_escaped_slash=True,
+        allow_padding=True,
+        replacement=REDACTED_PRIVATE_KEY,
+    )
     out = _redact_expanded_spans(
         out, _B64_PRIVATE_KEY_MARKER_RE, _expand_b64_span, REDACTED_PRIVATE_KEY
+    )
+    out = _redact_split_wrapped_spans(
+        out,
+        _HEX_PRIVATE_KEY_MARKER_RE,
+        chars=_HEX_CHARS,
+        quantum=2,
+        allow_escaped_slash=False,
+        allow_padding=False,
+        replacement=REDACTED_PRIVATE_KEY,
     )
     out = _redact_expanded_spans(
         out, _HEX_PRIVATE_KEY_MARKER_RE, _expand_hex_span, REDACTED_PRIVATE_KEY
@@ -436,16 +637,52 @@ def _redact_raw_text(text: str) -> str:
     return _TOKEN_RE.sub(REDACTED_TOKEN, out)
 
 
+def _is_authorization_key(name: str) -> bool:
+    lower = name.lower()
+    return lower == "authorization" or lower.endswith(
+        ("-authorization", "_authorization")
+    )
+
+
 def _redact_named_string(name: str, value: str, depth: int) -> str:
     """Redacts a string associated with a dict key or DataFrame column name."""
-    lower = name.lower()
-    if lower == "private_key" and _should_redact_private_key_value(value):
+    if name.lower() == "private_key" and _should_redact_private_key_value(
+        value
+    ):
         return REDACTED_PRIVATE_KEY
-    if lower == "authorization":
+    if _is_authorization_key(name):
         value = _BEARER_VALUE_RE.sub(
             lambda m: f"{m.group(1)}{REDACTED_TOKEN}", value
         )
     return _redact_text_with_depth(value, depth)
+
+
+def _redact_named_value(name: str, value: Any, depth: int) -> tuple[Any, bool]:
+    """Redacts a value associated with a named dict key or column."""
+    if isinstance(value, str):
+        new_val = _redact_named_string(name, value, depth + 1)
+        changed = new_val is not value and new_val != value
+        return (new_val, True) if changed else (value, False)
+    if isinstance(value, (list, tuple)) and (
+        name.lower() == "private_key" or _is_authorization_key(name)
+    ):
+        changed = False
+        out_items: list[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                new_item = _redact_named_string(name, item, depth + 1)
+                item_changed = new_item is not item and new_item != item
+            else:
+                new_item, item_changed = _redact_json_object(item, depth)
+            out_items.append(new_item)
+            if item_changed:
+                changed = True
+        if not changed:
+            return value, False
+        return (
+            tuple(out_items) if isinstance(value, tuple) else out_items
+        ), True
+    return _redact_json_object(value, depth)
 
 
 def _redact_json_object(obj: Any, depth: int = 0) -> tuple[Any, bool]:
@@ -454,14 +691,24 @@ def _redact_json_object(obj: Any, depth: int = 0) -> tuple[Any, bool]:
         changed = False
         out_dict: dict[Any, Any] = {}
         for key, value in obj.items():
-            if isinstance(key, str) and isinstance(value, str):
-                new_val = _redact_named_string(key, value, depth + 1)
-                item_changed = new_val is not value and new_val != value
+            new_key = key
+            if isinstance(key, str):
+                new_key = _redact_text_with_depth(key, depth + 1)
+                if new_key != key:
+                    changed = True
+                new_val, item_changed = _redact_named_value(key, value, depth)
             else:
                 new_val, item_changed = _redact_json_object(value, depth)
-            out_dict[key] = new_val
             if item_changed:
                 changed = True
+            target_key = new_key
+            if isinstance(target_key, str) and target_key in out_dict:
+                suffix = 2
+                while f"{target_key}_{suffix}" in out_dict:
+                    suffix += 1
+                target_key = f"{target_key}_{suffix}"
+                changed = True
+            out_dict[target_key] = new_val
         return (out_dict, True) if changed else (obj, False)
 
     if isinstance(obj, (list, tuple)):
@@ -499,7 +746,17 @@ def _try_redact_json_str(text: str, stripped: str, depth: int) -> str | None:
         return None
     if not changed:
         return text
-    return json.dumps(redacted_obj, ensure_ascii=False)
+    try:
+        dumped = json.dumps(redacted_obj, ensure_ascii=False, allow_nan=False)
+        dumped.encode("utf-8")
+    except ValueError:
+        return None
+    except UnicodeEncodeError:
+        try:
+            return json.dumps(redacted_obj, ensure_ascii=True, allow_nan=False)
+        except ValueError:
+            return None
+    return dumped.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def _redact_ndjson_text(text: str, depth: int) -> str:
@@ -519,7 +776,10 @@ def _redact_ndjson_text(text: str, depth: int) -> str:
             changed = True
         out_parts.append(redacted_block)
 
-    for line in text.splitlines(keepends=True):
+    for match in _NDJSON_LINE_RE.finditer(text):
+        line = match.group(0)
+        if not line:
+            continue
         body = line.rstrip("\r\n")
         line_ending = line[len(body):]
         stripped = body.strip()
@@ -545,6 +805,7 @@ def _redact_text_with_depth(text: str, depth: int) -> str:
         not _QUICK_CANDIDATE_RE.search(text)
         and r"\/" not in text
         and r"\u" not in text
+        and not _has_wrapped_line_hint(text)
     ):
         return text
 
@@ -585,6 +846,9 @@ def redact_value(value: Any) -> Any:
 def _redact_cell(col_name: str, value: Any) -> Any:
     if isinstance(value, str):
         return _redact_named_string(col_name, value, depth=0)
+    if isinstance(value, (list, tuple)):
+        redacted, changed = _redact_named_value(col_name, value, depth=-1)
+        return redacted if changed else value
     return redact_value(value)
 
 

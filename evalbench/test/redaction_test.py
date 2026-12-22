@@ -855,7 +855,7 @@ class ReporterWriteTimeRedactionTest(unittest.TestCase):
 
         oversized_df = pd.DataFrame([{
             "job_id": "job-trunc",
-            "conversation_history": ("x" * 200) + pem,
+            "conversation_history": ("x" * 40) + pem + ("y" * 300),
             "stdout": "ok",
             "stderr": "",
             "tags": [],
@@ -868,6 +868,7 @@ class ReporterWriteTimeRedactionTest(unittest.TestCase):
         self.assertTrue(
             trunc_row["conversation_history"].endswith(_TRUNCATION_SUFFIX)
         )
+        self.assertIn(REDACTED_PRIVATE_KEY, trunc_row["conversation_history"])
         self.assertNotIn("PRIVATE KEY", trunc_row["conversation_history"])
         self.assertNotIn(
             pem.splitlines()[1][:16], trunc_row["conversation_history"]
@@ -1010,6 +1011,196 @@ class ReporterWriteTimeRedactionTest(unittest.TestCase):
         )
         # Input DataFrame is not mutated.
         self.assertIn("PRIVATE KEY", df["conversation_history"].iloc[0])
+
+
+class RedactionReviewRegressionTest(unittest.TestCase):
+    """Regression tests for edge cases in JSON, escapes, wrapping, and keys."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rsa_2048 = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        cls.rsa_3072 = rsa.generate_private_key(
+            public_exponent=65537, key_size=3072
+        )
+        cls.pem = cls.rsa_2048.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("ascii")
+
+    def test_lone_surrogate_and_overflow_number_in_json(self):
+        tok = f"{_YA29}a0AfH6SMB_surrogate_test_token"
+        raw = '{"text": "\\ud800", "token": "' + tok + '"}'
+        redacted = redact_text(raw)
+        # Must stay UTF-8 encodable and valid JSON without raw surrogates.
+        redacted.encode("utf-8")
+        parsed = json.loads(redacted)
+        self.assertEqual(parsed["token"], REDACTED_TOKEN)
+        self.assertEqual(parsed["text"], "\ud800")
+
+        df = pd.DataFrame({"payload": pd.Series([raw], dtype="string")})
+        redacted_df = redact_dataframe(df)
+        redacted_df["payload"].iloc[0].encode("utf-8")
+        self.assertNotIn(tok, redacted_df["payload"].iloc[0])
+
+        overflow = '{"num": 1e400, "token": "' + tok + '"}'
+        overflow_out = redact_text(overflow)
+        self.assertNotIn("Infinity", overflow_out)
+        self.assertIn(REDACTED_TOKEN, overflow_out)
+        self.assertNotIn(tok, overflow_out)
+
+    def test_scan_left_stops_before_escape_letters(self):
+        b64 = base64.b64encode(self.pem.encode("ascii")).decode("ascii")
+        lines = [b64[i:i + 76] for i in range(0, len(b64), 76)]
+        escaped = "prefix\\n" + "\\n".join(lines)
+        out = redact_text(escaped)
+        self.assertEqual(out, f"prefix\\n{REDACTED_PRIVATE_KEY}")
+
+        # Depth-9 nested JSON containing \n before a base64 key must remain
+        # valid JSON at every layer.
+        payload: object = f"note\n{b64}"
+        for _ in range(9):
+            payload = json.dumps({"inner": payload})
+        redacted_nested = redact_text(payload)
+        cur = redacted_nested
+        for _ in range(9):
+            parsed = json.loads(cur)
+            cur = parsed["inner"]
+        self.assertEqual(cur, f"note\n{REDACTED_PRIVATE_KEY}")
+
+    def test_tokens_and_asn1_after_escaped_whitespace(self):
+        tok = f"{_YA29}a0AfH6SMB_after_escape_tok"
+        der_b64 = base64.b64encode(
+            self.rsa_2048.private_bytes(
+                encoding=serialization.Encoding.DER,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        for esc in (r"\n", r"\r", r"\t"):
+            trunc_tok = '{"msg": "hi' + esc + tok
+            self.assertEqual(
+                redact_text(trunc_tok), '{"msg": "hi' + esc + REDACTED_TOKEN
+            )
+            trunc_asn1 = "{'key': 'hi" + esc + der_b64
+            self.assertEqual(
+                redact_text(trunc_asn1),
+                "{'key': 'hi" + esc + REDACTED_PRIVATE_KEY,
+            )
+
+    def test_escaped_crlf_in_truncated_pem_and_wrapped_blobs(self):
+        pem_lines = self.pem.strip().splitlines()[:-1]
+        for sep in (r"\r\n", r"\\r\\n"):
+            trunc_pem = sep.join(pem_lines)
+            self.assertEqual(redact_text(trunc_pem), REDACTED_PRIVATE_KEY)
+
+            b64 = base64.b64encode(self.pem.encode("ascii")).decode("ascii")
+            wrapped_b64 = sep.join(
+                b64[i:i + 76] for i in range(0, len(b64), 76)
+            )
+            self.assertEqual(redact_text(wrapped_b64), REDACTED_PRIVATE_KEY)
+
+            hex_key = self.pem.encode("ascii").hex()
+            wrapped_hex = sep.join(
+                hex_key[i:i + 60] for i in range(0, len(hex_key), 60)
+            )
+            self.assertEqual(redact_text(wrapped_hex), REDACTED_PRIVATE_KEY)
+
+    def test_split_markers_in_wrapped_hex_and_indented_b64(self):
+        sa_json = json.dumps({"type": "service_account", "private_key": self.pem})
+        raw_bytes = sa_json.encode("ascii")
+        for prefix_len in range(30):
+            hex_blob = (b"A" * prefix_len + raw_bytes).hex()
+            wrapped = "\n".join(
+                hex_blob[i:i + 60] for i in range(0, len(hex_blob), 60)
+            )
+            self.assertEqual(
+                redact_text(wrapped),
+                REDACTED_PRIVATE_KEY,
+                f"unredacted wrapped hex at byte offset {prefix_len}",
+            )
+
+        b64_blob = base64.b64encode(b"x" * 40 + raw_bytes).decode("ascii")
+        indented = "\n".join(
+            "    " + b64_blob[i:i + 64] for i in range(0, len(b64_blob), 64)
+        )
+        self.assertEqual(redact_text(indented), f"    {REDACTED_PRIVATE_KEY}")
+
+    def test_dict_key_redaction_and_named_header_list_values(self):
+        tok1 = f"{_YA29}a0AfH6SMB_key_one_token"
+        tok2 = f"{_YA29}a0AfH6SMB_key_two_token"
+        obj = {
+            tok1: "v1",
+            tok2: "v2",
+            "Proxy-Authorization": ["Bearer proxy-secret-token-1234", "other"],
+            "private_key": ("non-pem-secret-1", "projects/p/secrets/s"),
+        }
+        redacted = redact_value(obj)
+        self.assertEqual(redacted[REDACTED_TOKEN], "v1")
+        self.assertEqual(redacted[f"{REDACTED_TOKEN}_2"], "v2")
+        self.assertEqual(
+            redacted["Proxy-Authorization"],
+            [f"Bearer {REDACTED_TOKEN}", "other"],
+        )
+        self.assertEqual(
+            redacted["private_key"],
+            (REDACTED_PRIVATE_KEY, "projects/p/secrets/s"),
+        )
+
+    def test_single_quoted_python_repr_and_unclosed_private_key(self):
+        py_repr = "{'scenario': {'private_key': 'raw-non-pem-secret-value'}}"
+        self.assertEqual(
+            redact_text(py_repr),
+            f"{{'scenario': {{'private_key': '{REDACTED_PRIVATE_KEY}'}}}}",
+        )
+        unclosed_sq = "{'private_key': 'truncated-non-pem-secret"
+        self.assertEqual(
+            redact_text(unclosed_sq),
+            f"{{'private_key': '{REDACTED_PRIVATE_KEY}",
+        )
+        unclosed_dq = '{"private_key": "truncated-non-pem-secret'
+        self.assertEqual(
+            redact_text(unclosed_dq),
+            f'{{"private_key": "{REDACTED_PRIVATE_KEY}',
+        )
+
+    def test_rsa_3072_urlsafe_der_escaped_slashes_and_delimiters(self):
+        der_3072 = self.rsa_3072.private_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        b64_3072 = base64.b64encode(der_3072).decode("ascii")
+        self.assertEqual(redact_text(b64_3072), REDACTED_PRIVATE_KEY)
+
+        escaped_slashes = b64_3072.replace("/", r"\/")
+        self.assertEqual(redact_text(escaped_slashes), REDACTED_PRIVATE_KEY)
+
+        urlsafe = base64.urlsafe_b64encode(der_3072).decode("ascii")
+        self.assertEqual(redact_text(urlsafe), REDACTED_PRIVATE_KEY)
+
+        b64_pem = base64.b64encode(self.pem.encode("ascii")).decode("ascii")
+        wrapped = "\n".join(
+            b64_pem[i:i + 76] for i in range(0, len(b64_pem), 76)
+        )
+        self.assertEqual(
+            redact_text(f"({wrapped})."), f"({REDACTED_PRIVATE_KEY})."
+        )
+
+    def test_ndjson_preserves_u2028_and_u2029(self):
+        tok = f"{_YA29}a0AfH6SMB_ndjson_u2028_tok"
+        line1 = '{"msg": "a\u2028b\u2029c", "token": "' + tok + '"}'
+        line2 = '{"ok": true}'
+        out = redact_text(f"{line1}\n{line2}")
+        out_lines = out.split("\n")
+        self.assertEqual(len(out_lines), 2)
+        self.assertNotIn("\u2028", out_lines[0])
+        self.assertNotIn("\u2029", out_lines[0])
+        parsed = json.loads(out_lines[0])
+        self.assertEqual(parsed["msg"], "a\u2028b\u2029c")
+        self.assertEqual(parsed["token"], REDACTED_TOKEN)
 
 
 if __name__ == "__main__":
