@@ -769,11 +769,24 @@ def _redact_json_object(obj: Any, depth: int = 0) -> tuple[Any, bool]:
     return obj, False
 
 
-def _looks_like_json_container(stripped: str) -> bool:
+def _looks_like_json_with_text(stripped: str) -> bool:
+    # A JSON string can itself contain a log fragment or another JSON record.
     return len(stripped) >= 2 and (
         (stripped[0] == "{" and stripped[-1] == "}")
         or (stripped[0] == "[" and stripped[-1] == "]")
+        or (stripped[0] == '"' and stripped[-1] == '"')
     )
+
+
+def compact_json(value: Any) -> str:
+    """Serializes JSON for one UTF-8 line. Non-finite floats raise ValueError."""
+    dumped = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    try:
+        dumped.encode("utf-8")
+    except UnicodeEncodeError:
+        # Escape lone surrogates that json.loads accepts but UTF-8 cannot encode.
+        return json.dumps(value, allow_nan=False, separators=(",", ":"))
+    return dumped.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
 def _try_redact_json_str(text: str, stripped: str, depth: int) -> str | None:
@@ -799,16 +812,12 @@ def _try_redact_json_str(text: str, stripped: str, depth: int) -> str | None:
     if not changed and not shadowed_changed:
         return text
     try:
-        dumped = json.dumps(redacted_obj, ensure_ascii=False, allow_nan=False)
-        dumped.encode("utf-8")
-    except UnicodeEncodeError:
-        try:
-            return json.dumps(redacted_obj, ensure_ascii=True, allow_nan=False)
-        except ValueError:
-            return None
+        dumped = compact_json(redacted_obj)
     except ValueError:
         return None
-    return dumped.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    # Preserve surrounding whitespace, including a single NDJSON record's newline.
+    start = len(text) - len(text.lstrip())
+    return text[:start] + dumped + text[start + len(stripped):]
 
 
 def _redact_ndjson_text(text: str, depth: int) -> str:
@@ -835,7 +844,7 @@ def _redact_ndjson_text(text: str, depth: int) -> str:
         body = line.rstrip("\r\n")
         line_ending = line[len(body):]
         stripped = body.strip()
-        if depth < _MAX_JSON_DEPTH and _looks_like_json_container(stripped):
+        if depth < _MAX_JSON_DEPTH and _looks_like_json_with_text(stripped):
             redacted_line = _try_redact_json_str(body, stripped, depth)
             if redacted_line is not None:
                 flush_raw()
@@ -862,7 +871,7 @@ def _redact_text_with_depth(text: str, depth: int) -> str:
         return text
 
     stripped = text.strip()
-    if depth < _MAX_JSON_DEPTH and _looks_like_json_container(stripped):
+    if depth < _MAX_JSON_DEPTH and _looks_like_json_with_text(stripped):
         redacted_json = _try_redact_json_str(text, stripped, depth)
         if redacted_json is not None:
             return redacted_json
@@ -895,11 +904,12 @@ def redact_value(value: Any) -> Any:
     return value
 
 
-def _redact_cell(col_name: str, value: Any) -> Any:
+def redact_field(name: str, value: Any) -> Any:
+    """Redacts a named field's value without changing the schema field name."""
     if isinstance(value, str):
-        return _redact_named_string(col_name, value, depth=0)
+        return _redact_named_string(name, value, depth=0)
     if isinstance(value, (list, tuple)):
-        redacted, changed = _redact_named_value(col_name, value, depth=-1)
+        redacted, changed = _redact_named_value(name, value, depth=-1)
         return redacted if changed else value
     return redact_value(value)
 
@@ -923,15 +933,18 @@ def redact_dataframe(df: Any) -> Any:
         dtype = series.dtype
         if isinstance(dtype, pd.CategoricalDtype):
             categories = list(dtype.categories)
-            new_cats = [_redact_cell(col_name, cat) for cat in categories]
+            new_cats = [redact_field(col_name, cat) for cat in categories]
             if any(new is not old for new, old in zip(new_cats, categories)):
                 if result is None:
                     result = df.copy()
-                # Remap values so collapsed duplicate categories remain valid.
-                mapped = [_redact_cell(col_name, v) for v in series.tolist()]
-                result.isetitem(
-                    idx, pd.Series(mapped, index=df.index, dtype="category")
+                # Keep unused categories and their order when labels collapse.
+                new_dtype = pd.CategoricalDtype(
+                    categories=list(dict.fromkeys(new_cats)), ordered=dtype.ordered
                 )
+                mapped = [
+                    new_cats[code] if code >= 0 else None for code in series.cat.codes
+                ]
+                result.isetitem(idx, pd.Series(mapped, index=df.index, dtype=new_dtype))
             continue
 
         if not (
@@ -943,7 +956,7 @@ def redact_dataframe(df: Any) -> Any:
         redacted_values: list[Any] = []
         changed = False
         for val in series.tolist():
-            new_val = _redact_cell(col_name, val)
+            new_val = redact_field(col_name, val)
             redacted_values.append(new_val)
             if new_val is not val:
                 changed = True

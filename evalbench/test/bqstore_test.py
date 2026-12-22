@@ -39,6 +39,7 @@ from reporting.bqstore import (
 )
 from reporting.report import STORETYPE
 import requests
+from util.redaction import REDACTED_PRIVATE_KEY, REDACTED_TOKEN
 
 
 class TestBigQueryReporterStreaming(unittest.TestCase):
@@ -715,6 +716,90 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertEqual(evals_rows[0]["totallatencyms"], 12.4)
         self.assertEqual(evals_rows[0]["nullable_count"], 5)
 
+    def test_store_preserves_record_fields_and_redacts_free_form_json(self):
+        metric = "github_pat_" + "permission_check_pass_rate"
+        schema = [
+            bigquery.SchemaField(metric, "FLOAT"),
+            bigquery.SchemaField("private_key", "JSON", mode="REPEATED"),
+            bigquery.SchemaField("events", "RECORD", mode="REPEATED", fields=[
+                bigquery.SchemaField(metric, "FLOAT"),
+                bigquery.SchemaField("private_key", "STRING"),
+                bigquery.SchemaField("payload", "JSON"),
+                bigquery.SchemaField("batches", "JSON", mode="REPEATED"),
+            ]),
+        ]
+        self.mock_client.get_table.return_value = bigquery.Table(
+            "test-project.evalbench.results", schema=schema
+        )
+        self.mock_client.insert_rows_json.return_value = []
+        event = {
+            metric: 1.0,
+            "private_key": "demo",
+            "payload": {metric: "ok"},
+            "batches": [[1, 2], [3, 4]],
+        }
+        df = pd.DataFrame([{
+            metric: 0.5,
+            "private_key": [{"label": "demo"}],
+            "events": [event],
+        }])
+        self.reporter.store(df, STORETYPE.EVALS)
+        row = self.mock_client.insert_rows_json.call_args.args[1][0]
+        self.assertEqual(row[metric], 0.5)
+        self.assertEqual(json.loads(row["private_key"][0]), REDACTED_PRIVATE_KEY)
+        sent = row["events"][0]
+        self.assertEqual(sent[metric], 1.0)
+        self.assertEqual(sent["private_key"], REDACTED_PRIVATE_KEY)
+        self.assertEqual(json.loads(sent["payload"]), {REDACTED_TOKEN: "ok"})
+        self.assertEqual(
+            [json.loads(item) for item in sent["batches"]], event["batches"]
+        )
+        self.assertEqual(event["private_key"], "demo")
+
+    def test_store_preserves_json_near_and_over_the_row_limit(self):
+        self.mock_client.get_table.return_value = bigquery.Table(
+            "test-project.evalbench.results", schema=[
+                bigquery.SchemaField("stdout", "STRING"),
+                bigquery.SchemaField("conversation_history", "STRING"),
+            ]
+        )
+        self.mock_client.insert_rows_json.return_value = []
+        data = {"private_key": "x" * 32, "values": list(range(100))}
+        compact = json.dumps(data, separators=(",", ":"))
+        limit = _serialized_row_bytes({"stdout": compact})
+        df = pd.DataFrame([
+            {"stdout": compact},
+            {"stdout": json.dumps(data["values"], indent=2)},
+            {"conversation_history": json.dumps([
+                {"private_key": "demo", "response": 'text🚀"\\' * 200}
+            ])},
+        ])
+        with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", limit):
+            self.reporter.store(df, STORETYPE.EVALS)
+        rows = [
+            row for call in self.mock_client.insert_rows_json.call_args_list
+            for row in call.args[1]
+        ]
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertLessEqual(_serialized_row_bytes(row), limit)
+        self.assertEqual(json.loads(rows[0]["stdout"]), {
+            "private_key": REDACTED_PRIVATE_KEY, "values": data["values"]
+        })
+        self.assertEqual(json.loads(rows[1]["stdout"]), data["values"])
+        preview = json.loads(rows[2]["conversation_history"])
+        self.assertIn(REDACTED_PRIVATE_KEY, preview)
+        self.assertIn('text🚀\\"\\\\', preview)
+        self.assertTrue(preview.endswith(_TRUNCATION_SUFFIX))
+
+    def test_oversized_row_can_fit_after_compacting_two_json_columns(self):
+        row = {
+            "stdout": " " * 300 + "{}",
+            "conversation_history": " " * 200 + "[]",
+        }
+        fitted = _fit_row_to_limit(row, frozenset(row), 240, "p.d.t")
+        self.assertEqual(fitted, {"stdout": "{}", "conversation_history": "[]"})
+
     def test_oversized_single_row_truncates_strings_and_skips_unshrinkable_rows(
         self,
     ):
@@ -895,6 +980,7 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         self.assertEqual(rows[1]["trial_median"], 3.0)
 
     def test_run_stats_go_to_the_run_stats_table_with_valid_column_names(self):
+        metric = "github_pat_" + "permission_check_pass_rate"
         self.mock_client.get_table.side_effect = NotFound("missing")
         self.mock_client.create_table.side_effect = (
             lambda table_arg, exists_ok=False: table_arg
@@ -907,12 +993,14 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
                 "pass_rate": 0.5,
                 "my-scorer.v2_pass_rate": 1.0,
                 "3p_latency_max": 2.0,
+                metric: 1.0,
             }
         ]))
         created_table = self.mock_client.create_table.call_args.args[0]
         self.assertEqual(
             [f.name for f in created_table.schema],
-            ["scenario_id", "pass_rate", "my_scorer_v2_pass_rate", "_3p_latency_max"],
+            ["scenario_id", "pass_rate", "my_scorer_v2_pass_rate",
+             "_3p_latency_max", metric],
         )
         schema_types = {f.name: f.field_type for f in created_table.schema}
         self.assertIn(schema_types["pass_rate"], ("FLOAT", "FLOAT64"))
@@ -926,6 +1014,7 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
                 "pass_rate": 0.5,
                 "my_scorer_v2_pass_rate": 1.0,
                 "_3p_latency_max": 2.0,
+                metric: 1.0,
             }],
         )
 

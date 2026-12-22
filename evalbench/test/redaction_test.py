@@ -484,7 +484,7 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
             (
                 "auth_bearer_json",
                 '{"Authorization": "Bearer secret-token-value-1234"}',
-                f'{{"Authorization": "Bearer {REDACTED_TOKEN}"}}',
+                f'{{"Authorization":"Bearer {REDACTED_TOKEN}"}}',
             ),
             (
                 "google_api_key",
@@ -1192,6 +1192,33 @@ class RedactionReviewRegressionTest(unittest.TestCase):
         self.assertEqual(
             redact_text(f"({wrapped})."), f"({REDACTED_PRIVATE_KEY})."
         )
+
+    def test_json_string_and_ndjson_preserve_truncated_repr(self):
+        log = json.dumps("log: {'private_key': 'demo")
+        expected = json.dumps("log: {'private_key': '" + REDACTED_PRIVATE_KEY)
+        self.assertEqual(redact_text(log), expected)
+
+        suffix = '\r\n"end"\n42\ntrue\nnull\n[1]\n{"ok":true}\n'
+        self.assertEqual(redact_text(log + suffix), expected + suffix)
+        nested = json.dumps({"response": log + suffix})
+        self.assertEqual(json.loads(redact_text(nested))["response"], expected + suffix)
+
+    def test_redacted_json_stays_compact_and_preserves_outer_whitespace(self):
+        raw = ' \t{"private_key":"demo","items":[1,2,3]} \r\n'
+        self.assertEqual(redact_text(raw), raw.replace("demo", REDACTED_PRIVATE_KEY))
+
+    def test_ordered_categories_preserve_unused_labels_and_missing_values(self):
+        ref = "projects/p/secrets/s"
+        labels = [ref, "demo", "other", ""]
+        values = pd.Categorical(
+            ["other", None, "demo", ref], categories=labels, ordered=True
+        )
+        df = pd.DataFrame({"private_key": values})
+        result = redact_dataframe(df)["private_key"]
+        self.assertTrue(result.cat.ordered)
+        self.assertEqual(list(result.cat.categories), [ref, REDACTED_PRIVATE_KEY, ""])
+        self.assertEqual(result.cat.codes.tolist(), [1, -1, 1, 0])
+        self.assertEqual(list(df["private_key"].cat.categories), labels)
 
     def test_ndjson_preserves_u2028_and_u2029(self):
         tok = f"{_YA29}a0AfH6SMB_ndjson_u2028_tok"
