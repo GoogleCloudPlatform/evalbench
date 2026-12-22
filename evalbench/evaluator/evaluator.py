@@ -333,14 +333,23 @@ class Evaluator:
             return eval_outputs, scoring_results, multi_trial_scoring_results
         finally:
             if close_connections and db_queue:
+                # DQL and DML can enqueue the same connector more than once.
+                seen = set()
                 while True:
                     try:
                         db = db_queue.get(block=False)
-                        db.close_connections()
                     except queue.Empty:
                         break
                     except Exception:
+                        logging.warning("Failed to drain the database queue")
                         break
+                    if id(db) in seen:
+                        continue
+                    seen.add(id(db))
+                    try:
+                        db.close_connections()
+                    except Exception:
+                        logging.warning("Failed to close a queued database connection")
             self._shutdown_runners()
 
     def _shutdown_runners(self) -> None:

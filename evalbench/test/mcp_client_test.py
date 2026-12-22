@@ -471,6 +471,25 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
                 with self.assertRaises(McpToolsInvalidConfigError):
                     fetch_tools_stdio(bad_cmd)
 
+    def test_agent_cli_clamps_timeout_once_only_on_server(self):
+        servers = {"example": {"httpUrl": "https://example.com/tools"}}
+        with patch.object(
+            mcp_client, "streamablehttp_client", side_effect=RuntimeError("stop")
+        ) as stream:
+            with self.assertRaises(McpToolsError):
+                AgentCliGenerator.fetch_mcp_tools(servers, timeout=90)
+            self.assertEqual(stream.call_args.kwargs["timeout"], 90)
+
+            netguard.restrict_mcp_tools()
+            with self.assertLogs(level="WARNING") as logs:
+                with self.assertRaises(McpToolsError):
+                    AgentCliGenerator.fetch_mcp_tools(servers, timeout=90)
+            self.assertEqual(
+                stream.call_args.kwargs["timeout"], MAX_RESTRICTED_TIMEOUT_SECONDS
+            )
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("Clamping mcp_tools timeout", logs.output[0])
+
     def test_agent_cli_fetch_mcp_tools_propagates_not_permitted(self):
         netguard.restrict_mcp_tools()
         with self.assertRaises(McpToolsNotPermittedError):
@@ -678,6 +697,7 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
         self.assertNotIn("outer-frag", msg)
         self.assertNotIn("inner-query-val", msg)
         self.assertNotIn("inner-frag", msg)
+        self.assertIn("401 Unauthorized", msg)
         self.assertIn("https://example.com/mcp", msg)
 
     def test_unrestricted_happy_path_http_localhost_and_stdio(self):

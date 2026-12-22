@@ -175,10 +175,10 @@ class AgentCliGenerator(QueryGenerator):
                     server_name,
                 )
                 continue
-            mcp_client._validate_timeout(timeout)
+            effective_timeout = mcp_client._validate_timeout(timeout)
             mcp_client._validate_http_url(url)
             tools = mcp_client.fetch_tools_http(
-                url, mcp_client.auth_headers(server_config), timeout
+                url, mcp_client.auth_headers(server_config), effective_timeout
             )
             logging.info("mcp: %s -> %d tools", server_name, len(tools))
             aggregated.extend(

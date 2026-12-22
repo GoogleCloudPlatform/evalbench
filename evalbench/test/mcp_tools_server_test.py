@@ -1453,8 +1453,12 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                         "blocked"
                     )
                     mock_db = MagicMock()
+                    failing_db = MagicMock()
+                    failing_db.close_connections.side_effect = RuntimeError("close failed")
                     db_queue = Queue()
-                    db_queue.put(mock_db)
+                    db_queue.put(mock_db)  # SQLExecWork returns it behind failing_db.
+                    db_queue.put(failing_db)
+                    db_queue.put(mock_db)  # A shared handle must only close once.
                     mock_sqlexec_work.return_value.run.side_effect = (
                         lambda *_args, **_kwargs: db_queue.put(mock_db)
                     )
@@ -1470,49 +1474,45 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                             global_models={},
                             close_connections=True,
                         )
+                    failing_db.close_connections.assert_called_once()
                     mock_db.close_connections.assert_called_once()
+                    self.assertTrue(db_queue.empty())
 
     def test_oneshot_orchestrator_reraises_mcp_errors_and_closes_core_db(self):
-        from evaluator.oneshotorchestrator import OneShotOrchestrator
+        from evaluator import oneshotorchestrator as oneshot
 
+        dataset = [{"id": "q1"}]
+        sub_datasets = {"sqlite": {"db1": {"dql": dataset}}}
         for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
-            with self.subTest(exc=exc_cls.__name__):
-                orch = OneShotOrchestrator(
+            for stage in ("model", "evaluate"):
+                orch = oneshot.OneShotOrchestrator(
                     config={"model_config": {}},
-                    db_configs={},
+                    db_configs={"sqlite": [{}]},
                     setup_config={},
                 )
+                error = exc_cls("blocked")
                 core_db = MagicMock()
-                sub_datasets = {"sqlite": {"db1": {"dql": [MagicMock()]}}}
+                core_db.clean_tmp_creations.side_effect = RuntimeError("cleanup failed")
+                core_db.close_connections.side_effect = RuntimeError("close failed")
                 with (
-                    patch(
-                        "evaluator.oneshotorchestrator.databases.get_database",
-                        return_value=core_db,
-                    ),
-                    patch("evaluator.oneshotorchestrator.prompts.get_generator"),
-                    patch("evaluator.oneshotorchestrator.models.get_generator"),
-                    patch("evaluator.oneshotorchestrator.build_db_queue"),
-                    patch(
-                        "evaluator.oneshotorchestrator.record_successful_setup"
-                    ),
-                    patch(
-                        "evaluator.oneshotorchestrator.Evaluator"
-                    ) as mock_eval_cls,
+                    self.subTest(exc=exc_cls.__name__, stage=stage),
+                    patch.object(oneshot, "get_context"),
+                    patch.object(oneshot, "breakdown_datasets", return_value=(sub_datasets, 1, 1)),
+                    patch.object(oneshot.databases, "get_database", return_value=core_db),
+                    patch.object(oneshot.prompts, "get_generator"),
+                    patch.object(oneshot.models, "get_generator") as model,
+                    patch.object(oneshot, "build_db_queue"),
+                    patch.object(oneshot, "Evaluator", autospec=True) as evaluator,
                 ):
-                    mock_eval_cls.return_value.evaluate.side_effect = exc_cls(
-                        "blocked"
-                    )
-                    with self.assertRaises(exc_cls):
-                        orch.evaluate_sub_dataset(
-                            sub_datasets,
-                            db_config={},
-                            dialect="sqlite",
-                            database="db1",
-                            progress_reporting={},
-                            global_models={},
-                        )
-                core_db.clean_tmp_creations.assert_called_once()
-                core_db.close_connections.assert_called_once()
+                    if stage == "model":
+                        model.side_effect = error
+                    else:
+                        evaluator.return_value.evaluate.side_effect = error
+                    with self.assertRaises(exc_cls) as raised:
+                        orch.evaluate(dataset)
+                    self.assertIs(raised.exception, error)
+                    core_db.clean_tmp_creations.assert_called_once()
+                    core_db.close_connections.assert_called_once()
 
 
 if __name__ == "__main__":

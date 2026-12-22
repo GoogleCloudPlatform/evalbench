@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextvars
 import datetime
 import json
@@ -977,6 +978,29 @@ class TestEvaluate(_EvaluatorTestBase):
                             evaluator.evaluate(
                                 self._dataset(case_ids), "job-1", _now()
                             )
+
+    def test_mcp_errors_cancel_pending_server_scores_without_waiting(self):
+        from generators.models.mcp_tools import (
+            McpToolsInvalidConfigError,
+            McpToolsNotPermittedError,
+        )
+
+        evaluator, _ = self._evaluator()
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                failed = concurrent.futures.Future()
+                failed.set_exception(exc_cls("blocked mcp config"))
+                pending = concurrent.futures.Future()
+                # Call scoring directly so the mock cannot replace the dispatch pool.
+                with unittest.mock.patch("concurrent.futures.ThreadPoolExecutor") as executor:
+                    pool = executor.return_value
+                    pool.submit.side_effect = [failed, pending]
+                    with self.assertRaises(exc_cls):
+                        evaluator._score_cases_on_server(
+                            [{}, {}], [], {"turn_count": {}}, cancelled=None
+                        )
+                self.assertTrue(pending.cancelled())
+                pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
 
 
 class TestMultiTrial(_EvaluatorTestBase):
