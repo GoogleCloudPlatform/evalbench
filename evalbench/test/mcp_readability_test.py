@@ -1,11 +1,15 @@
+import collections
 import datetime
 import json
 import os
 import sys
 import tempfile
+import threading
+import time
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,16 +29,23 @@ from evaluator.mcp_readability.orchestrator import (
     ALLOWED_ENDPOINT_TYPES,
     BASE_COLUMNS,
     DEFAULT_RUN_TAG,
+    MAX_ERROR_TEXT_CHARS,
     RUN_TAGS,
     McpReadabilityOrchestrator,
+    _error_text,
     _run_tag,
     _validate_endpoint_type,
 )
 from mcp import types as mcp_types
-from generators.models.mcp_tools import McpToolsGenerator, McpToolsError
+from generators.models.mcp_tools import (
+    McpToolsError,
+    McpToolsGenerator,
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from generators.models.mcp_tool_formatter import format_tools_to_man_page
 from scorers.mcp_readability.fingerprint import judge_fingerprint, sha256_text
-from scorers.mcp_readability.scoring import EndpointContext
+from scorers.mcp_readability.scoring import EndpointContext, ScoreContribution
 from scorers.mcp_readability.style_readability import McpStyleReadabilityScorer
 from scorers.mcp_readability.tool_metrics import McpToolMetricsScorer
 
@@ -476,10 +487,11 @@ def test_orchestrator_end_to_end():
 
 
 def test_orchestrator_fetch_error_aborts_run():
-    """Fail-fast: a fetch failure propagates and aborts the run (nothing stored).
+    """A run whose only endpoint fails to fetch raises the fetch error.
 
-    There is no per-endpoint status; the error surfaces to the caller (and the
-    run log) instead of being recorded as a row.
+    No endpoint could be checked, so there is nothing to store: the error
+    surfaces to the caller (and the run log) instead of being recorded on score
+    rows, as it is when other endpoints of the run succeed.
     """
     with patch(
         "scorers.mcp_readability.style_readability.get_generator", return_value=_FakeLLM()
@@ -636,3 +648,645 @@ def test_scores_flow_through_shared_analyzer():
     metrics = summary_df[summary_df["metric_name"] == "mcp_tool_metrics"].iloc[0]
     assert int(metrics["correct_results_count"]) == 2  # both within budget
     assert int(metrics["total_results_count"]) == 2
+
+
+# --------------------------------------------------------------------------
+# Per-endpoint failures: the endpoints that could be checked are stored, the
+# failed ones are recorded on the score rows, and the run counts as failed
+# --------------------------------------------------------------------------
+class _FakeTools:
+    """A tools generator that fails, or waits on other products, for a test."""
+
+    def __init__(self, errors=None, wait_for=None):
+        self.errors = errors or {}
+        self._wait_for = wait_for or {}
+        self._done = collections.defaultdict(threading.Event)
+        self.fetched = []
+
+    def fetch_tools(self, endpoint):
+        product = endpoint.get("product_name")
+        self.fetched.append(product)
+        for dep in self._wait_for.get(product, ()):
+            assert self._done[dep].wait(timeout=5)
+        try:
+            if product in self.errors:
+                raise self.errors[product]
+            return [], "man page"
+        finally:
+            self._done[product].set()
+
+
+class _FakeScorer:
+    """A scorer that fails, or gives a score, for the products a test names."""
+
+    def __init__(self, name, errors=None, scores=None):
+        self.name = name
+        self.errors = errors or {}
+        self.scores = scores or {}
+        self.ran = []
+
+    def run(self, context):
+        self.ran.append(context.product_name)
+        if context.product_name in self.errors:
+            raise self.errors[context.product_name]
+        return ScoreContribution(
+            row_fields={f"{self.name}_column": "value"},
+            score=self.scores.get(context.product_name, 100),
+            logs="scored",
+        )
+
+
+def _endpoint(product_name, endpoint_type="PROD", url=None):
+    return {
+        "product_name": product_name,
+        "endpoint_type": endpoint_type,
+        "tools_source": {
+            "type": "http",
+            "url": url or f"https://{product_name.lower()}.example.com/mcp",
+        },
+    }
+
+
+def _orchestrator_with_fakes(
+    endpoints, tools=None, scorers=None, workers=2, endpoint_types=None
+):
+    """The real orchestrator, with a fake tools generator and fake scorers."""
+    from evaluator import get_orchestrator
+
+    with tempfile.TemporaryDirectory() as d:
+        ep_path = os.path.join(d, "endpoints.yaml")
+        with open(ep_path, "w") as f:
+            yaml.safe_dump({"endpoints": endpoints}, f)
+        config = _base_config(ep_path, d)
+        # A scorer that needs no model. The fakes below replace it.
+        config["scorers"] = {"mcp_tool_metrics": {}}
+        config["endpoint_types"] = endpoint_types or []
+        config["runners"] = {"endpoint_runners": workers}
+        orch = get_orchestrator(config, [], {})
+    orch.tools_generator = tools or _FakeTools()
+    orch.scorers = scorers or [
+        _FakeScorer("mcp_tool_metrics"),
+        _FakeScorer("mcp_style_readability"),
+    ]
+    return orch
+
+
+def _stored(orch):
+    """The result rows and the score rows that process() hands to reporting."""
+    _, _, results_tf, scores_tf, _ = orch.process()
+    stored = []
+    for path in (results_tf, scores_tf):
+        with open(path) as f:
+            stored.append(json.load(f))
+        os.unlink(path)
+    return stored
+
+
+def _products(rows):
+    return [row["mcp_readability_product_name"] for row in rows]
+
+
+def _score_facts(scores, id_):
+    return [
+        (s["comparator"], s["score"], s["comparison_error"])
+        for s in scores
+        if s["id"] == id_
+    ]
+
+
+def test_endpoint_that_fails_to_fetch_is_recorded_and_the_others_are_stored():
+    tools = _FakeTools(errors={"Bad": McpToolsError("HTTP 503 from endpoint")})
+    orch = _orchestrator_with_fakes(
+        [_endpoint("Good"), _endpoint("Bad")], tools=tools
+    )
+
+    orch.evaluate([])  # Does not raise.
+
+    rows, scores = _stored(orch)
+    assert _products(rows) == ["Good"]
+    assert len(scores) == 4
+    assert _score_facts(scores, "Good") == [
+        ("mcp_tool_metrics", 100, None),
+        ("mcp_style_readability", 100, None),
+    ]
+    # One error row per configured scorer, though no scorer ran.
+    assert _score_facts(scores, "Bad") == [
+        ("mcp_tool_metrics", 0, "McpToolsError: HTTP 503 from endpoint"),
+        ("mcp_style_readability", 0, "McpToolsError: HTTP 503 from endpoint"),
+    ]
+    assert [scorer.ran for scorer in orch.scorers] == [["Good"], ["Good"]]
+    # An error row has the columns of a success row, and no others.
+    success_columns = {
+        frozenset(s) for s in scores if s["comparison_error"] is None
+    }
+    error_columns = {
+        frozenset(s) for s in scores if s["comparison_error"] is not None
+    }
+    assert error_columns == success_columns
+    assert len(success_columns) == 1
+    assert orch.incomplete_reason == (
+        "1 of 2 endpoint(s) failed and have no result row (McpToolsError: 1). "
+        "First: Bad: McpToolsError: HTTP 503 from endpoint"
+    )
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        _endpoint("Named"),
+        _endpoint("", url="https://unnamed.example.com/mcp"),
+        {
+            "endpoint_type": "PROD",
+            "tools_source": {"type": "file", "path": "/tools/unnamed.json"},
+        },
+    ],
+    ids=["product name", "url", "file path"],
+)
+def test_error_score_rows_have_the_id_of_the_endpoint_when_it_succeeds(endpoint):
+    succeeding = _orchestrator_with_fakes([_endpoint("Other"), endpoint])
+    succeeding.evaluate([])
+    failing = _orchestrator_with_fakes(
+        [_endpoint("Other"), endpoint],
+        tools=_FakeTools(
+            errors={endpoint.get("product_name"): RuntimeError("down")}
+        ),
+    )
+    failing.evaluate([])
+
+    success_ids = {s["id"] for s in succeeding.score_rows} - {"Other"}
+    error_ids = {s["id"] for s in failing.score_rows if s["comparison_error"]}
+    assert len(success_ids) == 1
+    assert error_ids == success_ids
+
+
+def test_orchestrator_partial_run_with_a_missing_tools_file():
+    """The real scorers and tools generator, with one source that is not there."""
+    with patch(
+        "scorers.mcp_readability.style_readability.get_generator", return_value=_FakeLLM()
+    ):
+        from evaluator import get_orchestrator
+
+        with tempfile.TemporaryDirectory() as d:
+            ep_path = os.path.join(d, "endpoints.yaml")
+            sources = {
+                "Sample": _ds("datasets/mcp_readability/sample_tools.json"),
+                "Bad": os.path.join(d, "missing.json"),
+            }
+            with open(ep_path, "w") as f:
+                yaml.safe_dump(
+                    {
+                        "endpoints": [
+                            {
+                                "product_name": name,
+                                "endpoint_type": "PROD",
+                                "tools_source": {"type": "file", "path": path},
+                            }
+                            for name, path in sources.items()
+                        ]
+                    },
+                    f,
+                )
+            orch = get_orchestrator(_base_config(ep_path, d), [], {})
+            orch.evaluate([])
+            rows, scores = _stored(orch)
+
+    # The stored row is the row of a run where every endpoint succeeds.
+    assert _products(rows) == ["Sample"]
+    assert set(rows[0].keys()) == set(orch.columns)
+    assert _score_facts(scores, "Sample") == [
+        ("mcp_tool_metrics", 100, None),
+        ("mcp_style_readability", 100, None),
+    ]
+    error = f"McpToolsError: Tools file not found: {sources['Bad']}"
+    assert _score_facts(scores, "Bad") == [
+        ("mcp_tool_metrics", 0, error),
+        ("mcp_style_readability", 0, error),
+    ]
+    assert "1 of 2 endpoint(s) failed" in orch.incomplete_reason
+
+
+def test_endpoint_whose_later_scorer_fails_has_no_result_row_and_only_error_rows():
+    metrics = _FakeScorer("mcp_tool_metrics")
+    readability = _FakeScorer(
+        "mcp_style_readability",
+        errors={"Bad": RuntimeError("the judge returned no JSON")},
+    )
+    orch = _orchestrator_with_fakes(
+        [_endpoint("Bad"), _endpoint("Good")], scorers=[metrics, readability]
+    )
+
+    orch.evaluate([])
+
+    rows, scores = _stored(orch)
+    # The first scorer gave "Bad" a score before the second one failed.
+    assert sorted(metrics.ran) == ["Bad", "Good"]
+    assert _products(rows) == ["Good"]
+    assert _score_facts(scores, "Bad") == [
+        ("mcp_tool_metrics", 0, "RuntimeError: the judge returned no JSON"),
+        ("mcp_style_readability", 0, "RuntimeError: the judge returned no JSON"),
+    ]
+    assert _score_facts(scores, "Good") == [
+        ("mcp_tool_metrics", 100, None),
+        ("mcp_style_readability", 100, None),
+    ]
+    assert "First: Bad: RuntimeError" in orch.incomplete_reason
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize(
+    "names", [["A", "B", "C"], ["C", "B", "A"], ["B", "C", "A"]]
+)
+def test_run_where_every_endpoint_fails_raises_the_same_error_each_time(
+    workers, names
+):
+    errors = {
+        "A": ValueError("a is down"),
+        "B": McpToolsError("b is down"),
+        "C": RuntimeError("c is down"),
+    }
+    # "A" is the first endpoint in report order; with multiple workers, force
+    # it to fail last so completion order differs from report order.
+    wait_for = {"A": ["B", "C"]} if workers > 1 else None
+    tools = _FakeTools(errors=errors, wait_for=wait_for)
+    orch = _orchestrator_with_fakes(
+        [_endpoint(name) for name in names], tools=tools, workers=workers
+    )
+
+    with pytest.raises(Exception) as raised:
+        orch.evaluate([])
+
+    assert raised.value is errors["A"]
+    assert sorted(tools.fetched) == ["A", "B", "C"]
+    assert orch.incomplete_reason is None
+    assert _stored(orch) == [[], []]
+
+
+@pytest.mark.parametrize(
+    "entry, error",
+    [
+        ("not-a-mapping", McpToolsInvalidConfigError),
+        ({"product_name": "X", "endpoint_type": "bogus"}, ValueError),
+        ({"product_name": "X"}, ValueError),
+    ],
+    ids=["not a mapping", "unknown endpoint_type", "no endpoint_type"],
+)
+@pytest.mark.parametrize(
+    "endpoint_types", [[], ["PROD"]], ids=["no filter", "filter"]
+)
+def test_malformed_entry_aborts_the_run_before_any_endpoint_is_fetched(
+    entry, error, endpoint_types
+):
+    tools = _FakeTools()
+    # One worker, and the malformed entry is last: the valid endpoints would
+    # be fetched first if an entry were validated when its turn comes.
+    orch = _orchestrator_with_fakes(
+        [_endpoint("A"), _endpoint("B"), entry],
+        tools=tools,
+        workers=1,
+        endpoint_types=endpoint_types,
+    )
+
+    with pytest.raises(error) as raised:
+        orch.evaluate([])
+
+    assert type(raised.value) is error
+    assert tools.fetched == []
+    assert [scorer.ran for scorer in orch.scorers] == [[], []]
+    assert orch.incomplete_reason is None
+    assert _stored(orch) == [[], []]
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        McpToolsNotPermittedError("stdio tool sources are not permitted"),
+        McpToolsInvalidConfigError("tools_source.type is required"),
+    ],
+    ids=["not permitted", "invalid config"],
+)
+@pytest.mark.parametrize("workers", [1, 4])
+def test_endpoint_that_the_tools_generator_rejects_aborts_the_run(
+    rejection, workers
+):
+    """A rejection comes from the run config, so it is not recorded per endpoint.
+
+    The Eval RPC maps these two errors to PERMISSION_DENIED and to
+    INVALID_ARGUMENT, also when other endpoints of the run succeed or fail.
+    """
+    tools = _FakeTools(
+        errors={"Rejected": rejection, "Down": McpToolsError("HTTP 503")}
+    )
+    orch = _orchestrator_with_fakes(
+        [_endpoint("Down"), _endpoint("Good"), _endpoint("Rejected")],
+        tools=tools,
+        workers=workers,
+    )
+
+    with pytest.raises(type(rejection)) as raised:
+        orch.evaluate([])
+
+    assert raised.value is rejection
+    assert orch.incomplete_reason is None
+    assert _stored(orch) == [[], []]
+
+
+# A URL with a password and with an API key in its query string.
+_PASSWORD = "s3cr3tPW"
+_API_KEY = "t0kenVAL"
+_SECRET_URL = (
+    f"https://user:{_PASSWORD}@host.example.com/mcp?key={_API_KEY}&alt=sse"
+)
+
+
+def test_error_text_is_redacted_and_capped():
+    error = McpToolsError(f"GET {_SECRET_URL} failed: " + "x" * 2000)
+
+    text = _error_text(error)
+
+    assert text.startswith(
+        "McpToolsError: GET https://user:[REDACTED]@host.example.com/mcp?"
+        "[REDACTED] failed: xxx"
+    )
+    assert _PASSWORD not in text
+    assert _API_KEY not in text
+    assert len(text) == MAX_ERROR_TEXT_CHARS
+
+
+def test_error_text_redacts_pathless_url_query_containing_at_sign():
+    url = f"https://host.example.com:8443?email=a@b.com&key={_API_KEY}"
+    text = _error_text(McpToolsError(f"GET {url} failed"))
+
+    assert _API_KEY not in text
+    assert "a@b.com" not in text
+    assert text == (
+        "McpToolsError: GET https://host.example.com:8443?[REDACTED] failed"
+    )
+
+
+def test_error_text_keeps_no_part_of_a_secret_that_the_cap_cuts():
+    """The URL is moved across the cap, one character at a time."""
+    first = MAX_ERROR_TEXT_CHARS - len(_SECRET_URL) - 40
+    for padding in range(first, MAX_ERROR_TEXT_CHARS + 5):
+        error = McpToolsError("x" * padding + " " + _SECRET_URL + " failed")
+
+        text = _error_text(error)
+
+        assert len(text) <= MAX_ERROR_TEXT_CHARS, padding
+        assert _PASSWORD[:4] not in text, padding
+        assert _API_KEY[:4] not in text, padding
+
+
+def test_error_text_of_a_long_error_without_a_url_takes_linear_time():
+    """A long run of word characters, such as a base64 blob in an error.
+
+    A redaction pattern that starts with the URL scheme takes quadratic time
+    on it: about 15 seconds for this error, instead of milliseconds.
+    """
+    error = McpToolsError("A" * 100_000)
+
+    start = time.monotonic()
+    text = _error_text(error)
+
+    assert time.monotonic() - start < 5
+    assert len(text) == MAX_ERROR_TEXT_CHARS
+
+
+def test_stored_error_and_incomplete_reason_have_no_secret_of_a_url():
+    tools = _FakeTools(
+        errors={"": McpToolsError(f"GET {_SECRET_URL} returned 503")}
+    )
+    orch = _orchestrator_with_fakes(
+        [_endpoint("Good"), _endpoint("", url=_SECRET_URL)], tools=tools
+    )
+
+    orch.evaluate([])
+
+    _, scores = _stored(orch)
+    errors = [s["comparison_error"] for s in scores if s["comparison_error"]]
+    assert len(errors) == 2
+    serialized_scores = json.dumps(scores)
+    for text in [serialized_scores, orch.incomplete_reason]:
+        assert _PASSWORD not in text
+        assert _API_KEY not in text
+    # The endpoint has no product name: the reason names it by its source.
+    assert orch.incomplete_reason == (
+        "1 of 2 endpoint(s) failed and have no result row (McpToolsError: 1). "
+        "First: https://user:[REDACTED]@host.example.com/mcp?[REDACTED]: "
+        "McpToolsError: GET https://user:[REDACTED]@host.example.com/mcp?"
+        "[REDACTED] returned 503"
+    )
+
+
+def test_incomplete_reason_redacts_password_and_query_of_schemeless_url():
+    """An endpoints config may give a URL without a scheme."""
+    tools = _FakeTools(errors={"": McpToolsError("HTTP 503 from endpoint")})
+    orch = _orchestrator_with_fakes(
+        [
+            _endpoint("Good"),
+            _endpoint(
+                "",
+                url=f"user:{_PASSWORD}@host.example.com/mcp?key={_API_KEY}&alt=sse",
+            ),
+        ],
+        tools=tools,
+    )
+
+    orch.evaluate([])
+
+    _, scores = _stored(orch)
+    assert _PASSWORD not in json.dumps(scores)
+    assert _API_KEY not in json.dumps(scores)
+    assert orch.incomplete_reason == (
+        "1 of 2 endpoint(s) failed and have no result row (McpToolsError: 1). "
+        "First: user:[REDACTED]@host.example.com/mcp?[REDACTED]: "
+        "McpToolsError: HTTP 503 from endpoint"
+    )
+
+
+def test_incomplete_reason_has_the_first_non_empty_line_of_the_error_only():
+    error = McpToolsError("\nHTTP 503 from endpoint\n<html>Service Unavailable")
+    orch = _orchestrator_with_fakes(
+        [_endpoint("Good"), _endpoint("Bad")],
+        tools=_FakeTools(errors={"Bad": error}),
+    )
+
+    orch.evaluate([])
+
+    assert orch.incomplete_reason == (
+        "1 of 2 endpoint(s) failed and have no result row (McpToolsError: 1). "
+        "First: Bad: McpToolsError: HTTP 503 from endpoint"
+    )
+    # The score rows keep every line.
+    _, scores = _stored(orch)
+    assert _score_facts(scores, "Bad")[0][2] == (
+        "McpToolsError: \nHTTP 503 from endpoint\n<html>Service Unavailable"
+    )
+
+
+def test_incomplete_reason_stays_short_when_many_endpoints_fail():
+    names = [f"Product {i:02d} " + "n" * 300 for i in range(40)]
+    message = "first line " + "e" * 1000 + "\nsecond line"
+    tools = _FakeTools(errors={name: McpToolsError(message) for name in names})
+    orch = _orchestrator_with_fakes(
+        [_endpoint("Good")]
+        + [
+            _endpoint(name, url=f"https://p{i}.example.com/mcp")
+            for i, name in enumerate(names)
+        ],
+        tools=tools,
+        workers=8,
+    )
+
+    orch.evaluate([])
+
+    reason = orch.incomplete_reason
+    assert reason.startswith(
+        "40 of 41 endpoint(s) failed and have no result row "
+        "(McpToolsError: 40). First: Product 00 nnn"
+    )
+    assert "second line" not in reason
+    assert len(reason) < 600
+
+
+def test_failed_endpoints_count_in_each_scorer_total_and_not_as_passes():
+    """The score rows of a partial run, through the shared analyzer."""
+    import reporting.analyzer as analyzer
+
+    metrics = _FakeScorer("mcp_tool_metrics")
+    # "B" is checked and does not pass. "C" and "D" cannot be fetched.
+    readability = _FakeScorer("mcp_style_readability", scores={"B": 0})
+    tools = _FakeTools(
+        errors={"C": McpToolsError("down"), "D": McpToolsError("down")}
+    )
+    orch = _orchestrator_with_fakes(
+        [_endpoint(name) for name in "ABCD"],
+        tools=tools,
+        scorers=[metrics, readability],
+    )
+    orch.evaluate([])
+    _, scores = _stored(orch)
+    config = {
+        "orchestrator": "mcp_readability",
+        "scorers": {"mcp_style_readability": None, "mcp_tool_metrics": None},
+    }
+
+    _, summary_df = analyzer.analyze_result(
+        scores, config, num_prompts=0, num_trials=1
+    )
+
+    counts = {
+        row["metric_name"]: (
+            int(row["correct_results_count"]),
+            int(row["total_results_count"]),
+        )
+        for _, row in summary_df.iterrows()
+    }
+    assert counts["mcp_style_readability"] == (1, 4)
+    assert counts["mcp_tool_metrics"] == (2, 4)
+
+
+def test_incomplete_reason_is_set_by_a_partial_run_only():
+    tools = _FakeTools()
+    orch = _orchestrator_with_fakes(
+        [_endpoint("A"), _endpoint("B")], tools=tools
+    )
+    assert orch.incomplete_reason is None  # A new orchestrator.
+
+    orch.evaluate([])
+    assert orch.incomplete_reason is None  # Every endpoint succeeded.
+
+    tools.errors = {"B": McpToolsError("down")}
+    orch.evaluate([])
+    assert orch.incomplete_reason.startswith("1 of 2 endpoint(s) failed")
+
+    # The next run of the same orchestrator keeps nothing of the partial one.
+    tools.errors = {}
+    orch.evaluate([])
+    assert orch.incomplete_reason is None
+    rows, scores = _stored(orch)
+    assert _products(rows) == ["A", "B"]
+    assert [s["comparison_error"] for s in scores] == [None] * 4
+
+
+def test_run_that_fails_after_a_partial_run_keeps_nothing_of_it():
+    tools = _FakeTools(errors={"B": McpToolsError("b is down")})
+    orch = _orchestrator_with_fakes(
+        [_endpoint("A"), _endpoint("B")], tools=tools
+    )
+    orch.evaluate([])
+    assert orch.rows and orch.score_rows and orch.incomplete_reason
+
+    tools.errors["A"] = McpToolsError("a is down")
+    with pytest.raises(McpToolsError):
+        orch.evaluate([])
+
+    assert orch.incomplete_reason is None
+    assert _stored(orch) == [[], []]
+
+
+def test_run_whose_filter_keeps_no_endpoint_is_not_incomplete():
+    tools = _FakeTools()
+    orch = _orchestrator_with_fakes(
+        [_endpoint("A")], tools=tools, endpoint_types=["DEV"]
+    )
+
+    orch.evaluate([])
+
+    assert tools.fetched == []
+    assert orch.incomplete_reason is None
+    assert _stored(orch) == [[], []]
+
+
+def test_output_order_does_not_depend_on_which_endpoint_finishes_first():
+    names = ["A", "B", "C", "D", "E"]
+    errors = {"B": McpToolsError("b is down"), "D": RuntimeError("d is down")}
+    outputs = []
+    for workers, order, wait_for in [
+        (1, names, None),
+        (5, names, {"A": ["B", "C"], "B": ["C"]}),
+        (5, names[::-1], {"E": ["D", "C"], "D": ["C"]}),
+        (2, ["C", "E", "A", "D", "B"], {"A": ["B"]}),
+    ]:
+        orch = _orchestrator_with_fakes(
+            [_endpoint(name) for name in order],
+            tools=_FakeTools(errors=errors, wait_for=wait_for),
+            workers=workers,
+        )
+        orch.evaluate([])
+        rows, scores = _stored(orch)
+        outputs.append(
+            (
+                _products(rows),
+                [(s["id"], s["comparator"]) for s in scores],
+                orch.incomplete_reason,
+            )
+        )
+
+    products, score_keys, reason = outputs[0]
+    assert products == ["A", "C", "E"]
+    # Success rows and error rows are in one order: endpoint, then scorer.
+    assert score_keys == [
+        (name, scorer)
+        for name in names
+        for scorer in ("mcp_tool_metrics", "mcp_style_readability")
+    ]
+    assert reason == (
+        "2 of 5 endpoint(s) failed and have no result row "
+        "(McpToolsError: 1, RuntimeError: 1). "
+        "First: B: McpToolsError: b is down"
+    )
+    assert outputs[1:] == [outputs[0]] * 3
+
+
+def test_only_mcp_readability_asks_the_eval_rpc_to_fail_an_incomplete_run():
+    """The flag is read from the real classes, by the name the Eval RPC uses.
+
+    eval_service_incomplete_test.py covers what the RPC does with it.
+    """
+    from evaluator.orchestrator import Orchestrator
+
+    assert McpReadabilityOrchestrator.fails_rpc_when_incomplete is True
+    assert Orchestrator.fails_rpc_when_incomplete is False
+    assert Orchestrator.incomplete_reason is None
+    orch = _orchestrator_with_fakes([_endpoint("A")])
+    assert orch.fails_rpc_when_incomplete is True

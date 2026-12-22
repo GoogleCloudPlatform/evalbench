@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import math
 import os
+import stat
 from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
@@ -67,7 +68,11 @@ from container.spec import (
     MODEL_CONFIG_KEYS,
     SESSION_ROOTS,
 )
-from dataset.dataset import load_dataset_from_json, server_env_names
+from dataset.dataset import (
+    MAX_DATASET_FILE_BYTES,
+    load_dataset_from_json,
+    server_env_names,
+)
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
 # eval_agent_pb2). Ensure evalproto is in sys.path so stubs resolve cleanly.
@@ -425,16 +430,112 @@ def _referenced_yaml_paths(config) -> set[str]:
     return paths
 
 
-def _load_client_dataset(dataset_config_json, config) -> dict:
-    """Loads the dataset of a session. The dataset comes from the client.
+class _InvalidDatasetError(ValueError):
+    """Raised when a client dataset path or file fails validation or reading."""
 
-    A ${VAR} placeholder in it can read only the variables from
-    server_env_names(). This does not depend on the command that starts the
-    server.
+
+def _validate_dataset_file_path(session_dir: str, path: object) -> str:
+    """Validates a dataset file path stays inside `session_dir`."""
+    resolved = safe_session_path(session_dir, path)
+    try:
+        st = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"Dataset path failed confinement check: {path!r}"
+        ) from e
+    if st.st_nlink > 1:
+        raise SessionPathConfinementError(
+            f"Dataset path must not be a hard link: {path!r}"
+        )
+    return resolved
+
+
+def _validate_dataset_paths(config: dict, session_dir: str) -> None:
+    """Validates dataset paths in `config` stay confined to `session_dir`."""
+    has_dataset = False
+    if "dataset_config" in config:
+        dataset_config = config["dataset_config"]
+        if dataset_config is None or dataset_config == "":
+            pass
+        elif isinstance(dataset_config, str):
+            _validate_dataset_file_path(session_dir, dataset_config)
+            has_dataset = True
+        elif isinstance(dataset_config, dict):
+            if "prompts_file" not in dataset_config:
+                raise ValueError(
+                    "dataset_config mapping must specify 'prompts_file'."
+                )
+            _validate_dataset_file_path(
+                session_dir, dataset_config["prompts_file"]
+            )
+            has_dataset = True
+        else:
+            raise ValueError(
+                "dataset_config must be a path string or mapping, got "
+                f"{type(dataset_config).__name__}"
+            )
+
+    dataset_format = config.get("dataset_format")
+    if "dataset_directory" in config:
+        dataset_dir = config["dataset_directory"]
+        if dataset_dir is None or dataset_dir == "":
+            if dataset_format == "bird-interact-format" and has_dataset:
+                raise ValueError(
+                    "bird-interact-format requires dataset_directory "
+                    "inside the session directory."
+                )
+        else:
+            resolved_dir = safe_session_path(
+                session_dir, dataset_dir, allow_directory=True
+            )
+            try:
+                dir_st = os.lstat(resolved_dir)
+            except FileNotFoundError:
+                dir_st = None
+            except OSError as e:
+                raise SessionPathConfinementError(
+                    f"dataset_directory failed confinement check: {dataset_dir!r}"
+                ) from e
+            if dir_st is not None and not stat.S_ISDIR(dir_st.st_mode):
+                raise SessionPathConfinementError(
+                    f"dataset_directory must be a directory: {dataset_dir!r}"
+                )
+    elif dataset_format == "bird-interact-format" and has_dataset:
+        raise ValueError(
+            "bird-interact-format requires dataset_directory "
+            "inside the session directory."
+        )
+
+
+def _load_client_dataset(
+    dataset_config_json,
+    config,
+    *,
+    session_dir: str,
+) -> dict:
+    """Loads the dataset of a session confined to `session_dir`.
+
+    The dataset comes from the client. File paths must stay inside
+    `session_dir` (read with dir_fd and O_NOFOLLOW), and a ${VAR} placeholder
+    can read only the variables from server_env_names(). This does not depend
+    on sys.argv[0].
     """
-    return load_dataset_from_json(
-        dataset_config_json, config, allowed_env_names=server_env_names()
-    )
+    if not isinstance(config, dict):
+        raise _InvalidDatasetError(
+            f"Run config must be a mapping, got {type(config).__name__}"
+        )
+    try:
+        return load_dataset_from_json(
+            dataset_config_json,
+            config,
+            allowed_env_names=server_env_names(),
+            session_dir=session_dir,
+            max_bytes=MAX_DATASET_FILE_BYTES,
+        )
+    except (ValueError, OSError) as e:
+        raise _InvalidDatasetError(str(e)) from e
 
 
 _SCRIPT_CONFIG_KEYS = ("set_up_script", "tear_down_script")
@@ -641,11 +742,19 @@ def _apply_eval_config(
     except (UnicodeDecodeError, yaml.YAMLError) as e:
         logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
+    if not isinstance(experiment_config, dict):
+        logging.warning(
+            "EvalConfig rejected non-mapping run config YAML: %s",
+            type(experiment_config).__name__,
+        )
+        raise _InvalidEvalConfigError(
+            "Run config YAML must be a mapping, got "
+            f"{type(experiment_config).__name__}"
+        )
     try:
         # A run config that is sent here may only set run settings.
         reject_server_owned_settings(experiment_config)
-        if isinstance(experiment_config, dict):
-            get_script_timeout(experiment_config)
+        get_script_timeout(experiment_config)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
@@ -685,6 +794,11 @@ def _apply_eval_config(
         _validate_script_paths(experiment_config, session_dir)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected script path: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    try:
+        _validate_dataset_paths(experiment_config, session_dir)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected dataset path: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
 
     # Confine top-level model configs for containerized runs before
@@ -1011,7 +1125,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
         session_id = rpc_id_var.get()
         session = SESSIONMANAGER.get_session(session_id)
-        if session is None or session.get("tombstone") or "config" not in session:
+        if (
+            session is None
+            or session.get("tombstone")
+            or session.get("config") is None
+        ):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
             )
@@ -1020,8 +1138,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # dataset_config is optional: some orchestrators drive their work from
         # the run config itself, in which case load_dataset_from_json returns {}.
         dataset_config_json = experiment_config.get("dataset_config")
-        dataset = _load_client_dataset(
-            dataset_config_json, experiment_config)
+        try:
+            session_dir = _resolve_rpc_session_dir(session_id)
+            dataset = _load_client_dataset(
+                dataset_config_json,
+                experiment_config,
+                session_dir=session_dir,
+            )
+        except (_InvalidDatasetError, ValueError) as e:
+            logging.warning("ListEvalInputs rejected dataset: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
         for _, eval_inputs in dataset.items():
             for eval_input in eval_inputs:
                 eval_input_request = eval_input.to_proto()
@@ -1225,8 +1353,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             # results but no scores, so the summary does not show it. The
             # results of the other cases are stored, and the run still counts
             # as failed, as it does on the command line.
+            #
+            # An orchestrator can ask for the same for its own runs with
+            # `fails_rpc_when_incomplete`: MCP readability stores the endpoints
+            # that it could check and fails the run for those it could not.
+            # The comparison is by identity, so that a mock orchestrator in a
+            # test does not read as one that asked.
             incomplete_reason = getattr(evaluator, "incomplete_reason", None)
-            if containerized and incomplete_reason:
+            fails_when_incomplete = containerized or getattr(
+                evaluator, "fails_rpc_when_incomplete", False) is True
+            if fails_when_incomplete and incomplete_reason:
                 logging.error(
                     f"Eval: job {job_id} is incomplete. {incomplete_reason}")
                 context.set_code(grpc.StatusCode.INTERNAL)
@@ -1473,7 +1609,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # Load dataset and instantiate the Orchestrator. dataset_config is
         # optional (datasetless orchestrators drive from the run config).
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = _load_client_dataset(dataset_config_json, config)
+        try:
+            dataset_dict = _load_client_dataset(
+                dataset_config_json, config, session_dir=session_dir
+            )
+        except (_InvalidDatasetError, ValueError) as e:
+            logging.warning("Interact rejected dataset: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
 
         dataset = []
         for _, item_list in dataset_dict.items():
@@ -1776,7 +1920,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         # Load dataset and instantiate orchestrator
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = _load_client_dataset(dataset_config_json, config)
+        try:
+            dataset_dict = _load_client_dataset(
+                dataset_config_json, config, session_dir=session_dir
+            )
+        except (_InvalidDatasetError, ValueError) as e:
+            logging.warning("AgentInteract rejected dataset: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
 
         dataset = []
         for _, item_list in dataset_dict.items():

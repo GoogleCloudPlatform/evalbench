@@ -42,6 +42,7 @@ _EXAMPLE_CONFIGS = {
         _REPO_ROOT, "datasets", directory, "example_run_containerized_config.yaml"
     )
     for generator, directory in (
+        ("agy_cli", "agy-cli-tools"),
         ("claude_code", "claude-code-tools"),
         ("gemini_cli", "gemini-cli-tools"),
     )
@@ -263,13 +264,19 @@ class TestExampleContainerizedConfig(unittest.TestCase):
                 self._check_example(load_yaml_config(path), generator)
 
     def test_gemini_example_scores_the_native_write_file_call(self):
-        cfg = load_yaml_config(_EXAMPLE_CONFIGS["gemini_cli"])
+        self._check_native_tool_score("gemini_cli", "write_file")
+
+    def test_agy_example_scores_the_native_run_command_call(self):
+        self._check_native_tool_score("agy_cli", "run_command")
+
+    def _check_native_tool_score(self, generator, tool):
+        cfg = load_yaml_config(_EXAMPLE_CONFIGS[generator])
         with open(os.path.join(_REPO_ROOT, cfg["dataset_config"]), encoding="utf-8") as f:
             scenario, = json.load(f)["scenarios"]
 
         # The default filter drops native tools from both trajectories, so
-        # even a missing write would look like a perfect match.
-        for tools, expected in (([], 0), (["write_file"], 100)):
+        # even a missing call would look like a perfect match.
+        for tools, expected in (([], 0), ([tool], 100)):
             with self.subTest(tools=tools):
                 row = {
                     "eval_id": scenario["id"],
