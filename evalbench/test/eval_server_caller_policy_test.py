@@ -332,6 +332,43 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
             out["logs"],
         )
 
+    def test_alts_warns_on_reverse_partial_and_unlisted_host_scorer_callers(
+        self,
+    ):
+        out_reverse = self._run_probe(extra_env={
+            "EVALBENCH_CALLER_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
+            "EVALBENCH_HOST_SCORER_ALLOWED_CALLERS": "a@example.com",
+        })
+        self.assertIsNone(out_reverse["error"])
+        warnings_reverse = [
+            msg for level, _, msg in out_reverse["logs"]
+            if level == logging.WARNING
+        ]
+        self.assertTrue(
+            any(
+                "EVALBENCH_ALLOWED_HOST_SCORERS" in m
+                for m in warnings_reverse
+            ),
+            out_reverse["logs"],
+        )
+
+        out_unlisted = self._run_probe(extra_env={
+            "EVALBENCH_CALLER_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
+            "EVALBENCH_ALLOWED_HOST_SCORERS": "python_scorer",
+            "EVALBENCH_HOST_SCORER_ALLOWED_CALLERS": "b@example.com",
+        })
+        self.assertIsNone(out_unlisted["error"])
+        warnings_unlisted = [
+            msg for level, _, msg in out_unlisted["logs"]
+            if level == logging.WARNING
+        ]
+        self.assertTrue(
+            any("b@example.com" in m for m in warnings_unlisted),
+            out_unlisted["logs"],
+        )
+
     def test_localhost_skips_caller_policy(self):
         out = self._run_probe(localhost=True, extra_env={
             "EVALBENCH_CALLER_CHECK": "enforce",

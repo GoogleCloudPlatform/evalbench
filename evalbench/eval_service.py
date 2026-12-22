@@ -551,10 +551,15 @@ class _HostScorerNotPermittedError(PermissionError):
     """Raised when a caller is not permitted to run host-executed scorers."""
 
 
+class _ServerConfigError(Exception):
+    """Raised when server-side configuration is invalid for an RPC."""
+
+
 def _uses_containerized_eval(
     config,
     *,
     streaming_eval: bool = False,
+    caller_policy: Optional[callerauth.CallerPolicy] = None,
 ) -> bool:
     """Returns True when a batch Eval run dispatches cases to worker pods."""
     if (
@@ -566,7 +571,16 @@ def _uses_containerized_eval(
         return False
     try:
         return is_containerization_allowed()
-    except ValueError:
+    except ValueError as e:
+        if caller_policy is not None:
+            pod_scorers, _ = partition_scorers(config.get("scorers"))
+            if configured_host_scorers({"scorers": pod_scorers}):
+                logging.error(
+                    "EvalConfig: invalid %s configuration: %s",
+                    CONTAINERIZATION_ENABLED_ENV,
+                    e,
+                )
+                raise _ServerConfigError(str(e)) from e
         return False
 
 
@@ -618,7 +632,8 @@ def _check_host_scorers(
         )
         reasons.append(f"caller {caller!r} not in {missing_setting}")
     reason_text = " and ".join(reasons)
-    requested = ", ".join(host_scorers)
+    denied_scorers = disallowed_scorers if caller_ok else host_scorers
+    requested = ", ".join(denied_scorers)
 
     if caller_policy.enforce:
         logging.warning(
@@ -867,7 +882,9 @@ def _apply_eval_config(
         caller_policy,
         caller,
         containerized=_uses_containerized_eval(
-            experiment_config, streaming_eval=streaming_eval
+            experiment_config,
+            streaming_eval=streaming_eval,
+            caller_policy=caller_policy,
         ),
     )
     try:
@@ -1223,6 +1240,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             )
         except (_ScriptCallerNotPermittedError, _HostScorerNotPermittedError) as e:
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(e))
+        except _ServerConfigError as e:
+            await context.abort(grpc.StatusCode.INTERNAL, str(e))
         except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         finally:
@@ -1328,14 +1347,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else None
             )
             _check_script_caller("Eval", config, self.caller_policy, caller)
-            try:
-                resolved_scripts = _validate_script_paths(config, session_dir)
-            except ValueError as e:
-                logging.warning(f"Eval rejected script path: {e}")
-                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-                context.set_details(str(e))
-                return eval_response_pb2.EvalResponse(session_id=session_id)
-
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
             wants_container = (
@@ -1366,6 +1377,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 caller,
                 containerized=containerized,
             )
+            try:
+                resolved_scripts = _validate_script_paths(config, session_dir)
+            except ValueError as e:
+                logging.warning(f"Eval rejected script path: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
             if containerized:
                 try:
                     max_slot_wait_from_env()

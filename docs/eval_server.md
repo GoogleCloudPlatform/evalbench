@@ -16,14 +16,14 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 | `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` | Service accounts allowed to use those host scorers, separated by commas. Empty by default. Callers must also be in `EVALBENCH_ALLOWED_CALLERS`. |
 | `EVALBENCH_CALLER_CHECK` | `log` (default): the server rejects no caller. It logs each caller and warns when a caller is not in the required allowlist. <br> `enforce`: callers missing from the required allowlist get `PERMISSION_DENIED`. |
 
-Start with `log` to find the service accounts of your callers. Add them to `EVALBENCH_ALLOWED_CALLERS`, add script callers to `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
+Start with `log` to find the service accounts of your callers. Add them to `EVALBENCH_ALLOWED_CALLERS`, add script callers to `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, add host-executed scorers and callers to `EVALBENCH_ALLOWED_HOST_SCORERS` and `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` if needed, and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
 
 In Kubernetes (`evalbench_service/k8s/evalbench.yaml` and `evalbench_service/k8s/evalbench-test.yaml`), the server Deployment loads these variables from an optional Secret named `evalbench-caller-policy` (`envFrom.secretRef` with `optional: true`). Clusters without that Secret start in `log` mode.
 
 When updating an existing cluster:
 
 - `.ci/release.cloudbuild.yaml` deploys with `kubectl set image` and does not run `kubectl apply`. Attach `evalbench-caller-policy` to existing Deployments with a targeted `kubectl patch` on `envFrom` instead of `kubectl apply` (the manifests reference mutable tags such as `:latest`, so `kubectl apply` can overwrite the pinned image or out-of-band `env` entries).
-- Explicit `env` entries override `envFrom`. Remove any `EVALBENCH_CALLER_CHECK` or `EVALBENCH_ALLOWED_CALLERS` entry from `env`.
+- Explicit `env` entries override `envFrom`. Remove any `EVALBENCH_CALLER_CHECK`, `EVALBENCH_ALLOWED_CALLERS`, `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, `EVALBENCH_ALLOWED_HOST_SCORERS`, or `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` entry from `env`.
 - Kubernetes reads `envFrom` at container start, so restart the pod after creating or updating the Secret.
 - Verify `Caller check: enforce` in the server startup logs after restart.
 
@@ -34,7 +34,7 @@ With `enforce`:
 - The server does not start if `EVALBENCH_ALLOWED_CALLERS` is empty. Empty `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, `EVALBENCH_ALLOWED_HOST_SCORERS`, and `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` are valid and deny setup/teardown scripts and host-executed scorers for all callers.
 - The caller check applies to every gRPC method, including `Ping`. For health checks without a caller identity, use `GET /readyz` on `EVALBENCH_HEALTH_PORT` (default `8000`).
 - `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is checked on both `EvalConfig` and `Eval`. Callers not on that list receive `PERMISSION_DENIED` when a run config sets `set_up_script` or `tear_down_script`.
-- Host-executed scorers (`dataform_compile`, `dataform_run`, `dbt_compile`, `dbt_run`, `python_scorer`) need both the scorer in `EVALBENCH_ALLOWED_HOST_SCORERS` and the caller in `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS`. Otherwise, the server returns `PERMISSION_DENIED`. Delegated scorers (`delegated: true`), local CLI runs (`evalbench.py`), and `dataform_*` / `dbt_*` inside case containers (`containerization: true`) are not gated on the host.
+- Host-executed scorers (`dataform_compile`, `dataform_run`, `dbt_compile`, `dbt_run`, `python_scorer`) are checked on `EvalConfig`, `Eval`, `Interact`, and `AgentInteract` and need both the scorer in `EVALBENCH_ALLOWED_HOST_SCORERS` and the caller in `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS`. Otherwise, the server returns `PERMISSION_DENIED`. Delegated scorers (`delegated: true`), local CLI runs (`evalbench.py`), and `dataform_compile`, `dataform_run`, `dbt_compile`, and `dbt_run` inside case containers (`containerization: true`) are not gated on the host.
 
 In all ALTS modes (`log` and `enforce`):
 
@@ -70,4 +70,4 @@ To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_
 
 ## Local server
 
-A server started with `--localhost` does not use ALTS and checks no caller. Setup scripts, teardown scripts, and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources), or the RPC fails with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset files, not scripts yet. By default, it accepts connections from the same machine only.
+A server started with `--localhost` does not use ALTS and skips caller and host-scorer validation. Setup scripts, teardown scripts, and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources), or the RPC fails with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset files, not scripts yet. By default, it accepts connections from the same machine only.

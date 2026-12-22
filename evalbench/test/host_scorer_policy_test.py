@@ -13,6 +13,8 @@ import eval_service
 from evalproto import eval_config_pb2
 from scorers import score
 from util import callerauth
+from util import config as config_util
+from util import sessionmgr
 from util.context import rpc_id_var
 
 _CALLER = "caller-a@example.iam.gserviceaccount.com"
@@ -95,10 +97,19 @@ class HostScorerPolicyRpcTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self._base_patch = patch.object(
-            eval_service, "SESSION_RESOURCES_PATH", self._tmp.name
-        )
-        self._base_patch.start()
+        self._patches = [
+            patch.object(
+                eval_service, "SESSION_RESOURCES_PATH", self._tmp.name
+            ),
+            patch.object(
+                sessionmgr, "SESSION_RESOURCES_PATH", self._tmp.name
+            ),
+            patch.object(
+                config_util, "SESSION_RESOURCES_PATH", self._tmp.name
+            ),
+        ]
+        for p in self._patches:
+            p.start()
         self._mgr = eval_service.SESSIONMANAGER
         self._mgr.sessions.pop(_SID, None)
         self._token = rpc_id_var.set(_SID)
@@ -106,19 +117,21 @@ class HostScorerPolicyRpcTest(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         rpc_id_var.reset(self._token)
         self._mgr.sessions.pop(_SID, None)
-        self._base_patch.stop()
+        for p in reversed(self._patches):
+            p.stop()
         self._tmp.cleanup()
 
-    def _req(self, config):
+    def _req(self, config, resources=None):
         return eval_config_pb2.EvalConfigRequest(
             yaml_config=yaml.safe_dump(config).encode("utf-8"),
+            resources=list(resources or []),
         )
 
-    def _seed(self, config):
+    def _seed(self, config, *, streaming_eval=False):
         self._mgr.sessions[_SID] = {
             "owner": _CALLER,
             "config": dict(config),
-            "streaming_eval": False,
+            "streaming_eval": streaming_eval,
             "bidirectional_stream": True,
         }
 
@@ -262,6 +275,159 @@ class HostScorerPolicyRpcTest(unittest.IsolatedAsyncioTestCase):
             _FakeContext(None),
         )
         self.assertEqual(resp.response, "ack")
+
+    async def test_rejected_eval_config_preserves_existing_config_and_resources(
+        self,
+    ):
+        policy = callerauth.CallerPolicy(
+            enforce=True, allowed_callers=frozenset({_CALLER})
+        )
+        servicer = eval_service.EvalServicer(caller_policy=policy)
+        existing_cfg = {"scorers": {"exact_match": {}}}
+        self._seed(existing_cfg)
+        uploaded = eval_config_pb2.Google3Resources(
+            address="injected.txt", content=b"should-not-be-written"
+        )
+        with self.assertLogs(level=logging.WARNING) as logs:
+            with self.assertRaises(_Aborted) as err:
+                await servicer.EvalConfig(
+                    self._req(
+                        {"scorers": {"python_scorer": {"script_path": "a.py"}}},
+                        resources=[uploaded],
+                    ),
+                    _FakeContext(_CALLER),
+                )
+        self.assertEqual(err.exception.code, grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(self._mgr.sessions[_SID]["config"], existing_cfg)
+        self.assertFalse(
+            os.path.exists(os.path.join(self._tmp.name, _SID, "injected.txt"))
+        )
+        self.assertFalse(
+            any(rec.levelno >= logging.ERROR for rec in logs.records)
+        )
+
+    async def test_mixed_scorers_error_lists_only_disallowed_for_allowed_caller(
+        self,
+    ):
+        policy = callerauth.CallerPolicy(
+            enforce=True,
+            allowed_callers=frozenset({_CALLER}),
+            allowed_host_scorers=frozenset({"python_scorer"}),
+            host_scorer_allowed_callers=frozenset({_CALLER}),
+        )
+        servicer = eval_service.EvalServicer(caller_policy=policy)
+        self._mgr.sessions[_SID] = {"owner": _CALLER}
+        cfg = {
+            "scorers": {
+                "python_scorer": {"script_path": "a.py"},
+                "dbt_run": {},
+            }
+        }
+        with self.assertLogs(level=logging.WARNING) as logs:
+            with self.assertRaises(_Aborted) as err:
+                await servicer.EvalConfig(self._req(cfg), _FakeContext(_CALLER))
+        self.assertEqual(err.exception.code, grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("dbt_run", str(err.exception))
+        self.assertNotIn("python_scorer", str(err.exception))
+        self.assertFalse(
+            any(rec.levelno >= logging.ERROR for rec in logs.records)
+        )
+
+    async def test_dual_nested_python_and_dataform_stays_gated(self):
+        policy = callerauth.CallerPolicy(
+            enforce=True, allowed_callers=frozenset({_CALLER})
+        )
+        servicer = eval_service.EvalServicer(caller_policy=policy)
+        dual_cfg = {
+            "orchestrator": "agent",
+            "containerization": True,
+            "scorers": {
+                "dual": {
+                    "python_scorer": {"script_path": "a.py"},
+                    "dataform_compile": {},
+                }
+            },
+        }
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EVALBENCH_CONTAINERIZATION_ENABLED", None)
+            self._mgr.sessions[_SID] = {"owner": _CALLER}
+            with self.assertRaises(_Aborted) as err:
+                await servicer.EvalConfig(
+                    self._req(dual_cfg), _FakeContext(_CALLER)
+                )
+        self.assertEqual(err.exception.code, grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("python_scorer", str(err.exception))
+
+    async def test_eval_containerization_transitions_and_script_skip(self):
+        policy = callerauth.CallerPolicy(
+            enforce=True,
+            allowed_callers=frozenset({_CALLER}),
+            script_allowed_callers=frozenset({_CALLER}),
+        )
+        servicer = eval_service.EvalServicer(caller_policy=policy)
+        df_cfg = {
+            "orchestrator": "agent",
+            "containerization": True,
+            "set_up_script": "../escape.sh",
+            "scorers": {"dataform_compile": {}},
+        }
+
+        # Invalid kill switch fails with INTERNAL on both EvalConfig and Eval.
+        with patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "maybe"}
+        ):
+            self._mgr.sessions[_SID] = {"owner": _CALLER}
+            with self.assertRaises(_Aborted) as err:
+                await servicer.EvalConfig(
+                    self._req({"orchestrator": "agent", "containerization": True,
+                               "scorers": {"dataform_compile": {}}}),
+                    _FakeContext(_CALLER),
+                )
+            self.assertEqual(err.exception.code, grpc.StatusCode.INTERNAL)
+
+            self._seed(df_cfg)
+            ctx = _FakeContext(_CALLER)
+            with patch.object(eval_service, "_run_script_off_loop") as run_scr:
+                await servicer.Eval(_empty_stream(), ctx)
+                run_scr.assert_not_called()
+            self.assertEqual(ctx.code, grpc.StatusCode.INTERNAL)
+
+        # Kill switch false denies on Eval before script path validation / exec.
+        with patch.dict(
+            os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": "false"}
+        ):
+            self._seed(df_cfg)
+            ctx = _FakeContext(_CALLER)
+            with (
+                self.assertLogs(level=logging.WARNING) as logs,
+                patch.object(eval_service, "_run_script_off_loop") as run_scr,
+            ):
+                await servicer.Eval(_empty_stream(), ctx)
+                run_scr.assert_not_called()
+            self.assertEqual(ctx.code, grpc.StatusCode.PERMISSION_DENIED)
+            self.assertFalse(
+                any(rec.levelno >= logging.ERROR for rec in logs.records)
+            )
+
+        # streaming_eval=True and orchestrator="oneshot" cannot containerize.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EVALBENCH_CONTAINERIZATION_ENABLED", None)
+            self._seed(df_cfg, streaming_eval=True)
+            ctx = _FakeContext(_CALLER)
+            with patch.object(eval_service, "_run_script_off_loop") as run_scr:
+                await servicer.Eval(_empty_stream(), ctx)
+                run_scr.assert_not_called()
+            self.assertEqual(ctx.code, grpc.StatusCode.PERMISSION_DENIED)
+
+            oneshot_cfg = {
+                "orchestrator": "oneshot",
+                "containerization": True,
+                "scorers": {"dataform_compile": {}},
+            }
+            self._seed(oneshot_cfg)
+            ctx = _FakeContext(_CALLER)
+            await servicer.Eval(_empty_stream(), ctx)
+            self.assertEqual(ctx.code, grpc.StatusCode.PERMISSION_DENIED)
 
 
 if __name__ == "__main__":

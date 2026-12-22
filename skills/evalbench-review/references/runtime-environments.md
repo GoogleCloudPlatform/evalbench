@@ -64,8 +64,9 @@ local Docker/Podman containers, and standard Cloud Build containers.
   Across `EvalConfig`, `Eval`, `Interact`, and `AgentInteract`, `EvalServicer`
   checks `EVALBENCH_ALLOWED_HOST_SCORERS` and
   `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` for host-executed scorers
-  (`dataform_*`, `dbt_*`, `python_scorer`, excluding `delegated: true` and
-  pod-local `dataform_*`/`dbt_*` under active `containerization: true`).
+  (`dataform_compile`, `dataform_run`, `dbt_compile`, `dbt_run`, `python_scorer`,
+  excluding `delegated: true` and pod-local `dataform_compile`/`dataform_run`/`dbt_compile`/`dbt_run`
+  under active `containerization: true`).
   Flag any PR that writes resources or runs scripts/scorers before these
   `EvalServicer` checks. `--localhost` skips caller checks, while script path
   confinement still applies in all server modes.
