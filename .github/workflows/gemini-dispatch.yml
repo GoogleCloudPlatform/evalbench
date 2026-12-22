@@ -194,13 +194,18 @@ jobs:
 
       - name: 'Send failure comment'
         env:
+          TIMED_OUT: '${{ needs.review.outputs.timed_out }}'
           GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
           ISSUE_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
           ACTOR: '${{ github.actor }}'
           REPOSITORY: '${{ github.repository }}'
           RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
         run: |-
-          MESSAGE="🤖 Sorry @${ACTOR}, the EvalBench review run failed. Please check [the workflow logs](${RUN_URL}) for details."
+          reason="failed"
+          if [[ "$TIMED_OUT" == true ]]; then
+            reason="timed out after 25 minutes"
+          fi
+          MESSAGE="🤖 @${ACTOR}, the EvalBench review ${reason}. See [the workflow logs](${RUN_URL}) for details."
           gh issue comment "${ISSUE_NUMBER}" \
             --body "${MESSAGE}" \
             --repo "${REPOSITORY}"

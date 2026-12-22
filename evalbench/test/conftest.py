@@ -6,6 +6,7 @@ import pytest
 
 from util import class_loader
 from util import context
+from util import netguard
 
 _DEA_MODULE = "generators.models.gcp_data_engineering_agent"
 
@@ -19,6 +20,18 @@ def _restore_custom_class_limit():
     restricted = class_loader._restricted
     yield
     class_loader._restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_mcp_tools_restriction():
+    """Resets the McpToolsGenerator server restriction after each test.
+
+    eval_server, EvalServicer, and the container case runner turn this
+    restriction on for the process.
+    """
+    restricted = netguard._mcp_tools_restricted
+    yield
+    netguard._mcp_tools_restricted = restricted
 
 
 @pytest.fixture(autouse=True)
