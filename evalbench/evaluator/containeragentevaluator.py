@@ -54,6 +54,10 @@ from container.spec import (
 )
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from util.config import get_eval_case_timeout, load_yaml_config
 from util.context import (
     confined_session_dir_var,
@@ -565,6 +569,8 @@ class ContainerAgentEvaluator:
             index = active_indices[0]
             try:
                 scored[index] = score_one(rows_by_case[index])
+            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                raise
             except Exception as e:
                 record_error(index, e)
             return scored, errors
@@ -586,6 +592,13 @@ class ContainerAgentEvaluator:
                 index = futures[future]
                 try:
                     scored[index] = future.result()
+                except (
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                ):
+                    for pending in futures:
+                        pending.cancel()
+                    raise
                 except Exception as e:
                     record_error(index, e)
         return scored, errors

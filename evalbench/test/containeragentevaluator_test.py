@@ -954,6 +954,30 @@ class TestEvaluate(_EvaluatorTestBase):
 
         self.assertEqual(seen_rpc_ids, ["sess-ctx-42"] * 3)
 
+    def test_server_scoring_reraises_mcp_policy_and_config_errors(self):
+        from generators.models.mcp_tools import (
+            McpToolsInvalidConfigError,
+            McpToolsNotPermittedError,
+        )
+        from work.agentscorework import AgentScoreWork
+
+        for exc_cls in (
+            McpToolsNotPermittedError,
+            McpToolsInvalidConfigError,
+        ):
+            for case_ids in (["a"], ["a", "b"]):
+                with self.subTest(exc=exc_cls.__name__, cases=case_ids):
+                    evaluator, _ = self._evaluator()
+                    with unittest.mock.patch.object(
+                        AgentScoreWork,
+                        "run",
+                        side_effect=exc_cls("blocked mcp config"),
+                    ):
+                        with self.assertRaises(exc_cls):
+                            evaluator.evaluate(
+                                self._dataset(case_ids), "job-1", _now()
+                            )
+
 
 class TestMultiTrial(_EvaluatorTestBase):
 

@@ -478,6 +478,103 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
                 {"internal": {"httpUrl": "http://169.254.169.254/mcp"}}
             )
 
+    @patch("google.auth.default")
+    def test_google_credentials_restricted_disallowed_urls_raise_not_permitted(
+        self, mock_default
+    ):
+        netguard.restrict_mcp_tools()
+        configs = [
+            {
+                "httpUrl": "http://sqladmin.googleapis.com/mcp",
+                "authProviderType": "google_credentials",
+                "oauth": {
+                    "scopes": [
+                        "https://www.googleapis.com/auth/cloud-platform"
+                    ]
+                },
+            },
+            {
+                "httpUrl": "https://user:top-secret@sqladmin.googleapis.com/mcp",
+                "authProviderType": "google_credentials",
+                "oauth": {
+                    "scopes": [
+                        "https://www.googleapis.com/auth/cloud-platform"
+                    ]
+                },
+            },
+            {
+                "httpUrl": "https://sqladmin.googleapis.com/mcp",
+                "url": "http://sqladmin.googleapis.com/mcp",
+                "authProviderType": "google_credentials",
+                "oauth": {
+                    "scopes": [
+                        "https://www.googleapis.com/auth/cloud-platform"
+                    ]
+                },
+            },
+        ]
+        for cfg in configs:
+            with self.subTest(cfg=cfg):
+                with self.assertRaises(McpToolsNotPermittedError) as raised:
+                    AgentCliGenerator.fetch_mcp_tools({"target": cfg})
+                self.assertNotIn("top-secret", str(raised.exception))
+        mock_default.assert_not_called()
+
+    @patch("google.auth.default")
+    def test_google_credentials_invalid_timeout_and_scopes_fail_before_adc(
+        self, mock_default
+    ):
+        netguard.restrict_mcp_tools()
+        valid_cfg = {
+            "httpUrl": "https://sqladmin.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {
+                "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+            },
+        }
+        with self.assertRaises(McpToolsInvalidConfigError):
+            AgentCliGenerator.fetch_mcp_tools(
+                {"target": valid_cfg}, timeout=-1
+            )
+
+        bad_scope_cfg = {
+            "httpUrl": "https://sqladmin.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": ["scope;echo bad"]},
+        }
+        with self.assertRaises(McpToolsInvalidConfigError):
+            AgentCliGenerator.fetch_mcp_tools({"target": bad_scope_cfg})
+
+        bad_secondary_cfg = {
+            "httpUrl": "https://sqladmin.googleapis.com/mcp",
+            "url": "https://mcp.example.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {
+                "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+            },
+        }
+        with self.assertRaises(McpToolsInvalidConfigError):
+            AgentCliGenerator.fetch_mcp_tools({"target": bad_secondary_cfg})
+
+        mock_default.assert_not_called()
+
+    @patch("google.auth.default")
+    def test_google_credentials_unrestricted_userinfo_error_redacts_password(
+        self, mock_default
+    ):
+        with self.assertRaises(McpToolsInvalidConfigError) as raised:
+            auth_headers({
+                "httpUrl": "https://user:top-secret@sqladmin.googleapis.com/mcp",
+                "authProviderType": "google_credentials",
+                "oauth": {
+                    "scopes": [
+                        "https://www.googleapis.com/auth/cloud-platform"
+                    ]
+                },
+            })
+        self.assertNotIn("top-secret", str(raised.exception))
+        mock_default.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

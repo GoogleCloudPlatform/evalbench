@@ -141,9 +141,12 @@ def auth_headers(server_config: dict) -> dict | None:
         import google.auth
         import google.auth.transport.requests
 
-        scopes = extract_mcp_oauth_scopes(server_config)
+        try:
+            scopes = extract_mcp_oauth_scopes(server_config)
+        except ValueError as e:
+            raise McpToolsInvalidConfigError(redact_secrets(str(e))) from e
         if not scopes:
-            raise McpToolsError(
+            raise McpToolsInvalidConfigError(
                 "google_credentials auth requires oauth.scopes on the MCP "
                 "server config; none provided"
             )
@@ -153,15 +156,17 @@ def auth_headers(server_config: dict) -> dict | None:
             if server_config.get(key)
         ]
         if not urls:
-            raise McpToolsError(
+            raise McpToolsInvalidConfigError(
                 "google_credentials auth requires httpUrl or url on the MCP "
                 "server config; none provided"
             )
+        for url in urls:
+            _validate_http_url(url)
         try:
             for url in urls:
                 validate_google_credentials_url(url)
         except ValueError as e:
-            raise McpToolsError(str(e)) from e
+            raise McpToolsInvalidConfigError(redact_secrets(str(e))) from e
         try:
             creds, _ = google.auth.default(scopes=scopes)
             creds.refresh(google.auth.transport.requests.Request())
