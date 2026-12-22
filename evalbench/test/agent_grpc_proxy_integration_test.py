@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
 import grpc
@@ -18,7 +19,7 @@ _PROTO_DIR = os.path.join(
 if _PROTO_DIR not in sys.path:
     sys.path.insert(0, _PROTO_DIR)
 
-from eval_service import EvalServicer, SessionManagerInterceptor
+import eval_service
 from evalproto import (
     eval_agent_pb2,
     eval_config_pb2,
@@ -26,7 +27,9 @@ from evalproto import (
     eval_request_pb2,
     eval_service_pb2_grpc,
 )
+from util import config as config_util
 from util import get_SessionManager
+from util import sessionmgr
 
 
 class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
@@ -34,8 +37,17 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
     including multi-turn evaluations, concurrent sessions, and concurrent scenario multiplexing."""
 
     async def asyncSetUp(self):
-        # 1. Setup temporary staging directory for configs and test dataset
+        # 1. Setup temporary staging directory for configs, datasets, and sessions
         self.temp_dir = tempfile.mkdtemp()
+        self.session_root = os.path.join(self.temp_dir, "sessions")
+        os.makedirs(self.session_root, exist_ok=True)
+        self._session_patches = [
+            patch.object(eval_service, "SESSION_RESOURCES_PATH", self.session_root),
+            patch.object(sessionmgr, "SESSION_RESOURCES_PATH", self.session_root),
+            patch.object(config_util, "SESSION_RESOURCES_PATH", self.session_root),
+        ]
+        for patcher in self._session_patches:
+            patcher.start()
 
         self.model_config_path = os.path.join(self.temp_dir, "model_config.yaml")
         with open(self.model_config_path, "w") as f:
@@ -110,7 +122,7 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
             "model_config": self.model_config_path,
             "simulated_user_model_config": self.simulated_user_config_path,
             "dataset_format": "agent-format",
-            "dataset_config": self.scenarios_path,
+            "dataset_config": "scenarios.json",
             "scorers": {
                 "trajectory_matcher": {
                     "enforce_order": True,
@@ -138,7 +150,7 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
             "model_config": self.model_config_path,
             "simulated_user_model_config": self.simulated_user_config_path,
             "dataset_format": "agent-format",
-            "dataset_config": self.multi_scenarios_path,
+            "dataset_config": "multi_scenarios.json",
             "runners": {
                 "agent_runners": 5,
             },
@@ -164,9 +176,11 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         }
 
         # 2. Start ephemeral in-process gRPC server on 127.0.0.1:0
-        interceptors = [SessionManagerInterceptor("SessionManagerInterceptor")]
+        interceptors = [
+            eval_service.SessionManagerInterceptor("SessionManagerInterceptor")
+        ]
         self.server = grpc.aio.server(interceptors=interceptors)
-        self.servicer = EvalServicer()
+        self.servicer = eval_service.EvalServicer()
         eval_service_pb2_grpc.add_EvalServiceServicer_to_server(self.servicer, self.server)
 
         port = self.server.add_insecure_port("127.0.0.1:0")
@@ -183,7 +197,15 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         session_mgr = get_SessionManager()
         for sid in list(session_mgr.get_sessions().keys()):
             session_mgr.delete_session(sid)
+        for patcher in reversed(self._session_patches):
+            patcher.stop()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _dataset_resource(self, address: str, local_path: str):
+        with open(local_path, "rb") as f:
+            return eval_config_pb2.Google3Resources(
+                address=address, content=f.read()
+            )
 
     async def _run_client_session(self, session_id: str, run_config: dict, skill_name: str = "dataform_best_practices"):
         metadata = [("client-rpc-id", session_id)]
@@ -199,7 +221,12 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
 
         # 3. EvalConfig
         yaml_bytes = yaml.dump(run_config).encode("utf-8")
-        cfg_req = eval_config_pb2.EvalConfigRequest(yaml_config=yaml_bytes)
+        cfg_req = eval_config_pb2.EvalConfigRequest(
+            yaml_config=yaml_bytes,
+            resources=[
+                self._dataset_resource("scenarios.json", self.scenarios_path)
+            ],
+        )
         cfg_resp = await self.stub.EvalConfig(cfg_req, metadata=metadata)
         self.assertEqual(cfg_resp.response, "ack")
 
@@ -355,7 +382,17 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         await self.stub.Connect(eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True), metadata=metadata)
 
         yaml_bytes = yaml.dump(self.multi_scenario_run_config).encode("utf-8")
-        await self.stub.EvalConfig(eval_config_pb2.EvalConfigRequest(yaml_config=yaml_bytes), metadata=metadata)
+        await self.stub.EvalConfig(
+            eval_config_pb2.EvalConfigRequest(
+                yaml_config=yaml_bytes,
+                resources=[
+                    self._dataset_resource(
+                        "multi_scenarios.json", self.multi_scenarios_path
+                    )
+                ],
+            ),
+            metadata=metadata,
+        )
 
         bidi_call = self.stub.AgentInteract(metadata=metadata)
         send_queue = asyncio.Queue()

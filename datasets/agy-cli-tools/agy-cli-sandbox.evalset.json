@@ -1,0 +1,10 @@
+{
+  "scenarios": [
+    {
+      "id": "echo-marker",
+      "starting_prompt": "Use only the run_command tool. Execute the following command and reply with its output:\necho evalbench-agy-ok",
+      "expected_trajectory": ["run_command"],
+      "max_turns": 1
+    }
+  ]
+}

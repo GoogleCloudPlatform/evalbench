@@ -302,20 +302,25 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
             cluster.threads)
 
     async def test_gemini_cli_dispatches_each_trial_to_a_separate_job(self):
+        await self._check_trial_dispatch("gemini_cli", "geminicli")
+
+    async def test_agy_cli_dispatches_each_trial_to_a_separate_job(self):
+        await self._check_trial_dispatch("agy_cli", "agent")
+
+    async def _check_trial_dispatch(self, generator, orchestrator):
         cluster = self._cluster()
-        gemini_resource = self._model_resource(
-            content=yaml.safe_dump({"generator": "gemini_cli"}).encode("utf-8"),
-            address="gemini.yaml",
+        model = self._model_resource(
+            content=yaml.safe_dump({"generator": generator}).encode("utf-8"),
+            address="agent.yaml",
         )
         config = {
             **self.config,
-            "orchestrator": "geminicli",
-            "model_config": "gemini.yaml",
+            "orchestrator": orchestrator,
+            "model_config": "agent.yaml",
             "num_trials": 2,
         }
         self.assertEqual(
-            (await self._configure(config, resources=[gemini_resource])).response,
-            "ack",
+            (await self._configure(config, resources=[model])).response, "ack"
         )
 
         response = await self.stub.Eval(_requests(["a"]), metadata=self.metadata)

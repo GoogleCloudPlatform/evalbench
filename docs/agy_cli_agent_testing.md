@@ -131,10 +131,13 @@ YAML configuration:
 | `dataset_config` | Yes | Path to the evalset JSON file |
 | `dataset_format` | Yes | Must be `agent-format` (or legacy `gemini-cli-format`) |
 | `orchestrator` | Yes | Must be `agent` (or legacy `geminicli`) |
+| `containerization` | Optional | Set to `true` to run each scenario or trial in a separate Kubernetes Job on GKE. Defaults to `false`. |
 | `model_config` | Yes | Path to the agy CLI model config YAML |
 | `simulated_user_model_config` | Yes | Path to the model config for the simulated user LLM |
 | `scorers` | Yes | Dictionary of scorer configurations |
 | `reporting` | Yes | CSV and/or BigQuery output options |
+
+For batch runs on GKE, start with the [containerized example](../datasets/agy-cli-tools/example_run_containerized_config.yaml). Each case installs `agy` in a fresh sandbox. Later turns resume the same conversation with `--conversation`. See [containerized eval cases](containerized_evals.md#run-config-reference) for worker requirements and model uploads.
 
 **Example** ([example_run_config.yaml](../datasets/agy-cli-tools/example_run_config.yaml)):
 
