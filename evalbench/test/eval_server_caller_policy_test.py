@@ -38,6 +38,12 @@ def _probe_startup(localhost: bool) -> dict:
             "script_allowed_callers": sorted(
                 caller_policy.script_allowed_callers
             ),
+            "allowed_host_scorers": sorted(
+                caller_policy.allowed_host_scorers
+            ),
+            "host_scorer_allowed_callers": sorted(
+                caller_policy.host_scorer_allowed_callers
+            ),
         }
 
     class _RecordingInterceptor:
@@ -168,6 +174,8 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
             "EVALBENCH_CALLER_CHECK",
             "EVALBENCH_ALLOWED_CALLERS",
             "EVALBENCH_SCRIPT_ALLOWED_CALLERS",
+            "EVALBENCH_ALLOWED_HOST_SCORERS",
+            "EVALBENCH_HOST_SCORER_ALLOWED_CALLERS",
         ):
             env.pop(var, None)
         env["PORT"] = "50051"
@@ -196,6 +204,8 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
             "enforce": False,
             "allowed_callers": [],
             "script_allowed_callers": [],
+            "allowed_host_scorers": [],
+            "host_scorer_allowed_callers": [],
         }
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)
@@ -216,6 +226,8 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
             "enforce": True,
             "allowed_callers": ["a@example.com", "b@example.com"],
             "script_allowed_callers": ["a@example.com"],
+            "allowed_host_scorers": [],
+            "host_scorer_allowed_callers": [],
         }
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)
@@ -262,6 +274,8 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
             "enforce": True,
             "allowed_callers": ["a@example.com"],
             "script_allowed_callers": [],
+            "allowed_host_scorers": [],
+            "host_scorer_allowed_callers": [],
         }
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)
@@ -292,6 +306,68 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
         self.assertFalse(out["health_started"])
         self.assertFalse(out["server_created"])
         self.assertEqual(out["ports"], [])
+
+    def test_alts_invalid_host_scorer_fails_before_eval_service_import(self):
+        out = self._run_probe(
+            extra_env={"EVALBENCH_ALLOWED_HOST_SCORERS": "not_a_scorer"},
+            flag="--probe-no-eval-service-import",
+        )
+        self.assertIsNotNone(out["error"])
+        self.assertTrue(out["error"].startswith("ValueError:"), out["error"])
+        self.assertFalse(out["eval_service_import_attempted"])
+        self.assertFalse(out["eval_service_loaded"])
+
+    def test_alts_warns_on_partial_host_scorer_config(self):
+        out = self._run_probe(extra_env={
+            "EVALBENCH_CALLER_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
+            "EVALBENCH_ALLOWED_HOST_SCORERS": "python_scorer",
+        })
+        self.assertIsNone(out["error"])
+        warnings = [
+            msg for level, _, msg in out["logs"] if level == logging.WARNING
+        ]
+        self.assertTrue(
+            any("EVALBENCH_HOST_SCORER_ALLOWED_CALLERS" in m for m in warnings),
+            out["logs"],
+        )
+
+    def test_alts_warns_on_reverse_partial_and_unlisted_host_scorer_callers(
+        self,
+    ):
+        out_reverse = self._run_probe(extra_env={
+            "EVALBENCH_CALLER_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
+            "EVALBENCH_HOST_SCORER_ALLOWED_CALLERS": "a@example.com",
+        })
+        self.assertIsNone(out_reverse["error"])
+        warnings_reverse = [
+            msg for level, _, msg in out_reverse["logs"]
+            if level == logging.WARNING
+        ]
+        self.assertTrue(
+            any(
+                "EVALBENCH_ALLOWED_HOST_SCORERS" in m
+                for m in warnings_reverse
+            ),
+            out_reverse["logs"],
+        )
+
+        out_unlisted = self._run_probe(extra_env={
+            "EVALBENCH_CALLER_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_CALLERS": "a@example.com",
+            "EVALBENCH_ALLOWED_HOST_SCORERS": "python_scorer",
+            "EVALBENCH_HOST_SCORER_ALLOWED_CALLERS": "b@example.com",
+        })
+        self.assertIsNone(out_unlisted["error"])
+        warnings_unlisted = [
+            msg for level, _, msg in out_unlisted["logs"]
+            if level == logging.WARNING
+        ]
+        self.assertTrue(
+            any("b@example.com" in m for m in warnings_unlisted),
+            out_unlisted["logs"],
+        )
 
     def test_localhost_skips_caller_policy(self):
         out = self._run_probe(localhost=True, extra_env={
@@ -330,6 +406,8 @@ class EvalServerCallerPolicyStartupTest(unittest.TestCase):
             "enforce": True,
             "allowed_callers": ["a@example.com"],
             "script_allowed_callers": [],
+            "allowed_host_scorers": [],
+            "host_scorer_allowed_callers": [],
         }
         self.assertEqual(out["caller_policy"], expected)
         self.assertEqual(out["servicer_caller_policy"], expected)

@@ -61,9 +61,15 @@ local Docker/Podman containers, and standard Cloud Build containers.
   generator. Inside `EvalConfig` and `Eval`, `EvalServicer` also checks
   `EVALBENCH_SCRIPT_ALLOWED_CALLERS` and confines
   `set_up_script`/`tear_down_script` inside `session_dir` (`safe_script_path`).
-  Flag any PR that writes resources or runs scripts before these `EvalServicer`
-  checks. `--localhost` skips caller checks, while script path confinement
-  still applies in all server modes.
+  Across `EvalConfig`, `Eval`, `Interact`, and `AgentInteract`, `EvalServicer`
+  checks `EVALBENCH_ALLOWED_HOST_SCORERS` and
+  `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` for host-executed scorers
+  (`dataform_compile`, `dataform_run`, `dbt_compile`, `dbt_run`, `python_scorer`,
+  excluding `delegated: true` and pod-local `dataform_compile`/`dataform_run`/`dbt_compile`/`dbt_run`
+  under active `containerization: true`).
+  Flag any PR that writes resources or runs scripts/scorers before these
+  `EvalServicer` checks. `--localhost` skips caller checks, while script path
+  confinement still applies in all server modes.
 - **Blocking the gRPC asyncio event loop (#682).** `eval_server.py` runs one
   asyncio loop that drives RPCs and the `/healthz` heartbeat. Long evaluations
   must run on dedicated pools in `util/eval_executor.py` (`get_eval_executor()`

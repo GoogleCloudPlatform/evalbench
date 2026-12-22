@@ -113,60 +113,15 @@ def _sanitize_scenario_for_pod(scenario: dict) -> dict:
     }
 
 
-# Built-in server-side scorers from `scorers.score.DEFAULT_SCORERS`. Matched
-# before named-scorer `type` / nested-dict inspection so a built-in server
-# scorer name is never misrouted into a case pod.
-_BUILTIN_SERVER_SCORER_TYPES = frozenset({
-    "exact_match",
-    "recall_match",
-    "set_match",
-    "llmrater",
-    "regexp_matcher",
-    "returned_sql",
-    "executable_sql",
-    "trajectory_matcher",
-    "skills_trajectory",
-    "goal_completion",
-    "behavioral_metrics",
-    "parameter_analysis",
-    "turn_count",
-    "agent_steps",
-    "end_to_end_latency",
-    "tool_call_latency",
-    "token_consumption",
-    "tokens_processed",
-    "effective_billed_tokens",
-    "binary_rubric_scorer",
-    "python_scorer",
-    "dataform_cloud_compile",
-    "dataform_cloud_run",
-    "dataset_quality",
-    "analytics_scorer",
-})
-
-
 def _pod_scorer_type_and_cfg(
     scorer_name: str, scorer_config: Any
 ) -> tuple[Optional[str], dict]:
     """Returns `(scorer_type, inner_cfg)` if the scorer needs pod `fake_home`."""
-    cfg = scorer_config if isinstance(scorer_config, dict) else {}
-    if cfg.get("delegated", False):
-        return None, {}
-    if scorer_name in _POD_SCORER_TYPES:
-        return scorer_name, cfg
-    if scorer_name in _BUILTIN_SERVER_SCORER_TYPES:
-        return None, {}
-    # Mirror `scorers.score.get_scorer_instance`: only inspect nested dicts
-    # when `type` is falsy.
-    target_type = cfg.get("type")
-    if target_type:
-        if isinstance(target_type, str) and target_type in _POD_SCORER_TYPES:
-            return target_type, cfg
-        return None, {}
-    for pod_type in _POD_SCORER_TYPES:
-        nested = cfg.get(pod_type)
-        if isinstance(nested, dict):
-            return pod_type, nested
+    from scorers.score import resolve_scorer_type
+
+    scorer_type, inner_cfg = resolve_scorer_type(scorer_name, scorer_config)
+    if scorer_type in _POD_SCORER_TYPES:
+        return scorer_type, inner_cfg
     return None, {}
 
 
