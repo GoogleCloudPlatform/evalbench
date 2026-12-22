@@ -118,7 +118,6 @@ def verify(results_dir):
     import mesop as me
     import precompute_trends
     from flask import Flask
-    from mesop.component_helpers import diff_component
     from mesop.runtime import runtime
 
     failures = []
@@ -180,8 +179,6 @@ def verify(results_dir):
         # Precompute warmed the listing in this process, unlike a new web worker.
         index = viewer_app.run_index
         index.invalidate()
-        # Use a known UTC cache update time, unrelated to any fixture run time.
-        os.utime(trends_cache, (946684800, 946684800))
         with (
             patch.object(index, "list_run_directories") as listing,
             patch.object(index, "refresh_run_count") as refresh,
@@ -191,7 +188,6 @@ def verify(results_dir):
         listing.assert_not_called()
         refresh.assert_not_called()
         check_data(label)
-        check_drawn(label, ["Cache: Stale (updated 2000-01-01 00:00 UTC)"])
 
         # A click must show the count even if the worker does not cache it.
         with patch.object(index, "CACHE_TTL_SECONDS", 0):
@@ -199,46 +195,6 @@ def verify(results_dir):
             rt.context().reset_current_node()
             rt.run_path(path)
             check_drawn(label, [f"Total Evaluation Jobs: {len(FIXTURE_RUN_IDS)}"])
-
-    def check_refresh(label):
-        # Populate both the browser's List summaries and the worker's Status rows.
-        state = me.state(viewer_app.State)
-        state.selected_main_tab = "List"
-        rt.run_path(ROOT_PAGE)
-        check_data(label)
-        # Mesop replays the page after the CSV timestamp changes, but before
-        # dispatching the click. The browser still has yesterday's timestamp.
-        state.selected_main_tab = "Status"
-        os.utime(trends_cache, (946771200, 946771200))
-        refresh = render_button("Refresh")
-        check_data(label)
-        ctx = rt.context()
-        ctx.set_previous_node_from_current_node()
-        ctx.reset_current_node()
-
-        # Change a value without changing the version cached during the replay.
-        stat = trends_cache.stat()
-        product = FIXTURE_PRODUCTS[0]
-        updated = "X" + product[1:]
-        cache = trends_cache.read_bytes()
-        trends_cache.write_bytes(cache.replace(product.encode(), updated.encode()))
-        os.utime(trends_cache, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        (results_dir / "new-run").mkdir()
-        refresh(None)
-        rt.run_path(ROOT_PAGE)
-        check_drawn(label, [updated, f"Total Evaluation Jobs: {len(FIXTURE_RUN_IDS) + 1}"])
-
-        # A correct server render is not enough if its diff omits the timestamp.
-        response = ctx.current_node()
-        if ctx.previous_node() is not None:
-            response = diff_component(ctx.previous_node(), response)
-        if b"2000-01-02 00:00 UTC" not in response.SerializeToString():
-            failures.append(f"{label} did not send the new cache timestamp")
-
-        state.selected_main_tab = "List"
-        rt.context().reset_current_node()
-        rt.run_path(ROOT_PAGE)
-        check_drawn(label, [updated])
 
     def render_tab(tab, label):
         state = me.state(viewer_app.State)
@@ -265,6 +221,34 @@ def verify(results_dir):
         if page.count("</script>") != 3:
             failures.append(
                 f"{label} has {page.count('</script>')} script blocks, not 3")
+
+    def change_tab(value):
+        rt.context().reset_current_node()
+        with patch.object(me, "button_toggle", wraps=me.button_toggle) as toggles:
+            rt.run_path(ROOT_PAGE)
+        for call in toggles.call_args_list:
+            if any(button.value == value for button in call.kwargs["buttons"]):
+                event = me.ButtonToggleChangeEvent(key="", values=[value])
+                call.kwargs["on_change"](event)
+                return
+        raise AssertionError(f"No tab named {value!r}")
+
+    def check_count_across_tabs(label):
+        index = viewer_app.run_index
+        refresh = render_button("Refresh")
+        refresh(None)
+        total = f"Total Evaluation Jobs: {len(FIXTURE_RUN_IDS)}"
+        render_button(total)
+
+        # An agent switch can land on a worker with an older listing. A main
+        # tab switch can land on a worker that has not listed runs yet.
+        with patch.object(index, "cached_run_count", return_value=1) as cached:
+            change_tab("Claude")
+            render_button(total)
+            change_tab("List")
+            cached.return_value = None
+            change_tab("Status")
+            render_button(total)
 
     def fire_on_load(param, label):
         # Mesop's order: query params, then on_load, then the render that sees it.
@@ -331,6 +315,7 @@ def verify(results_dir):
     for path in sorted(registered):
         attempt(f"rendering {path}", partial(render_page, path))
 
+    attempt("keeping the job count on tab changes", check_count_across_tabs)
     for param in ("job_id", "jobid"):
         attempt(f"on_load with {param}", partial(fire_on_load, param))
     attempt("on_load with a compare link", fire_on_load_compare)
@@ -339,8 +324,6 @@ def verify(results_dir):
         attempt(f"rendering tab {tab!r}", partial(render_tab, tab))
 
     attempt("the chart page", check_chart_script)
-    # Last, since this modifies the temporary fixture.
-    attempt("refreshing Status and List", check_refresh)
 
     print(f"Checked {len(registered)} page(s) {sorted(registered)}, "
           f"on_load, and {len(EXPECTED_TABS)} tab(s) "

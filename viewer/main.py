@@ -5,11 +5,9 @@ import yaml
 import logging
 import json
 import subprocess
-import time
 import precompute_trends
 import dataset_quality
 import run_index
-import status_data
 
 
 @me.stateclass
@@ -26,10 +24,10 @@ class State:
     sort_descending: bool = True
     open_dropdown: str = ""
     selected_main_tab: str = "Status"
+    job_count_label: str = "Show total jobs"
     trends_product_filter: str = ""
     trends_requester_filter: str = ""
     cache_cleared_message: str = ""
-    job_count_label: str = "Show total jobs"
     ai_summary: str = ""
     is_summarizing: bool = False
     ai_score: float = 0.0
@@ -281,8 +279,8 @@ def status_component(results_dir):
     ):
         me.text("Product status", type="headline-5")
         me.box(style=me.Style(height="16px"))
-        # Mesop can replay a click on another worker. Render the label the
-        # browser saw, not the count from that worker's cache, until the click.
+        # Keep the count in the page state until the next explicit recount.
+        # Another worker handling a tab change can have an older listing or none.
         me.button(state.job_count_label, on_click=on_count_jobs_click)
 
         me.box(style=me.Style(height="24px"))
@@ -292,7 +290,6 @@ def status_component(results_dir):
         def on_agent_tab_change(e):
             st = me.state(State)
             st.status_agent_tab = e.value
-            st.job_count_label = _job_count_label(results_dir)
 
         me.button_toggle(
             value=state.status_agent_tab,
@@ -306,171 +303,242 @@ def status_component(results_dir):
         )
         me.box(style=me.Style(height="16px"))
 
-        try:
-            summary_df = status_data.load_status(results_dir, state.status_agent_tab)
-        except FileNotFoundError:
-            logging.warning("Trends cache file not found in %s", results_dir)
+        # Build summary data from precomputed trends cache
+        data = []
+        cache_file = os.path.join(results_dir, "trends_cache.csv")
+        if os.path.exists(cache_file):
+            try:
+                cache_df = pd.read_csv(
+                    cache_file, usecols=lambda c: c != 'ai_summary'
+                )
+                cache_df = precompute_trends.filter_valid_cache_rows(cache_df)
+                for _, row in cache_df.iterrows():
+                    data.append({
+                        'AI Score': row['ai_score'] if 'ai_score' in row else None,
+                        'Product': row['product'],
+                        'Dataset': row['dataset'] if 'dataset' in row and not pd.isna(row['dataset']) else "N/A",
+                        'model_config.generator': row['model_config.generator'] if 'model_config.generator' in row else "unknown",
+                        'Trajectory Matcher': row['trajectory'],
+                        'Goal Completion': row['goal_completion'] if 'goal_completion' in row else None,
+                        'Turn Count': row['turn_count'],
+                        'Executable': row['executable'],
+                        'Token Consumption': row['tokens'],
+                        'End-to-End Latency': row['latency'],
+                        'Run Time': row['run_time']
+                    })
+            except Exception as e:
+                logging.error(f"Error reading trends cache: {e}")
+        else:
+            logging.warning(f"Trends cache file not found at {cache_file}")
             me.text("Trends cache file not found. Please run precompute.")
             return
 
-        # Render table similar to lists tab
-        with me.box(
-            style=me.Style(
-                width="100%",
-                overflow_x="auto",
-                margin=me.Margin(top="16px"),
-            )
-        ):
-            with me.box(
-                style=me.Style(
-                    display="table",
-                    width="100%",
-                    border=me.Border.all(
-                        me.BorderSide(width="1px", color="#e5e7eb", style="solid")
-                    ),
-                    border_radius="8px",
-                    background="#ffffff",
+        # Add requested default products if not present in data
+        default_products = ['spanner', 'bigtable', 'alloydb', 'memorystore', 'dms', 'datastream']
+        products_in_data = [d['Product'] for d in data]
+        for p in default_products:
+            if p not in products_in_data:
+                data.append({
+                    'Product': p,
+                    'Dataset': 'N/A',
+                    'model_config.generator': 'unknown',
+                    'AI Score': None,
+                    'Trajectory Matcher': None,
+                    'Goal Completion': None,
+                    'Turn Count': None,
+                    'Executable': None,
+                    'Token Consumption': None,
+                    'End-to-End Latency': None,
+                    'Run Time': None
+                })
+
+        if data:
+            df = pd.DataFrame(data)
+            # Filter out unknown products
+            df = df[df['Product'].notna() & (df['Product'] != 'unknown')]
+
+            if not df.empty:
+                # Sort by Run Time descending to get the latest
+                df['Run Time'] = pd.to_datetime(
+                    df['Run Time'], format='mixed', errors='coerce'
                 )
-            ):
-                # Header row
+                df = df.sort_values('Run Time', ascending=False, na_position='last')
+
+                # Group by Product and Dataset and take the first (latest)
+                summary_df = df.groupby(["Product", "Dataset", "model_config.generator"], dropna=False).first().reset_index()
+
+                # Filter by agent tab
+                if state.status_agent_tab == "Gemini":
+                    summary_df = summary_df[(summary_df['model_config.generator'] == 'gemini_cli') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A') | summary_df['Product'].isin(default_products)]
+                elif state.status_agent_tab == "Claude":
+                    summary_df = summary_df[(summary_df['model_config.generator'] == 'claude_code') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A')]
+                elif state.status_agent_tab == "Codex":
+                    summary_df = summary_df[(summary_df['model_config.generator'] == 'codex_cli')]
+                elif state.status_agent_tab == "Antigravity":
+                    summary_df = summary_df[(summary_df['model_config.generator'] == 'agy_cli')]
+
+                # Render table similar to lists tab
                 with me.box(
                     style=me.Style(
-                        display="table-row",
-                        background="#f8fafc",
-                        font_weight="bold",
-                        color="#475569",
-                        font_size="12px",
-                        text_transform="uppercase",
-                        letter_spacing="0.05em",
+                        width="100%",
+                        overflow_x="auto",
+                        margin=me.Margin(top="16px"),
                     )
                 ):
-                    headers = [
-                        "Product",
-                        "Dataset",
-                        "AI Score",
-                        "Trajectory Matcher",
-                        "Goal Completion",
-                        "Turn Count",
-                        "Executable",
-                        "Token Consumption",
-                        "End-to-End Latency"
-                    ]
-                    for label in headers:
-                        with me.box(
-                            style=me.Style(
-                                display="table-cell",
-                                padding=me.Padding.symmetric(vertical="12px", horizontal="16px"),
-                                text_align="center",
-                                border=me.Border.all(
-                                    me.BorderSide(width="1px", color="#e2e8f0", style="solid")
-                                ),
-                                background="#f8fafc",
-                            )
-                        ):
-                            me.text(label)
-
-                # Data rows
-                for idx, row in summary_df.iterrows():
-                    is_na = pd.isna(row['Trajectory Matcher'])
-
-                    # Mask scores in Claude tab if not Claude or N/A generator
-                    if state.status_agent_tab == "Claude":
-                        gen = str(row.get('model_config.generator', '')).lower()
-                        if not ('claude' in gen or gen == 'n/a'):
-                            is_na = True
-
                     with me.box(
                         style=me.Style(
-                            display="table-row",
-                            background="#ffffff" if idx % 2 == 0 else "#f9fafb",
+                            display="table",
+                            width="100%",
+                            border=me.Border.all(
+                                me.BorderSide(width="1px", color="#e5e7eb", style="solid")
+                            ),
+                            border_radius="8px",
+                            background="#ffffff",
                         )
                     ):
-                        def render_cell(text, color="#334155", cell_bg=None, on_click=None):
-                            style = me.Style(
-                                display="table-cell",
-                                padding=me.Padding.symmetric(vertical="12px", horizontal="16px"),
-                                text_align="center",
-                                border=me.Border.all(
-                                    me.BorderSide(width="1px", color="#e2e8f0", style="solid")
-                                ),
+                        # Header row
+                        with me.box(
+                            style=me.Style(
+                                display="table-row",
+                                background="#f8fafc",
+                                font_weight="bold",
+                                color="#475569",
+                                font_size="12px",
+                                text_transform="uppercase",
+                                letter_spacing="0.05em",
                             )
-                            if cell_bg:
-                                style.background = cell_bg
-                            with me.box(style=style):
-                                if on_click:
-                                    me.button(
-                                        text,
-                                        on_click=on_click,
-                                        style=me.Style(
-                                            color=color,
-                                            background="transparent",
-                                            border=me.Border.all(me.BorderSide(width="0px")),
-                                            padding=me.Padding.all("0px"),
-                                            margin=me.Margin.all("0px"),
-                                            font_size="inherit",
-                                            font_weight="500",
-                                            cursor="pointer",
-                                        )
+                        ):
+                            headers = [
+                                "Product",
+                                "Dataset",
+                                "AI Score",
+                                "Trajectory Matcher",
+                                "Goal Completion",
+                                "Turn Count",
+                                "Executable",
+                                "Token Consumption",
+                                "End-to-End Latency"
+                            ]
+                            for label in headers:
+                                with me.box(
+                                    style=me.Style(
+                                        display="table-cell",
+                                        padding=me.Padding.symmetric(vertical="12px", horizontal="16px"),
+                                        text_align="center",
+                                        border=me.Border.all(
+                                            me.BorderSide(width="1px", color="#e2e8f0", style="solid")
+                                        ),
+                                        background="#f8fafc",
                                     )
+                                ):
+                                    me.text(label)
+
+                        # Data rows
+                        for idx, row in summary_df.iterrows():
+                            is_na = pd.isna(row['Trajectory Matcher'])
+
+                            # Mask scores in Claude tab if not Claude or N/A generator
+                            if state.status_agent_tab == "Claude":
+                                gen = str(row.get('model_config.generator', '')).lower()
+                                if not ('claude' in gen or gen == 'n/a'):
+                                    is_na = True
+
+                            with me.box(
+                                style=me.Style(
+                                    display="table-row",
+                                    background="#ffffff" if idx % 2 == 0 else "#f9fafb",
+                                )
+                            ):
+                                def render_cell(text, color="#334155", cell_bg=None, on_click=None):
+                                    style = me.Style(
+                                        display="table-cell",
+                                        padding=me.Padding.symmetric(vertical="12px", horizontal="16px"),
+                                        text_align="center",
+                                        border=me.Border.all(
+                                            me.BorderSide(width="1px", color="#e2e8f0", style="solid")
+                                        ),
+                                    )
+                                    if cell_bg:
+                                        style.background = cell_bg
+                                    with me.box(style=style):
+                                        if on_click:
+                                            me.button(
+                                                text,
+                                                on_click=on_click,
+                                                style=me.Style(
+                                                    color=color,
+                                                    background="transparent",
+                                                    border=me.Border.all(me.BorderSide(width="0px")),
+                                                    padding=me.Padding.all("0px"),
+                                                    margin=me.Margin.all("0px"),
+                                                    font_size="inherit",
+                                                    font_weight="500",
+                                                    cursor="pointer",
+                                                )
+                                            )
+                                        else:
+                                            me.text(text, style=me.Style(color=color))
+
+                                product_val = str(row['Product'])
+                                dataset_val = str(row['Dataset'])
+
+                                def make_click_handler(p_val, d_val, g_val):
+                                    def handler(e: me.ClickEvent):
+                                        st = me.state(State)
+                                        st.selected_main_tab = "List"
+                                        st.product_filter = p_val
+                                        st.dataset_filter = d_val
+                                        st.list_agent_tab = st.status_agent_tab
+
+                                    safe_p = str(p_val).replace(" ", "_").replace(".", "_").replace("-", "_")
+                                    safe_d = str(d_val).replace(" ", "_").replace(".", "_").replace("-", "_")
+                                    handler_name = f"click_status_row_{safe_p}_{safe_d}"
+                                    handler.__name__ = handler_name
+                                    globals()[handler_name] = handler
+                                    return handler
+
+                                click_handler = make_click_handler(product_val, dataset_val, row.get('model_config.generator'))
+                                render_cell(product_val, color="#2563eb", on_click=click_handler)
+                                render_cell("N/A" if is_na else dataset_val, color="#2563eb", on_click=None if is_na else click_handler)
+
+                                if is_na or 'AI Score' not in row or pd.isna(row['AI Score']):
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
                                 else:
-                                    me.text(text, style=me.Style(color=color))
+                                    score_str = f"{row['AI Score']:.0f}%"
+                                    render_cell(score_str, get_color_for_pct(score_str))
 
-                        product_val = str(row['Product'])
-                        dataset_val = str(row['Dataset'])
+                                if is_na:
+                                    # Make cells gray for products with no data
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                    render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                else:
+                                    traj_str = f"{row['Trajectory Matcher']:.0f}%"
+                                    render_cell(traj_str, get_color_for_pct(traj_str))
 
-                        def make_click_handler(p_val, d_val, g_val):
-                            def handler(e: me.ClickEvent):
-                                st = me.state(State)
-                                st.selected_main_tab = "List"
-                                st.product_filter = p_val
-                                st.dataset_filter = d_val
-                                st.list_agent_tab = st.status_agent_tab
+                                    if 'Goal Completion' not in row or pd.isna(row['Goal Completion']):
+                                        render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
+                                    else:
+                                        goal_str = f"{row['Goal Completion']:.0f}%"
+                                        render_cell(goal_str, get_color_for_pct(goal_str))
 
-                            safe_p = str(p_val).replace(" ", "_").replace(".", "_").replace("-", "_")
-                            safe_d = str(d_val).replace(" ", "_").replace(".", "_").replace("-", "_")
-                            handler_name = f"click_status_row_{safe_p}_{safe_d}"
-                            handler.__name__ = handler_name
-                            globals()[handler_name] = handler
-                            return handler
+                                    render_cell(f"{row['Turn Count']:.1f}")
 
-                        click_handler = make_click_handler(product_val, dataset_val, row.get('model_config.generator'))
-                        render_cell(product_val, color="#2563eb", on_click=click_handler)
-                        render_cell("N/A" if is_na else dataset_val, color="#2563eb", on_click=None if is_na else click_handler)
+                                    exec_str = f"{row['Executable']:.0f}%"
+                                    render_cell(exec_str, get_color_for_pct(exec_str))
 
-                        if is_na or 'AI Score' not in row or pd.isna(row['AI Score']):
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                        else:
-                            score_str = f"{row['AI Score']:.0f}%"
-                            render_cell(score_str, get_color_for_pct(score_str))
-
-                        if is_na:
-                            # Make cells gray for products with no data
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                            render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                        else:
-                            traj_str = f"{row['Trajectory Matcher']:.0f}%"
-                            render_cell(traj_str, get_color_for_pct(traj_str))
-
-                            if 'Goal Completion' not in row or pd.isna(row['Goal Completion']):
-                                render_cell("N/A", color="#94a3b8", cell_bg="#e2e8f0")
-                            else:
-                                goal_str = f"{row['Goal Completion']:.0f}%"
-                                render_cell(goal_str, get_color_for_pct(goal_str))
-
-                            render_cell(f"{row['Turn Count']:.1f}")
-
-                            exec_str = f"{row['Executable']:.0f}%"
-                            render_cell(exec_str, get_color_for_pct(exec_str))
-
-                            render_cell(f"{row['Token Consumption']:.0f}")
-                            if pd.isna(row['End-to-End Latency']):
-                                render_cell("N/A")
-                            else:
-                                render_cell(f"{row['End-to-End Latency'] / 60000.0:.2f}m")
+                                    render_cell(f"{row['Token Consumption']:.0f}")
+                                    if pd.isna(row['End-to-End Latency']):
+                                        render_cell("N/A")
+                                    else:
+                                        render_cell(f"{row['End-to-End Latency'] / 60000.0:.2f}m")
+            else:
+                me.text("No evaluation data found for known products.")
+        else:
+            me.text("No evaluation data found in results directories.")
 
 
 def list_view_component(directories, results_dir):
@@ -2000,26 +2068,22 @@ def render_app_content():
             # threw away every precomputed row and forced a rebuild of tens
             # of thousands of runs, one Gemini call each, which left the
             # dashboard stale for days. The background precompute loop (under
-            # PrecomputeLease) already picks up new runs. Only drop in-memory
-            # caches here.
+            # PrecomputeLease) already picks up new runs, so only drop the
+            # cached run listing so they show up in the run list immediately.
             # For a deliberate full rebuild, use `make run-recompute-job`.
             try:
                 run_index.invalidate()
-                status_data.invalidate()
-                state.eval_summaries = ""
-                # Mesop replays the page before the click, possibly with a newer
-                # CSV than the browser saw. Send a full page, not a diff against
-                # that replay, or the browser can keep old metrics and timestamps.
-                me.runtime().context().reset_previous_node()
-                if not state.selected_directory and state.selected_main_tab == "Status":
-                    state.job_count_label = _job_count_label(results_dir, refresh=True)
-                logging.info("Run listing and status caches invalidated from the UI.")
+                logging.info("Run listing cache invalidated from the UI.")
                 state.cache_cleared_message = (
-                    "Cleared the viewer caches. Refresh does not run precompute."
+                    "Run list refreshed. Trends pick up new runs on the next "
+                    "background precompute pass."
                 )
             except Exception as ex:
                 logging.error(f"Error refreshing run list: {ex}")
                 state.cache_cleared_message = f"Error refreshing run list: {ex}"
+
+            if not state.selected_directory and state.selected_main_tab == "Status":
+                state.job_count_label = _job_count_label(results_dir, refresh=True)
 
         # Full-width header bar
         with me.box(
@@ -2048,21 +2112,20 @@ def render_app_content():
                 ),
             )
 
+            import time
             cache_file = os.path.join(results_dir, "trends_cache.csv")
-            try:
+            cache_status = "Not Ready"
+            cache_color = "#ef4444"  # Red
+
+            if os.path.exists(cache_file):
                 mtime = os.path.getmtime(cache_file)
-            except OSError:
-                cache_status = "Not Ready"
-                cache_color = "#ef4444"  # Red
-            else:
-                if time.time() - mtime < 600:  # 10 minutes
+                elapsed = time.time() - mtime
+                if elapsed < 600:  # 10 minutes
                     cache_status = "Fresh"
                     cache_color = "#10b981"  # Green
                 else:
                     cache_status = "Stale"
                     cache_color = "#f59e0b"  # Yellow
-                updated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(mtime))
-                cache_status += f" (updated {updated})"
 
             with me.box(
                 style=me.Style(
@@ -2090,8 +2153,8 @@ def render_app_content():
                         "Refresh",
                         on_click=on_clear_cache_click,
                         style=me.Style(
-                            color="#e2e8f0",
-                            font_size="12px",
+                            color="transparent",
+                            font_size="10px",
                             background="transparent",
                             padding=me.Padding.symmetric(vertical="2px", horizontal="4px"),
                             border_radius="3px",
@@ -2390,8 +2453,6 @@ def render_app_content():
                 def on_main_tab_change(e: me.ButtonToggleChangeEvent):
                     st = me.state(State)
                     st.selected_main_tab = e.value
-                    if e.value == "Status":
-                        st.job_count_label = _job_count_label(results_dir)
                     logging.info(f"Main tab changed to: {e.value}")
 
                 with me.box(style=me.Style(margin=me.Margin(bottom="12px"))):
