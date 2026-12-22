@@ -67,7 +67,9 @@ from container.spec import (
     MAX_SHIPPED_RESOURCE_BYTES,
     MODEL_CONFIG_KEYS,
     SESSION_ROOTS,
+    partition_scorers,
 )
+from scorers.score import configured_host_scorers
 from dataset.dataset import (
     MAX_DATASET_FILE_BYTES,
     load_dataset_from_json,
@@ -545,6 +547,115 @@ class _ScriptCallerNotPermittedError(PermissionError):
     """Raised when a caller is not permitted to run setup/teardown scripts."""
 
 
+class _HostScorerNotPermittedError(PermissionError):
+    """Raised when a caller is not permitted to run host-executed scorers."""
+
+
+class _ServerConfigError(Exception):
+    """Raised when server-side configuration is invalid for an RPC."""
+
+
+def _uses_containerized_eval(
+    config,
+    *,
+    streaming_eval: bool = False,
+    caller_policy: Optional[callerauth.CallerPolicy] = None,
+) -> bool:
+    """Returns True when a batch Eval run dispatches cases to worker pods."""
+    if (
+        streaming_eval
+        or not isinstance(config, dict)
+        or config.get("orchestrator") not in ("geminicli", "agent")
+        or not containerization_requested(config)
+    ):
+        return False
+    try:
+        return is_containerization_allowed()
+    except ValueError as e:
+        if caller_policy is not None:
+            pod_scorers, _ = partition_scorers(config.get("scorers"))
+            if configured_host_scorers({"scorers": pod_scorers}):
+                logging.error(
+                    "EvalConfig: invalid %s configuration: %s",
+                    CONTAINERIZATION_ENABLED_ENV,
+                    e,
+                )
+                raise _ServerConfigError(str(e)) from e
+        return False
+
+
+def _check_host_scorers(
+    rpc_name: str,
+    config,
+    caller_policy: Optional[callerauth.CallerPolicy],
+    caller: Optional[str],
+    *,
+    containerized: bool = False,
+) -> None:
+    """Checks that `caller` may run host-executed scorers requested by `config`."""
+    if caller_policy is None or not isinstance(config, dict):
+        return
+    if containerized:
+        _, server_scorers = partition_scorers(config.get("scorers"))
+        host_scorers = configured_host_scorers({"scorers": server_scorers})
+    else:
+        host_scorers = configured_host_scorers(config)
+    if not host_scorers:
+        return
+
+    if all(
+        caller_policy.permits_host_scorer(caller, s) for s in host_scorers
+    ):
+        return
+
+    disallowed_scorers = [
+        s for s in host_scorers
+        if s not in caller_policy.allowed_host_scorers
+    ]
+    caller_ok = (
+        caller_policy.permits(caller)
+        and caller in caller_policy.host_scorer_allowed_callers
+    )
+
+    reasons = []
+    if disallowed_scorers:
+        reasons.append(
+            f"scorer(s) {', '.join(disallowed_scorers)} not in "
+            f"{callerauth.ALLOWED_HOST_SCORERS_SETTING}"
+        )
+    if not caller_ok:
+        missing_setting = (
+            callerauth.ALLOWED_CALLERS_SETTING
+            if caller is not None
+            and caller in caller_policy.host_scorer_allowed_callers
+            else callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING
+        )
+        reasons.append(f"caller {caller!r} not in {missing_setting}")
+    reason_text = " and ".join(reasons)
+    denied_scorers = disallowed_scorers if caller_ok else host_scorers
+    requested = ", ".join(denied_scorers)
+
+    if caller_policy.enforce:
+        logging.warning(
+            "Rejecting %s: host-executed scorer(s) %s denied (%s).",
+            rpc_name,
+            requested,
+            reason_text,
+        )
+        raise _HostScorerNotPermittedError(
+            "The server does not permit host-executed scorer(s) "
+            f"{requested} for this caller."
+        )
+    logging.warning(
+        "%s: host-executed scorer(s) %s denied (%s). %s=%s rejects this RPC.",
+        rpc_name,
+        requested,
+        reason_text,
+        callerauth.CALLER_CHECK_SETTING,
+        callerauth.ENFORCE,
+    )
+
+
 def _configured_scripts(config) -> list[tuple[str, object]]:
     """Returns (key, value) for each configured setup/teardown script."""
     if not isinstance(config, dict):
@@ -759,6 +870,23 @@ def _apply_eval_config(
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
     _check_script_caller("EvalConfig", experiment_config, caller_policy, caller)
+    existing_session = SESSIONMANAGER.get_session(session_id)
+    streaming_eval = (
+        bool(existing_session.get("streaming_eval", False))
+        if existing_session
+        else False
+    )
+    _check_host_scorers(
+        "EvalConfig",
+        experiment_config,
+        caller_policy,
+        caller,
+        containerized=_uses_containerized_eval(
+            experiment_config,
+            streaming_eval=streaming_eval,
+            caller_policy=caller_policy,
+        ),
+    )
     try:
         session_dir = _resolve_rpc_session_dir(session_id)
     except ValueError as e:
@@ -1110,8 +1238,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 self.caller_policy,
                 caller,
             )
-        except _ScriptCallerNotPermittedError as e:
+        except (_ScriptCallerNotPermittedError, _HostScorerNotPermittedError) as e:
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(e))
+        except _ServerConfigError as e:
+            await context.abort(grpc.StatusCode.INTERNAL, str(e))
         except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         finally:
@@ -1217,14 +1347,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else None
             )
             _check_script_caller("Eval", config, self.caller_policy, caller)
-            try:
-                resolved_scripts = _validate_script_paths(config, session_dir)
-            except ValueError as e:
-                logging.warning(f"Eval rejected script path: {e}")
-                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-                context.set_details(str(e))
-                return eval_response_pb2.EvalResponse(session_id=session_id)
-
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
             wants_container = (
@@ -1248,6 +1370,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
             else:
                 containerized = False
+            _check_host_scorers(
+                "Eval",
+                config,
+                self.caller_policy,
+                caller,
+                containerized=containerized,
+            )
+            try:
+                resolved_scripts = _validate_script_paths(config, session_dir)
+            except ValueError as e:
+                logging.warning(f"Eval rejected script path: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
             if containerized:
                 try:
                     max_slot_wait_from_env()
@@ -1388,7 +1524,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 f"before it finished.")
             raise
 
-        except _ScriptCallerNotPermittedError as e:
+        except (_ScriptCallerNotPermittedError, _HostScorerNotPermittedError) as e:
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
@@ -1571,6 +1707,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         if config is None:
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
             context.set_details("Session not configured")
+            return
+
+        caller = (
+            callerauth.alts_identity(context.auth_context())
+            if self.caller_policy is not None
+            else None
+        )
+        try:
+            _check_host_scorers("Interact", config, self.caller_policy, caller)
+        except _HostScorerNotPermittedError as e:
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
             return
 
         is_bidirectional = session.get(
@@ -1880,6 +2028,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         if config is None:
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
             context.set_details("Session not configured")
+            return
+
+        caller = (
+            callerauth.alts_identity(context.auth_context())
+            if self.caller_policy is not None
+            else None
+        )
+        try:
+            _check_host_scorers(
+                "AgentInteract", config, self.caller_policy, caller
+            )
+        except _HostScorerNotPermittedError as e:
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
             return
 
         is_bidirectional = (

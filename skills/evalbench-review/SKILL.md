@@ -260,8 +260,9 @@ so `evalbench.yaml` must keep `replicas: 1` + `strategy: type: Recreate` and
 API `POD_NAME`/`POD_UID`/`POD_NAMESPACE`, `EVALBENCH_WORKER_POOLS`,
 `EVALBENCH_CUSTOM_CLASS_MODULES`, `EVALBENCH_MAX_SLOT_WAIT_SECONDS`, and the
 `EVALBENCH_CONTAINERIZATION_ENABLED` kill switch contract for per-case Jobs;
-keep `.ci/release.cloudbuild.yaml` helpers, state, and `HOME` isolated in the
-`/release` volume away from the smoke gate (#737); keep Docker (`--net=host`)
+keep the candidate smoke gate in its own child build
+(`.ci/smoke_gate.cloudbuild.yaml` under `evalbench-smoke`, #827) and keep
+`.ci/release.cloudbuild.yaml` helpers, state, and `HOME` in `/release` (#737); keep Docker (`--net=host`)
 vs. Podman (IPv6 disabled) differences in mind; and remember `/tmp_sessions`
 does not exist on Cloud Run (while `/tmp_session_files` needs read-write GCS
 access for precompute). For full ALTS, Google Managed MCP, GKE, Docker, and

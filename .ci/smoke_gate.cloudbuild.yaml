@@ -1,0 +1,133 @@
+# Isolated smoke gate for the weekly eval_server release pipeline.
+#
+# Submitted by .ci/release.cloudbuild.yaml with --no-source under the
+# evalbench-smoke service account so the candidate image cannot access release
+# credentials, the parent /workspace, or the /release volume. On failure, this
+# build exits non-zero without RELEASE_RESULT. The parent step prints
+# RELEASE_RESULT with a link to this build log so alert_policy.yaml fires.
+#
+# Serves the pinned candidate image digest over gRPC and runs three checks:
+#   1. The smoke eval: the server generates SQL with a model. eval_client
+#      exits 0 for any completed run, so the verifier grades the CSVs.
+#   2. client_sql_smoke.py: the client-generated SQL path, with fixed scores.
+#   3. The log scan: any ERROR, CRITICAL, or traceback in the server log
+#      fails the gate.
+#
+# Use $$ for shell variables and $$(...). Cloud Build expands a single $.
+
+steps:
+
+  - id: smoke-gate
+    name: 'us-central1-docker.pkg.dev/${_DEPLOY_PROJECT}/evalbench/eval_server@${_IMAGE_DIGEST}'
+    dir: '/evalbench'
+    timeout: '1200s'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -uo pipefail
+        # Reuse log_problems from the image copy (this build runs with --no-source).
+        . /evalbench/.ci/release/lib.sh || {
+          echo "SMOKE_GATE_FAILED: Could not source /evalbench/.ci/release/lib.sh."
+          exit 1
+        }
+        CONFIG=.ci/release/release_smoke_config.yaml
+        # CsvReporter forces this directory on the gRPC path.
+        RESULTS=/tmp_session_files/results
+        SERVER_LOG=/tmp/server.log
+
+        # Add both module roots so eval_client and proto imports resolve.
+        export PYTHONPATH=/evalbench/evalbench:/evalbench/evalbench/evalproto
+
+        fail() {
+          echo "SMOKE_GATE_FAILED: $$1"
+          exit 1
+        }
+
+        echo "===== start eval_server ====="
+        python evalbench/eval_server.py --localhost > "$$SERVER_LOG" 2>&1 &
+        SERVER_PID=$$!
+        trap 'kill $$SERVER_PID 2>/dev/null || true' EXIT
+
+        dump_log() {
+          echo "----- eval_server log, last 60 lines -----"
+          tail -60 "$$SERVER_LOG"
+        }
+
+        if ! python .ci/release/wait_for_grpc.py --timeout 300 --insecure; then
+          dump_log
+          fail "The eval server did not answer Ping within 300 s."
+        fi
+
+        # The final scan starts at the passing attempt, so check startup here.
+        PROBLEMS=$$(log_problems < "$$SERVER_LOG")
+        if [[ -n "$$PROBLEMS" ]]; then
+          echo "$$PROBLEMS"
+          dump_log
+          fail "The eval server logged errors or exceptions at startup."
+        fi
+
+        # Retry once if the client crashes or the verifier exits 2 (model).
+        for ATTEMPT in 1 2; do
+          echo "===== smoke eval, attempt $$ATTEMPT ====="
+          LOG_OFFSET=$$(stat -c %s "$$SERVER_LOG")
+          STARTED=$$(date +%s)
+          CLIENT_RC=0
+          VERIFY_RC=0
+          EVALBENCH_HOST=localhost PORT=50051 EVALBENCH_INSECURE=true \
+            python evalbench/client/eval_client.py \
+              --endpoint=local --experiment="$$CONFIG" || CLIENT_RC=$$?
+          if [[ $$CLIENT_RC -ne 0 ]]; then
+            echo "eval_client exited with code $$CLIENT_RC."
+          else
+            python .ci/release/verify_release_smoke.py --config "$$CONFIG" \
+              --results-dir "$$RESULTS" --since "$$STARTED" || VERIFY_RC=$$?
+            if [[ $$VERIFY_RC -eq 0 ]]; then
+              break
+            fi
+          fi
+          if [[ $$ATTEMPT -eq 1 ]] && [[ $$CLIENT_RC -ne 0 || $$VERIFY_RC -eq 2 ]]; then
+            echo "The failure can come from the model. Retrying once."
+            continue
+          fi
+          dump_log
+          fail "The smoke eval failed on attempt $$ATTEMPT. The build log has the verifier output."
+        done
+
+        # Scores are fixed, so there is no retry.
+        echo "===== client SQL smoke ====="
+        if ! EVALBENCH_INSECURE=true python .ci/release/client_sql_smoke.py \
+            --results-dir "$$RESULTS"; then
+          dump_log
+          fail "The client SQL smoke failed. The build log lists the problems."
+        fi
+
+        # Skip a failed model attempt. Handled exceptions still fail the gate.
+        PROBLEMS=$$(tail -c +$$((LOG_OFFSET + 1)) "$$SERVER_LOG" | log_problems)
+        if [[ -n "$$PROBLEMS" ]]; then
+          echo "$$PROBLEMS"
+          fail "The eval server logged errors or exceptions during the smoke evals."
+        fi
+
+        echo "===== smoke gate passed ====="
+    env:
+      - 'EVAL_GCP_PROJECT_ID=$PROJECT_ID'
+      - 'EVAL_GCP_PROJECT_REGION=${_EVAL_REGION}'
+      - 'GOOGLE_CLOUD_PROJECT=$PROJECT_ID'
+      - 'UV_CACHE_DIR=/tmp/uv-cache'
+
+substitutions:
+  # Passed by .ci/release.cloudbuild.yaml, so this public file has no project
+  # names. _IMAGE_DIGEST must be a sha256:... digest.
+  _DEPLOY_PROJECT: ''
+  _IMAGE_DIGEST: ''
+  _EVAL_REGION: 'global'
+
+# Step timeout (1200 s) plus buffer for image pull and startup.
+timeout: '1320s'
+# Expire orphaned child builds that stay queued after a parent cancellation.
+queueTtl: '300s'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: 'E2_HIGHCPU_8'
