@@ -235,6 +235,28 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
         self.assertIn("keep this middle text", redacted_two)
         self.assertEqual(redacted_two.count(REDACTED_PRIVATE_KEY), 2)
 
+        # JSON-escaped slashes (\/) inside malformed/truncated JSON must be
+        # redacted across both complete and truncated raw PEM blocks.
+        escaped_pem = (
+            pem.strip()
+            .replace("/", r"\/")
+            .replace("\n", r"\n")
+            .replace(body_line[:8], body_line[:4] + r"\/" + body_line[4:8], 1)
+        )
+        self.assertEqual(
+            redact_text('{"log": "' + escaped_pem + '"'),
+            f'{{"log": "{REDACTED_PRIVATE_KEY}"',
+        )
+        truncated_escaped = (
+            '{"log": "-----BEGIN PRIVATE KEY-----\\n'
+            'MIIEvQIBADAN\\/gkoqhkiG9w0\\n'
+            'ab\\/cd'
+        )
+        self.assertEqual(
+            redact_text(truncated_escaped),
+            f'{{"log": "{REDACTED_PRIVATE_KEY}',
+        )
+
     def test_redacts_headerless_asn1_private_key_prefixes(self):
         samples = {
             "rsa_2048_pkcs8_full": "".join(
@@ -622,6 +644,30 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
         for sample in adversarial:
             redact_text(sample)
         self.assertLess(time.monotonic() - start, 2.0)
+
+        # Large wrapped base64/hex payloads with a trailing marker and a
+        # multi-megabyte prefix must expand in linear time (not O(n^2)).
+        b64_marker = base64.b64encode(
+            b"-----BEGIN PRIVATE KEY-----" + b"X" * 21
+        ).decode("ascii")
+        hex_marker = (b"-----BEGIN PRIVATE KEY" + b"X" * 8).hex()
+        wrapped_b64 = "\n".join(["A" * 64] * 10_000 + [b64_marker])
+        wrapped_hex = "\n".join(["aa" * 30] * 10_000 + [hex_marker])
+        wrapped_crlf_b64 = "\r\n".join(["B" * 64] * 2_500 + [b64_marker])
+        wrapped_escaped_hex = r"\n".join(["bb" * 30] * 2_500 + [hex_marker])
+        big_prefix = "x" * (1024 * 1024) + "\n"
+        prefixed_b64 = big_prefix + "A" * 64 + "\n" + b64_marker
+        start = time.monotonic()
+        self.assertEqual(redact_text(wrapped_b64), REDACTED_PRIVATE_KEY)
+        self.assertEqual(redact_text(wrapped_hex), REDACTED_PRIVATE_KEY)
+        self.assertEqual(redact_text(wrapped_crlf_b64), REDACTED_PRIVATE_KEY)
+        self.assertEqual(
+            redact_text(wrapped_escaped_hex), REDACTED_PRIVATE_KEY
+        )
+        self.assertEqual(
+            redact_text(prefixed_b64), big_prefix + REDACTED_PRIVATE_KEY
+        )
+        self.assertLess(time.monotonic() - start, 3.0)
 
         # Deeply nested JSON arrays must fall back cleanly instead of raising
         # RecursionError.

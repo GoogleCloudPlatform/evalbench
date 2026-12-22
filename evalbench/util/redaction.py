@@ -33,9 +33,10 @@ _PEM_END = (
     r"(?:[ \t]+BLOCK)?-----"
 )
 _PEM_ARMOR_HEADER = r"(?:[A-Za-z0-9-]+:[^\r\n\"'\\]*" + _LINE_BREAK + r")"
-_PEM_B64_LINE = r"[ \t]*[A-Za-z0-9+/=]{16,}"
+_PEM_B64_CHAR = r"(?:[A-Za-z0-9+/=]|\\/)"
+_PEM_B64_LINE = r"[ \t]*" + _PEM_B64_CHAR + r"{16,}"
 _PEM_TAIL_LINE = (
-    r"[ \t]*[A-Za-z0-9+/=]{4,}"
+    r"[ \t]*" + _PEM_B64_CHAR + r"{4,}"
     r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])]|\.\.\.))"
 )
 _PEM_BODY_LINES = (
@@ -51,7 +52,7 @@ _PEM_BODY_LINES = (
 _PEM_COMPLETE_RE = re.compile(
     _PEM_BEGIN
     + r"(?:" + _LINE_BREAK + _PEM_ARMOR_HEADER + r"+)?"
-    + r"(?:[A-Za-z0-9+/= \t\r\n]|\\+[rn])*"
+    + r"(?:[A-Za-z0-9+/= \t\r\n]|\\+[rn]|\\/)*"
     + _PEM_END
 )
 _PEM_TRUNCATED_RE = re.compile(
@@ -174,7 +175,6 @@ _TOKEN_RE = re.compile(
 )
 
 _NEXT_LINE_BREAK_RE = re.compile(r"\r?\n|\\+[rn]")
-_PREV_LINE_BREAK_RE = re.compile(r"(?:\r?\n|\\+[rn])\Z")
 
 _B64_DATA_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-"
@@ -259,6 +259,21 @@ def _normalized_len(chunk: str, allow_escaped_slash: bool) -> int:
     return len(chunk.replace(r"\/", "/")) if allow_escaped_slash else len(chunk)
 
 
+def _prev_line_break_start(text: str, pos: int) -> int | None:
+    """Returns start index of a line break ending at `pos`, or None."""
+    if pos <= 0:
+        return None
+    ch = text[pos - 1]
+    if ch == "\n":
+        return pos - 2 if pos >= 2 and text[pos - 2] == "\r" else pos - 1
+    if ch in ("r", "n") and pos >= 2 and text[pos - 2] == "\\":
+        idx = pos - 2
+        while idx > 0 and text[idx - 1] == "\\":
+            idx -= 1
+        return idx
+    return None
+
+
 def _is_full_wrapped_line(length: int, quantum: int) -> bool:
     return _MIN_WRAP_WIDTH <= length <= _MAX_WRAP_WIDTH and length % quantum == 0
 
@@ -283,10 +298,9 @@ def _expand_wrapped_span(
     # Extend backward across full-width wrapped lines (no '=' padding allowed
     # on preceding lines).
     while start > 0:
-        lb = _PREV_LINE_BREAK_RE.search(text, 0, start)
-        if lb is None:
+        line_end = _prev_line_break_start(text, start)
+        if line_end is None:
             break
-        line_end = lb.start()
         line_start = _scan_left(text, line_end, chars, allow_escaped_slash)
         chunk_len = _normalized_len(
             text[line_start:line_end], allow_escaped_slash
@@ -295,7 +309,7 @@ def _expand_wrapped_span(
             break
         if (
             line_start > 0
-            and _PREV_LINE_BREAK_RE.search(text, 0, line_start) is None
+            and _prev_line_break_start(text, line_start) is None
         ):
             # Absorb the first wrapped line when preceded by a clean delimiter
             # such as KEY_B64= or a JSON quote, then stop.
