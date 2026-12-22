@@ -1330,5 +1330,131 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(raised.exception.code(), expected_code)
 
 
+class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
+    """Sibling evaluators re-raise MCP policy/config errors from worker futures."""
+
+    def test_cortado_evaluator_reraises_mcp_errors(self):
+        import datetime
+        from types import SimpleNamespace
+        from evaluator.cortadoevaluator import CortadoEvaluator
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                ev = CortadoEvaluator.__new__(CortadoEvaluator)
+                ev.config = {"scorers": {}}
+                ev.agent_runners = 1
+                item = SimpleNamespace(
+                    payload=json.dumps({"scenarios": [{"id": "s1"}]}),
+                    agent_results=[],
+                    scoring_results=[],
+                )
+                with (
+                    patch("evaluator.cortadoevaluator.SimulatedUser"),
+                    patch.object(
+                        ev, "process_scenario", side_effect=exc_cls("blocked")
+                    ),
+                ):
+                    with self.assertRaises(exc_cls):
+                        ev.evaluate(
+                            [item], "job1", datetime.datetime.now()
+                        )
+
+    def test_dea_evaluator_reraises_mcp_errors(self):
+        import datetime
+        from types import SimpleNamespace
+        from evaluator.dataengineeringagentevaluator import (
+            DataEngineeringAgentEvaluator,
+        )
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                ev = DataEngineeringAgentEvaluator.__new__(
+                    DataEngineeringAgentEvaluator
+                )
+                ev.config = {
+                    "dataform_repository": "repo",
+                    "dataform_workspace": "ws",
+                    "gcp_project_id": "proj",
+                    "gcp_region": "us-central1",
+                    "scorers": {},
+                }
+                ev.agent_runners = 1
+                item = SimpleNamespace(
+                    payload=json.dumps({"scenarios": [{"id": "s1"}]}),
+                    agent_results=[],
+                    scoring_results=[],
+                )
+                with (
+                    patch(
+                        "evaluator.dataengineeringagentevaluator.SimulatedUser"
+                    ),
+                    patch.object(
+                        ev, "process_scenario", side_effect=exc_cls("blocked")
+                    ),
+                    patch.object(ev, "_archive_workspace_to_gcs"),
+                ):
+                    with self.assertRaises(exc_cls):
+                        ev.evaluate(
+                            [item], "job1", datetime.datetime.now()
+                        )
+
+    def test_oneshot_evaluator_reraises_mcp_errors_from_scoring(self):
+        import datetime
+        from queue import Queue
+        from evaluator.evaluator import Evaluator
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                ev = Evaluator({"runners": {"scoring_runners": 1}})
+                prompt_gen = MagicMock()
+                model_gen = MagicMock()
+                eval_input = MagicMock()
+                eval_input.copy.return_value = {
+                    "id": 1,
+                    "prompt_id": "p1",
+                    "nl_prompt": "select 1",
+                    "query_type": "dql",
+                    "dialect": "sqlite",
+                    "database": "db",
+                    "golden_sql": ["SELECT 1"],
+                    "eval_query": [],
+                    "setup_sql": [],
+                    "cleanup_sql": [],
+                    "tags": [],
+                }
+                with (
+                    patch("evaluator.evaluator.EvalOutput", side_effect=lambda x: dict(x.copy())),
+                    patch("evaluator.evaluator.promptgenwork.SQLPromptGenWork"),
+                    patch("evaluator.evaluator.sqlgenwork.SQLGenWork"),
+                    patch("evaluator.evaluator.sqlexecwork.SQLExecWork"),
+                    patch(
+                        "evaluator.evaluator.scorework.ScorerWork"
+                    ) as mock_score_work,
+                    patch(
+                        "evaluator.evaluator.record_successful_prompt_gen"
+                    ),
+                    patch("evaluator.evaluator.record_successful_sql_gen"),
+                    patch("evaluator.evaluator.record_successful_sql_exec"),
+                    patch("evaluator.evaluator.record_successful_scoring"),
+                ):
+                    mock_score_work.return_value.run.side_effect = exc_cls(
+                        "blocked"
+                    )
+                    db_queue = Queue()
+                    db_queue.put(MagicMock())
+                    with self.assertRaises(exc_cls):
+                        ev.evaluate(
+                            dataset=[eval_input],
+                            db_queue=db_queue,
+                            prompt_generator=prompt_gen,
+                            model_generator=model_gen,
+                            job_id="job1",
+                            run_time=datetime.datetime.now(),
+                            progress_reporting={},
+                            global_models={},
+                            close_connections=False,
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

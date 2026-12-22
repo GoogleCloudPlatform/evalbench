@@ -15,6 +15,10 @@ from evaluator.progress_reporter import (
     record_successful_sql_exec,
     record_successful_sql_gen,
 )
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from mp import mprunner
 from util import truncateExecutionOutputs
 from work import multi_trial_scorework
@@ -265,6 +269,11 @@ class Evaluator:
                 else:
                     try:
                         future.result()
+                    except (
+                        McpToolsNotPermittedError,
+                        McpToolsInvalidConfigError,
+                    ):
+                        raise
                     except Exception as e:
 
                         logging.error(f"Scoring future error: {e}")
@@ -313,6 +322,11 @@ class Evaluator:
                     else:
                         try:
                             future.result()
+                        except (
+                            McpToolsNotPermittedError,
+                            McpToolsInvalidConfigError,
+                        ):
+                            raise
                         except Exception as e:
                             logging.error(f"Multi-trial scoring future error: {e}")
 
