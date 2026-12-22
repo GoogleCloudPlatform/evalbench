@@ -1,7 +1,7 @@
 
 from .db import DB
 from .postgres import PGDB
-from .util import SecretNotPermittedError
+from util.secretauth import SecretNotPermittedError
 import sqlalchemy
 import pg8000
 from sqlalchemy.pool import NullPool

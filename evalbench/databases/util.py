@@ -11,20 +11,10 @@ from dataclasses import dataclass, field
 from util.gcp import validate_gcp_location, validate_gcp_project_id
 from util.safe_pickle import safe_pickle_loads
 from util.secretauth import (
-    ALLOWED_DB_SECRETS_SETTING,
-    ALLOWED_MODEL_SECRETS_SETTING,
-    ENFORCE,
-    LOG,
     PURPOSE_DB,
     PURPOSE_MODEL,
-    SECRET_CHECK_SETTING,
-    SecretNotPermittedError,
-    SecretPolicy,
     check_secret_access,
-    is_secret_access_restricted,
     is_valid_secret_manager_path,
-    parse_secret_manager_path,
-    restrict_secret_access,
 )
 
 # Cloud SQL instance IDs start with a lowercase letter and use lowercase

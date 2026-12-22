@@ -3,10 +3,10 @@ import logging
 from typing import Any, Optional, Tuple, List
 from threading import Semaphore
 from util.config import generate_key
+from util.secretauth import SecretNotPermittedError
 from .util import (
     Column,
     DatabaseSchema,
-    SecretNotPermittedError,
     Table,
     get_cache_client,
     get_db_secret,
