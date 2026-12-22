@@ -48,6 +48,22 @@ class StatusDataTest(unittest.TestCase):
         self.assertEqual(60, tools.iloc[0]["Goal Completion"])
         self.assertEqual(90, tools.iloc[0]["AI Score"])
 
+    def test_pending_ai_does_not_inherit_an_older_score(self):
+        self._write(
+            {"ai_score": 84, "goal_completion": 60},
+            {"run_time": "2026-01-02", "ai_attempts": 0},
+            {"dataset": "scored", "ai_attempts": 1, "ai_score": 0},
+            {"dataset": "legacy", "ai_score": 77, "ai_attempts": 1},
+            {"dataset": "legacy", "run_time": "2026-01-02"},
+        )
+
+        rows = status_data.load_status(self.results).set_index("Dataset")
+
+        self.assertTrue(pd.isna(rows.loc["ds", "AI Score"]))
+        self.assertEqual(60, rows.loc["ds", "Goal Completion"])
+        self.assertEqual(0, rows.loc["scored", "AI Score"])
+        self.assertEqual(77, rows.loc["legacy", "AI Score"])
+
     def test_legacy_columns_and_default_products(self):
         self.path.write_text(
             "product,run_time,trajectory,turn_count,executable,tokens,latency\n"

@@ -42,7 +42,10 @@ def _summarize(runs):
             runs[name] = default
 
     known = runs["product"].notna() & (runs["product"] != "unknown")
-    runs = runs.loc[known, list(_COLUMNS)]
+    columns = list(_COLUMNS)
+    if "ai_attempts" in runs:
+        columns.append("ai_attempts")
+    runs = runs.loc[known, columns]
     runs["dataset"] = runs["dataset"].fillna("N/A")
 
     products = set(runs["product"])
@@ -57,7 +60,15 @@ def _summarize(runs):
     # the latest run did not report all of them.
     runs["run_time"] = pd.to_datetime(runs["run_time"], format="mixed", errors="coerce")
     runs = runs.sort_values("run_time", ascending=False)
-    latest = runs.groupby(["product", "dataset", _GENERATOR], dropna=False).first()
+    grouped = runs.groupby(["product", "dataset", _GENERATOR], dropna=False)
+    latest = grouped.first()
+    if "ai_attempts" in runs:
+        # Runs with an attempt count can publish metrics before the AI score.
+        # A blank on the newest such run is pending, not the previous score.
+        newest = grouped[["ai_attempts", "ai_score"]].first(skipna=False)
+        pending = newest["ai_attempts"].notna() & newest["ai_score"].isna()
+        latest.loc[pending, "ai_score"] = None
+        del latest["ai_attempts"]
     return latest.reset_index().rename(columns=_COLUMNS)
 
 
@@ -66,7 +77,9 @@ def _read_summary(path, _version):
     # A Refresh during a slow read must invalidate that read too.
     started_at = time.time()
     runs = pd.read_csv(
-        path, usecols=lambda c: c == "job_id" or c in _COLUMNS, dtype={"job_id": str}
+        path,
+        usecols=lambda c: c in ("job_id", "ai_attempts") or c in _COLUMNS,
+        dtype={"job_id": str},
     )
     return started_at, _summarize(precompute_trends.filter_valid_cache_rows(runs))
 
