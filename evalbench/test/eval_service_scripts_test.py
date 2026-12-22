@@ -14,7 +14,7 @@ import eval_service
 from evalproto import eval_config_pb2
 from util.context import rpc_id_var
 
-_SESSION_ID = "session1"
+_SESSION_ID = "eval_script_session_0123456789ab"
 
 
 async def _no_requests():
@@ -38,7 +38,10 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
         patchers = [
             patch.object(eval_service, "SESSION_RESOURCES_PATH", self.dir),
             patch.object(
-                eval_service.SESSIONMANAGER, "get_session", return_value={}),
+                eval_service.SESSIONMANAGER,
+                "acquire_execution_lock",
+                return_value={},
+            ),
             patch.object(
                 eval_service, "load_session_configs",
                 return_value=(self.config, [], {}, {})),

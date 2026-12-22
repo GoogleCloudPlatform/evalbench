@@ -1181,6 +1181,10 @@ def _extract_json_object_from_text(text: str) -> Optional[dict[str, Any]]:
     return None
 
 
+class EmptyReviewError(RuntimeError):
+    """The agent returned neither structured output nor review text."""
+
+
 def parse_review_output(
     structured: Any,
     fallback_text: str = "",
@@ -1188,6 +1192,10 @@ def parse_review_output(
     """Validates ReviewOutput from structured_output() or fallback text."""
     if isinstance(structured, ReviewOutput):
         return structured
+
+    if structured is None or (isinstance(structured, str) and not structured.strip()):
+        if not fallback_text.strip():
+            raise EmptyReviewError("Empty response from Antigravity review agent")
 
     errors: list[str] = []
     if structured is not None:
@@ -1205,7 +1213,7 @@ def parse_review_output(
         except ValidationError as exc:
             errors.append(f"fallback JSON validation failed: {exc}")
 
-    detail = "; ".join(errors) if errors else "empty response from agent"
+    detail = "; ".join(errors) if errors else "no JSON object in agent text"
     raise RuntimeError(
         f"Failed to parse structured ReviewOutput from Antigravity agent: "
         f"{detail}"
@@ -1530,6 +1538,8 @@ async def run_review_agent(
     """Runs the Antigravity agent in an isolated temp dir and parses output."""
     from google.antigravity import Agent
 
+    started = time.monotonic()
+
     with tempfile.TemporaryDirectory(prefix="agy-pr-review-") as tmpdir:
         app_data_dir = os.path.join(tmpdir, "app_data")
         save_dir = os.path.join(tmpdir, "save")
@@ -1544,8 +1554,10 @@ async def run_review_agent(
             auth_kwargs=auth_kwargs,
         )
         async with Agent(config) as agent:
+            LOGGER.info("Agent ready in %.1fs", time.monotonic() - started)
             response = await agent.chat(prompt)
             structured = await response.structured_output()
+            LOGGER.info("Structured output read at %.1fs", time.monotonic() - started)
             # response.text() replays the already-buffered stream in memory.
             text = await response.text()
             return parse_review_output(structured, fallback_text=text)
@@ -1614,12 +1626,24 @@ async def run_from_env() -> int:
         len(pr_files),
         reviewable_size.total,
     )
-    review = await run_review_agent(
-        repo_root=repo_root,
-        prompt=prompt,
-        tools=tools,
-        auth_kwargs=auth_kwargs,
-    )
+    # Retry only the read-only phase, with a fresh session and the same diff.
+    for attempt in (1, 2):
+        started = time.monotonic()
+        LOGGER.info("Starting review attempt %d", attempt)
+        try:
+            review = await run_review_agent(
+                repo_root=repo_root,
+                prompt=prompt,
+                tools=tools,
+                auth_kwargs=auth_kwargs,
+            )
+            break
+        except EmptyReviewError:
+            if attempt == 2:
+                raise
+            LOGGER.warning("Empty review response. Retrying once.")
+        finally:
+            LOGGER.info("Review attempt %d took %.1fs", attempt, time.monotonic() - started)
 
     prepared = prepare_review_comments(review.inline_comments, diff_index)
     submission = submit_review(

@@ -6,6 +6,8 @@ import sys
 import pytest
 
 from util import class_loader
+from util import context
+from util import netguard
 
 _DEA_MODULE = "generators.models.gcp_data_engineering_agent"
 
@@ -19,6 +21,18 @@ def _restore_custom_class_limit():
     restricted = class_loader._restricted
     yield
     class_loader._restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_mcp_tools_restriction():
+    """Resets the McpToolsGenerator server restriction after each test.
+
+    eval_server, EvalServicer, and the container case runner turn this
+    restriction on for the process.
+    """
+    restricted = netguard._mcp_tools_restricted
+    yield
+    netguard._mcp_tools_restricted = restricted
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +54,21 @@ def _restore_dea_local_env_restriction():
     if mod is not None:
         mod._local_env_restricted = restricted
         mod._local_env_allowed_by_flag = allowed_by_flag
+
+
+@pytest.fixture(autouse=True)
+def _restore_server_session_confinement():
+    """Resets server session confinement state after each test.
+
+    EvalServicer and eval_server enable confinement for the process.
+    """
+    enabled = context._server_session_confinement_enabled
+    prev_session_dir = context.confined_session_dir_var.get()
+    try:
+        yield
+    finally:
+        context.confined_session_dir_var.set(prev_session_dir)
+        context._server_session_confinement_enabled = enabled
 
 
 @pytest.fixture(autouse=True)

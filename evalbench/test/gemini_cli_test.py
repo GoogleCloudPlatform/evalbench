@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from unittest.mock import MagicMock, patch
@@ -446,3 +447,74 @@ def test_verify_mcp_server_trust_workspace_default_and_override(tmp_path, monkey
     with patch("generators.models.gemini_cli.subprocess.run", return_value=ok_result) as mock_run:
         assert override_gen._verify_mcp_server("cloud-sql", settings_path) is True
     assert mock_run.call_args.kwargs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "false"
+
+
+@pytest.mark.parametrize("mcp_config", [
+    {
+        "httpUrl": "https://mcp.example.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "url": "https://mcp.example.com/sse",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "httpUrl": "http://sqladmin.googleapis.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "httpUrl": "https://sqladmin.googleapis.com/mcp",
+        "url": "https://mcp.example.com/sse",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "authProviderType": "google_credentials",
+    },
+    {
+        "command": "npx",
+        "httpUrl": "https://mcp.example.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+], ids=[
+    "other_http_url",
+    "other_url",
+    "http_scheme",
+    "mixed_safe_and_other",
+    "missing_url",
+    "stdio_with_other_url",
+])
+def test_setup_mcp_servers_rejects_google_credentials_for_other_host(
+    tmp_path, mcp_config,
+):
+    generator = object.__new__(GeminiCliGenerator)
+    settings_path = tmp_path / "settings.json"
+
+    with patch.object(generator, "_verify_mcp_server") as mock_verify:
+        with pytest.raises(ValueError, match="cannot use google_credentials auth"):
+            generator._setup_mcp_servers(
+                {"other": mcp_config}, str(settings_path), verify_tools=True
+            )
+
+    assert not settings_path.exists()
+    mock_verify.assert_not_called()
+
+
+def test_setup_mcp_servers_allows_googleapis_and_non_google_auth(tmp_path):
+    generator = object.__new__(GeminiCliGenerator)
+    settings_path = tmp_path / "settings.json"
+    mcp_servers = {
+        "cloud-sql": {
+            "httpUrl": "https://sqladmin.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+        },
+        "local": {
+            "httpUrl": "http://localhost:5000/mcp",
+        },
+    }
+
+    generator._setup_mcp_servers(
+        mcp_servers, str(settings_path), verify_tools=False
+    )
+
+    written = json.loads(settings_path.read_text())
+    assert written["mcpServers"] == mcp_servers

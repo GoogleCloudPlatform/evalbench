@@ -12,12 +12,12 @@ from html.parser import HTMLParser
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 import http.client
-import ipaddress
 import logging
 import socket
 import urllib.error
 import urllib.request
 
+from util.netguard import is_blocked_ip as _is_blocked_ip
 from .base import Tool
 
 _TIMEOUT_SECONDS = 10
@@ -51,30 +51,13 @@ class _TextExtractor(HTMLParser):
         return " ".join("".join(self._chunks).split())
 
 
-def _is_blocked_ip(ip_str: str) -> bool:
-    """True if ip_str is a blocked address, or is not a valid IP address.
-
-    Blocked: each address that is not global, and multicast addresses. This
-    includes private, loopback, link-local, reserved, and unspecified
-    addresses, and the shared address space 100.64.0.0/10 (RFC 6598).
-    """
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
-    # "::ffff:a.b.c.d" connects to the IPv4 address a.b.c.d. Check that one.
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return (not ip.is_global or ip.is_private or ip.is_loopback
-            or ip.is_link_local or ip.is_multicast or ip.is_reserved
-            or ip.is_unspecified)
-
-
 def _is_blocked_host(host: str) -> bool:
     """True if host resolves to a private/loopback/link-local address."""
     try:
         addr_info = socket.getaddrinfo(host, None)
-    except socket.gaierror:
+    except (socket.gaierror, UnicodeError, OSError):
+        return True
+    if not addr_info:
         return True
     return any(_is_blocked_ip(sockaddr[0]) for _, _, _, _, sockaddr in addr_info)
 
