@@ -12,6 +12,8 @@ The server uses [ALTS](https://cloud.google.com/docs/security/encryption-in-tran
 | ----------- | --------------- |
 | `EVALBENCH_ALLOWED_CALLERS` | The service accounts that can call the server, separated by commas. |
 | `EVALBENCH_SCRIPT_ALLOWED_CALLERS` | The service accounts that can run `set_up_script` and `tear_down_script`, separated by commas. Empty by default. An empty list denies scripts only when `EVALBENCH_CALLER_CHECK=enforce`. Callers must also be in `EVALBENCH_ALLOWED_CALLERS`. |
+| `EVALBENCH_ALLOWED_HOST_SCORERS` | Host-executed scorers permitted on the server host, separated by commas (`dataform_compile`, `dataform_run`, `dbt_compile`, `dbt_run`, `python_scorer`). Empty by default. Unknown names stop server startup. |
+| `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` | The service accounts that can invoke host-executed scorers listed in `EVALBENCH_ALLOWED_HOST_SCORERS`, separated by commas. Empty by default. Callers must also be in `EVALBENCH_ALLOWED_CALLERS`. |
 | `EVALBENCH_CALLER_CHECK` | `log` (default): the server rejects no caller. It logs each caller and warns when a caller is not in the required allowlist. <br> `enforce`: callers missing from the required allowlist get `PERMISSION_DENIED`. |
 
 Start with `log` to find the service accounts of your callers. Add them to `EVALBENCH_ALLOWED_CALLERS`, add script callers to `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, and set `enforce`. The server does not start if `EVALBENCH_CALLER_CHECK` has a different value.
@@ -29,9 +31,10 @@ If the server fails startup repeatedly (`FATAL`), `supervisord` stops PID 1 with
 
 With `enforce`:
 
-- The server does not start if `EVALBENCH_ALLOWED_CALLERS` is empty. An empty `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is valid and denies `set_up_script` and `tear_down_script` for all callers.
+- The server does not start if `EVALBENCH_ALLOWED_CALLERS` is empty. Empty `EVALBENCH_SCRIPT_ALLOWED_CALLERS`, `EVALBENCH_ALLOWED_HOST_SCORERS`, and `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` are valid and deny setup/teardown scripts and host-executed scorers for all callers.
 - The caller check applies to every gRPC method, including `Ping`. For health checks without a caller identity, use `GET /readyz` on `EVALBENCH_HEALTH_PORT` (default `8000`).
 - `EVALBENCH_SCRIPT_ALLOWED_CALLERS` is checked on both `EvalConfig` and `Eval`. Callers not on that list receive `PERMISSION_DENIED` when a run config sets `set_up_script` or `tear_down_script`.
+- `EVALBENCH_ALLOWED_HOST_SCORERS` and `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` are checked on `EvalConfig`, `Eval`, `Interact`, and `AgentInteract` across direct, named (`type:`), and nested-dict scorer configs. Scorers with `delegated: true` run on the client and are not gated. In containerized batch `Eval` runs (`containerization: true`), `dataform_*` and `dbt_*` run in case pods and are not gated on the host, while `python_scorer` still runs on the host and remains gated. Local CLI runs (`evalbench.py`) are unaffected.
 
 In all ALTS modes (`log` and `enforce`):
 
