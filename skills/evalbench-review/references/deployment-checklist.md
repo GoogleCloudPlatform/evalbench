@@ -228,7 +228,7 @@ updated by `.ci/release.cloudbuild.yaml`).
 
 ## Cloud Build pipelines (`.ci/*.cloudbuild.yaml`)
 
-Six Cloud Build pipelines gate and ship EvalBench:
+Six Cloud Build triggers (plus `.ci/smoke_gate.cloudbuild.yaml`, submitted as a child build by the release pipeline) gate and ship EvalBench:
 
 | Pipeline | Role | What breaks it |
 |---|---|---|

@@ -27,7 +27,10 @@ steps:
       - |
         set -uo pipefail
         # Reuse log_problems from the image copy (this build runs with --no-source).
-        . /evalbench/.ci/release/lib.sh
+        . /evalbench/.ci/release/lib.sh || {
+          echo "SMOKE_GATE_FAILED: Could not source /evalbench/.ci/release/lib.sh."
+          exit 1
+        }
         CONFIG=.ci/release/release_smoke_config.yaml
         # CsvReporter forces this directory on the gRPC path.
         RESULTS=/tmp_session_files/results
@@ -122,6 +125,8 @@ substitutions:
 
 # Step timeout (1200 s) plus buffer for image pull and startup.
 timeout: '1320s'
+# Expire orphaned child builds that stay queued after a parent cancellation.
+queueTtl: '300s'
 
 options:
   logging: CLOUD_LOGGING_ONLY

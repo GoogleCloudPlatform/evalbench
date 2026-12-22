@@ -13,10 +13,13 @@ RELEASE_RESULT_PREFIX="RELEASE_RESULT"
 # Parent release steps keep their state in the release-state volume at /release.
 # Cloud Build shares the default home directory between steps, and git, gcloud,
 # and kubectl read config from it, so steps with /release keep HOME inside it.
+# Give each step a container-local CLOUDSDK_CONFIG so parallel gcloud runs
+# (such as release-notes and smoke-gate) do not contend on /release/home/.config/gcloud.
 if [ -d /release ]; then
   RELEASE_STATE_DIR=/release
   HOME=/release/home
-  export HOME
+  CLOUDSDK_CONFIG=/tmp/gcloud-config
+  export HOME CLOUDSDK_CONFIG
   mkdir -p "$HOME"
 else
   RELEASE_STATE_DIR=/workspace

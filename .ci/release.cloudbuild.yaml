@@ -160,8 +160,9 @@ steps:
   # separate Cloud Build under the evalbench-smoke service account. This parent
   # step runs cloud-sdk (not the candidate image), so it safely mounts /release.
   # Uses --no-source to avoid staging-bucket writes, and --async with polling
-  # because GA `gcloud builds submit` does not stream CLOUD_LOGGING_ONLY logs
-  # and the release service account does not hold roles/logging.viewer.
+  # to capture CHILD_LOG for RELEASE_RESULT, handle PENDING and
+  # STATUS_UNKNOWN, retry failed describe calls, and exit before the step
+  # timeout.
   - id: smoke-gate
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     volumes:
@@ -181,6 +182,11 @@ steps:
         if [[ ! "$$DIGEST" =~ ^sha256:[0-9a-f]{64}$$ ]]; then
           release_fail $$STAGE "Invalid image digest for smoke gate: $$DIGEST"
         fi
+
+        # Leave 60 s before the step timeout so script-detected exits (poll
+        # failures, unexpected status, or hitting DEADLINE) can print
+        # RELEASE_RESULT and cancel the child build.
+        DEADLINE=$$(( $$(date +%s) + 1440 ))
 
         SMOKE_SA="projects/$PROJECT_ID/serviceAccounts/evalbench-smoke@$PROJECT_ID.iam.gserviceaccount.com"
         echo "Submitting isolated smoke-gate build for $${DIGEST} as $${SMOKE_SA}"
@@ -211,21 +217,21 @@ steps:
         cleanup_child() {
           if [[ "$$CHILD_ACTIVE" -eq 1 ]]; then
             CHILD_ACTIVE=0
-            gcloud builds cancel "$$CHILD_ID" \
-              --project="$PROJECT_ID" --region="$LOCATION" --quiet >/dev/null 2>&1 || true
+            echo "Cancelling smoke-gate child build $$CHILD_ID..."
+            if ! timeout 30 gcloud builds cancel "$$CHILD_ID" \
+              --project="$PROJECT_ID" --region="$LOCATION" --quiet; then
+              echo "Warning: could not cancel smoke-gate child build $$CHILD_ID." >&2
+            fi
           fi
         }
         trap cleanup_child EXIT
         trap 'exit 143' TERM INT
 
-        # Leave 60 s before the step timeout so failure prints RELEASE_RESULT
-        # and cancels the child build cleanly.
-        DEADLINE=$$(( $$(date +%s) + 1440 ))
         POLL_FAILURES=0
         STATUS="unknown"
         DESCRIBE_ERR=/tmp/smoke_gate_describe.err
         while true; do
-          CURRENT_STATUS=$$(gcloud builds describe "$$CHILD_ID" \
+          CURRENT_STATUS=$$(timeout 30 gcloud builds describe "$$CHILD_ID" \
             --project="$PROJECT_ID" --region="$LOCATION" \
             --format='value(status)' 2>"$$DESCRIBE_ERR") || CURRENT_STATUS=""
           if [[ -z "$$CURRENT_STATUS" ]]; then
@@ -252,15 +258,18 @@ steps:
                 echo "Smoke-gate child build status: $$STATUS"
                 ;;
               *)
-                CHILD_ACTIVE=0
                 release_fail $$STAGE "The smoke-gate child build reported unexpected status $$STATUS. Child build log: $$CHILD_LOG"
                 ;;
             esac
           fi
           if (( $$(date +%s) >= DEADLINE )); then
+            if (( POLL_FAILURES > 0 )); then
+              cat "$$DESCRIBE_ERR" >&2 || true
+            fi
             release_fail $$STAGE "Smoke-gate child build $$CHILD_ID exceeded the wait limit (last status: $$STATUS). Child build log: $$CHILD_LOG"
           fi
-          sleep 15
+          sleep 15 &
+          wait $$!
         done
 
   # Tags the tested digest, not :$COMMIT_SHA.
@@ -283,7 +292,7 @@ steps:
         TAG=$$(cat /release/release_tag.txt)
 
         # Stop if a Build re-run moved :$COMMIT_SHA to a different digest while
-        # the gate ran, so this step does not tag a stale rebuild of the commit.
+        # the gate ran, so this step does not tag a superseded digest of the commit.
         CURRENT=$$(gcloud artifacts docker images describe \
           "$$REPO:$COMMIT_SHA" --format='value(image_summary.digest)')
         if [[ "$$CURRENT" != "$$DIGEST" ]]; then
