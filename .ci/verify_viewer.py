@@ -222,6 +222,92 @@ def verify(results_dir):
         rt.run_path(ROOT_PAGE)
         check_drawn(label, ["Run AI comparison"])
 
+    def check_list_refresh(label):
+        from unittest.mock import patch
+
+        state = me.state(viewer_app.State)
+        state.selected_main_tab = "List"
+        ctx = rt.context()
+
+        def render():
+            ctx.reset_current_node()
+            with patch.object(me, "button", wraps=me.button) as buttons:
+                rt.run_path(ROOT_PAGE)
+            ctx.set_previous_node_from_current_node()
+            return next(call.kwargs["on_click"] for call in buttons.call_args_list
+                        if call.args and call.args[0] == "Refresh")
+
+        os.utime(trends_cache, None)
+        with patch.object(viewer_app.pd, "read_csv", side_effect=OSError("offline")):
+            refresh = render()
+            check_drawn(label, ["Cache: Read failed", "No previous results are available."])
+
+        refresh(None)
+        refresh = render()
+        check_data(label)
+        original = state.eval_summaries
+        with patch.object(viewer_app.pd, "read_csv", side_effect=OSError("offline")):
+            refresh(None)
+            refresh = render()
+            check_drawn(label, ["Cache: Read failed", "Showing the previous results.",
+                                *FIXTURE_RUN_IDS])
+            if state.eval_summaries != original:
+                failures.append(f"{label} replaced the previous list after a failed read")
+
+        # Refresh must retry even if a rewrite preserved file size and timestamp.
+        stat = trends_cache.stat()
+        product = FIXTURE_PRODUCTS[0]
+        updated = "X" + product[1:]
+        data = trends_cache.read_bytes().replace(product.encode(), updated.encode())
+        trends_cache.write_bytes(data)
+        os.utime(trends_cache, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        refresh(None)
+        render()
+        check_drawn(label, [updated])
+        if b"Read failed" in ctx.current_node().SerializeToString():
+            failures.append(f"{label} kept the warning after a successful retry")
+
+        # A badge aging past ten minutes does not invalidate the List data.
+        with (
+            patch("time.time", return_value=stat.st_mtime + 601),
+            patch.object(viewer_app.pd, "read_csv") as read_csv,
+        ):
+            render()
+            check_drawn(label, ["Cache: Stale", updated])
+            read_csv.assert_not_called()
+
+    def check_tab_change(label):
+        from mesop.component_helpers import diff_component
+
+        ctx = rt.context()
+        state = me.state(viewer_app.State)
+        state.selected_main_tab = "List"
+        rt.run_path(ROOT_PAGE)
+        product = FIXTURE_PRODUCTS[-1]
+        updated = "Y" + product[1:]
+        data = trends_cache.read_bytes().replace(product.encode(), updated.encode())
+        trends_cache.write_bytes(data)
+        os.utime(trends_cache, (946684800, 946684800))
+        # Mesop traces the current page with the new file before the click.
+        ctx.reset_current_node()
+        rt.run_path(ROOT_PAGE)
+        ctx.set_previous_node_from_current_node()
+        ctx.reset_current_node()
+        state.selected_main_tab = "Status"
+        rt.run_path(ROOT_PAGE)
+        response = ctx.current_node()
+        if ctx.previous_node() is not None:
+            response = diff_component(ctx.previous_node(), response)
+        if b"2000-01-01 00:00 UTC" not in response.SerializeToString():
+            failures.append(f"{label} omitted the changed cache timestamp")
+        check_drawn(label, [updated])
+
+        ctx.set_previous_node_from_current_node()
+        ctx.reset_current_node()
+        state.selected_main_tab = "List"
+        rt.run_path(ROOT_PAGE)
+        check_drawn(label, [updated])
+
     def report():
         print(f"\n{len(failures)} check(s) failed:")
         for failure in failures:
@@ -262,6 +348,9 @@ def verify(results_dir):
         attempt(f"rendering tab {tab!r}", partial(render_tab, tab))
 
     attempt("the chart page", check_chart_script)
+    # Last, since these checks modify the temporary fixture.
+    attempt("switching tabs after a cache update", check_tab_change)
+    attempt("refreshing the List tab", check_list_refresh)
 
     print(f"Checked {len(registered)} page(s) {sorted(registered)}, "
           f"on_load, and {len(EXPECTED_TABS)} tab(s) "
