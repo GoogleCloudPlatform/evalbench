@@ -10,20 +10,20 @@ from typing import Any
 REDACTED_PRIVATE_KEY = "[REDACTED_PRIVATE_KEY]"
 REDACTED_TOKEN = "[REDACTED_TOKEN]"
 
+# Kept local instead of importing util.config so this module stays stdlib-only
+# at import time (util.config eagerly imports pandas, yaml, and protobuf).
 _ALREADY_REDACTED_VALUES = frozenset({
     REDACTED_PRIVATE_KEY,
     REDACTED_TOKEN,
     "[REDACTED]",
 })
-
-# Matches Secret Manager resource paths, which reference secrets rather than
-# carrying secret material.
 _SECRET_REFERENCE_RE = re.compile(
     r"^projects/[^/\s]+/secrets/[^/\s]+(/versions/[^/\s]+)?$"
 )
 
-# PEM private-key blocks (plain, newline-escaped, or truncated). Explicitly
-# requires PRIVATE KEY so public certificates and public keys stay untouched.
+# PEM private-key blocks (plain, newline-escaped, or truncated). Requiring
+# PRIVATE KEY leaves public certificates and public keys untouched.
+_LINE_BREAK = r"(?:\r?\n|\\+[rn])"
 _PEM_BEGIN = (
     r"-----BEGIN(?:[ \t]+[A-Z0-9]+)*[ \t]+PRIVATE[ \t]+KEY"
     r"(?:[ \t]+BLOCK)?-----"
@@ -32,14 +32,25 @@ _PEM_END = (
     r"-----END(?:[ \t]+[A-Z0-9]+)*[ \t]+PRIVATE[ \t]+KEY"
     r"(?:[ \t]+BLOCK)?-----"
 )
-_LINE_BREAK = r"(?:\r?\n|\\+[rn])"
-_PEM_ARMOR_HEADER = (
-    r"(?:[A-Za-z0-9-]+:[ \t]*[^\r\n\"'\\]+" + _LINE_BREAK + r")"
+_PEM_ARMOR_HEADER = r"(?:[A-Za-z0-9-]+:[^\r\n\"'\\]*" + _LINE_BREAK + r")"
+_PEM_B64_LINE = r"[ \t]*[A-Za-z0-9+/=]{16,}"
+_PEM_TAIL_LINE = (
+    r"[ \t]*[A-Za-z0-9+/=]{4,}"
+    r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])]|\.\.\.))"
 )
+_PEM_BODY_LINES = (
+    r"(?:"
+    + _PEM_B64_LINE
+    + r"(?:" + _LINE_BREAK + _PEM_B64_LINE + r")*"
+    + r"(?:" + _LINE_BREAK + _PEM_TAIL_LINE + r")?"
+    + r"|" + _PEM_TAIL_LINE
+    + r")"
+)
+# Armor-header group requires at least one header line so it does not overlap
+# with the body whitespace loop (avoiding quadratic backtracking without END).
 _PEM_COMPLETE_RE = re.compile(
     _PEM_BEGIN
-    + r"(?:" + _LINE_BREAK + r"|[ \t])*"
-    + _PEM_ARMOR_HEADER + r"*"
+    + r"(?:" + _LINE_BREAK + _PEM_ARMOR_HEADER + r"+)?"
     + r"(?:[A-Za-z0-9+/= \t\r\n]|\\+[rn])*"
     + _PEM_END
 )
@@ -47,25 +58,17 @@ _PEM_TRUNCATED_RE = re.compile(
     _PEM_BEGIN
     + r"(?:"
     + _LINE_BREAK
-    + _PEM_ARMOR_HEADER + r"*"
-    + r"(?:"
-    + r"[ \t]*[A-Za-z0-9+/=]{16,}"
-    + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{16,})*"
-    + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{4,}"
-    + r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])]|\.\.\.)))?"
-    + r"|[ \t]*[A-Za-z0-9+/=]{4,}"
-    + r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])]|\.\.\.))"
-    + r")"
-    + r"|[ \t]*[A-Za-z0-9+/=]{16,}"
-    + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{16,})*"
-    + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{4,}"
-    + r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])]|\.\.\.)))?"
+    + r"(?:" + _PEM_ARMOR_HEADER + r"+(?:" + _LINE_BREAK + r"?"
+    + _PEM_BODY_LINES + r")?|" + _PEM_BODY_LINES + r")"
+    + r"|" + _PEM_B64_LINE
+    + r"(?:" + _LINE_BREAK + _PEM_B64_LINE + r")*"
+    + r"(?:" + _LINE_BREAK + _PEM_TAIL_LINE + r")?"
     + r")?"
 )
 
-# Headerless ASN.1 DER / OpenSSH private-key base64 prefixes. Each prefix
-# encodes private-key-only ASN.1 structure (version=0 or OpenSSH magic) and
-# does not match X.509 certificates or SubjectPublicKeyInfo public keys.
+# Headerless ASN.1 DER and OpenSSH private-key base64 prefixes. Each encodes
+# private-key-only structure (version=0 or OpenSSH magic) and never matches
+# X.509 certificates or SubjectPublicKeyInfo public keys.
 _ASN1_PRIVATE_KEY_PREFIX = (
     r"(?:"
     r"MII[A-Za-z0-9+/]{3}IBADANBgkq"               # PKCS#8 RSA (1024-4096)
@@ -79,19 +82,16 @@ _ASN1_PRIVATE_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9+/])"
     + _ASN1_PRIVATE_KEY_PREFIX
     + r"[A-Za-z0-9+/=]*"
-    + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{16,})*"
+    + r"(?:" + _LINE_BREAK + _PEM_B64_LINE + r")*"
     + r"(?:" + _LINE_BREAK + r"[ \t]*[A-Za-z0-9+/=]{2,}={1,2}"
     + r"(?=[ \t]*(?:" + _LINE_BREAK + r"|$|[\"',}\])])))?"
 )
 
-# Fallback matchers for JSON "private_key" fields embedded in raw or truncated
-# text at nesting depth 0 ("private_key": "...") and depth 1
-# (\"private_key\": \"...\"). Valid JSON strings are redacted structurally via
-# json.loads first.
+# Fallback matchers for JSON "private_key" fields in raw or truncated text at
+# nesting depth 0 ("private_key": "...") and depth 1 (\"private_key\": \"...\").
+# Valid JSON is redacted structurally via json.loads first.
 _JSON_PRIVATE_KEY_PLAIN_RE = re.compile(
-    r'(?<!\\)("private_key"[ \t]*:[ \t]*")'
-    r'((?:\\.|[^"\\])*)'
-    r'(")',
+    r'(?<!\\)("private_key"[ \t]*:[ \t]*")((?:\\.|[^"\\])*)(")',
     re.IGNORECASE,
 )
 _JSON_PRIVATE_KEY_ESCAPED_RE = re.compile(
@@ -110,8 +110,7 @@ def _b64_offset_markers(header: bytes) -> tuple[str, ...]:
         lead = 0 if offset == 0 else (2 if offset == 1 else 3)
         rem = (offset + len(header)) % 3
         trail = 0 if rem == 0 else (3 if rem == 1 else 2)
-        core = encoded[lead: len(encoded) - trail if trail else None]
-        markers.append(core)
+        markers.append(encoded[lead: len(encoded) - trail if trail else None])
     return tuple(markers)
 
 
@@ -123,8 +122,7 @@ _B64_ENCODED_HEADERS = (
     b"-----BEGIN OPENSSH PRIVATE KEY",
     b"-----BEGIN ENCRYPTED PRIVATE KEY",
     b"-----BEGIN PGP PRIVATE KEY",
-    b"IBADANBgkqhkiG9w0BAQEFAASC",
-    b"IBADANBgkq",
+    b"IBADANBgkq",       # PKCS#8 RSA (version=0 + rsaEncryption OID prefix)
     b"openssh-key-v1\x00",
 )
 _B64_PRIVATE_KEY_MARKER_RE = re.compile(
@@ -135,8 +133,8 @@ _B64_PRIVATE_KEY_MARKER_RE = re.compile(
     )
 )
 
-# Hex-encoded private-key headers (ASCII hex of PEM headers / PKCS#8 RSA PEM
-# prefix, raw DER PKCS#8 RSA/Ed25519 headers, and OpenSSH magic).
+# Hex-encoded private-key headers: ASCII hex of PEM headers or PKCS#8 RSA PEM
+# prefix, raw DER PKCS#8 RSA/Ed25519 headers, and OpenSSH magic.
 _HEX_PRIVATE_KEY_MARKER_RE = re.compile(
     r"(?:"
     r"2d2d2d2d2d424547494e20(?:[0-9a-f]{2}){0,20}50524956415445204b4559"
@@ -148,31 +146,33 @@ _HEX_PRIVATE_KEY_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Require >= 8 chars and exclude a trailing '.' so sentence punctuation and
+# short prose words (like "token" or "header") stay intact.
+_BEARER_TOKEN = r"[A-Za-z0-9._~+/=\-]{7,}[A-Za-z0-9_~+/=\-]"
 _AUTHORIZATION_BEARER_RE = re.compile(
     r"(?i)(authorization(?:\\*[\"'])?[ \t]*[:=][ \t]*(?:\\*[\"'])?"
-    r"bearer[ \t]+)([A-Za-z0-9._~+/=\-]{8,})"
+    r"bearer[ \t]+)(" + _BEARER_TOKEN + r")"
 )
-_BEARER_VALUE_RE = re.compile(
-    r"(?i)(\bbearer[ \t]+)([A-Za-z0-9._~+/=\-]{8,})"
-)
+_BEARER_VALUE_RE = re.compile(r"(?i)(\bbearer[ \t]+)(" + _BEARER_TOKEN + r")")
 
+_TOK_LEFT = r"(?<![A-Za-z0-9_\-])"
+_TOK_RIGHT = r"(?![A-Za-z0-9_\-])"
 _TOKEN_RE = re.compile(
-    r"(?:"
-    r"(?<![A-Za-z0-9_\-])ya29\.[A-Za-z0-9_\-][A-Za-z0-9._\-]{8,}[A-Za-z0-9_\-]"
-    r"(?![A-Za-z0-9_\-])"
-    r"|(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{3,}"
-    r"\.[A-Za-z0-9_\-]{6,}(?![A-Za-z0-9_\-])"
-    r"|(?<![A-Za-z0-9_\-])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_\-])"
-    r"|(?<![A-Za-z0-9_])1//[0-9A-Za-z_\-]{20,}(?![A-Za-z0-9_\-])"
-    r"|\b(?:gh[posur]|github_pat)_[0-9A-Za-z_]{20,}\b"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\bsk-(?:(?:ant|proj|svcacct)-[0-9A-Za-z_\-]{19,}[0-9A-Za-z_]"
-    r"|[0-9A-Za-z]{20,})\b"
-    r"|(?<![A-Za-z0-9_\-])xox[baprs]-[0-9A-Za-z\-]{10,}(?![A-Za-z0-9_\-])"
+    _TOK_LEFT
+    + r"(?:"
+    r"ya29\.[A-Za-z0-9_\-][A-Za-z0-9._\-]{8,}[A-Za-z0-9_\-]"
+    r"|eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{3,}\.[A-Za-z0-9_\-]{6,}"
+    r"|AIza[0-9A-Za-z_\-]{35}"
+    r"|1//[0-9A-Za-z_\-]{20,}"
+    r"|(?:gh[posur]|github_pat)_[0-9A-Za-z_]{20,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|sk-(?:(?:ant|proj|svcacct)-[0-9A-Za-z_\-]{19,}[0-9A-Za-z_]"
+    r"|[0-9A-Za-z]{20,})"
+    r"|xox[baprs]-[0-9A-Za-z\-]{10,}"
     r")"
+    + _TOK_RIGHT
 )
 
-# Line-break regexes for outward blob expansion on wrapped base64/hex payloads.
 _NEXT_LINE_BREAK_RE = re.compile(r"\r?\n|\\+[rn]")
 _PREV_LINE_BREAK_RE = re.compile(r"(?:\r?\n|\\+[rn])\Z")
 
@@ -180,17 +180,22 @@ _B64_DATA_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-"
 )
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-
+_LEAD_DELIMITERS = frozenset(("=", '"', "'", ":", " ", "\t"))
+_TAIL_DELIMITERS = frozenset(('"', "'", "}", "]", ",", " ", "\t"))
+# Standard wrapped widths emitted by xxd -p (60) and base64 / encodebytes
+# (64, 72, 76, 80). Restricting cross-line expansion to these widths avoids
+# absorbing unrelated lines after unpadded single-line blobs.
+_MIN_WRAP_WIDTH = 60
+_MAX_WRAP_WIDTH = 80
 _MAX_JSON_DEPTH = 8
 
-# Fast linear-time prefilter: if none of these indicators appear (and there are
-# no JSON escapes that could hide them), redact_text returns immediately.
+# Fast prefilter: if none of these indicators appear (and there are no JSON
+# escapes that can hide them), redact_text returns the input unchanged.
 _QUICK_CANDIDATE_RE = re.compile(
     r"(?:"
-    r"PRIVATE[ \t]+KEY|(?i:private_key)"
+    r"PRIVATE[ \t]+KEY|(?i:private_key|authorization)"
     r"|IBADANBgkq|IBAAK|AgEAMB|MC4CAQAwBQYDK2VwBCIEI|b3BlbnNzaC1rZXktdjEAAAA"
     r"|ya29\.|eyJ|AIza|1//|gh[posur]_|github_pat_|AKIA|ASIA|sk-|xox[baprs]-"
-    r"|(?i:authorization)"
     r"|(?i:2d2d2d2d2d424547494e20|4d4949|3082|302e0201003005|6f70656e737368)"
     r"|" + _B64_PRIVATE_KEY_MARKER_RE.pattern
     + r")"
@@ -198,15 +203,13 @@ _QUICK_CANDIDATE_RE = re.compile(
 
 
 def _should_redact_private_key_value(value: str) -> bool:
-    """Returns True when a JSON `private_key` string value must be redacted."""
+    """Returns True when a `private_key` string value must be redacted."""
     stripped = value.strip()
-    if not stripped:
-        return False
-    if stripped in _ALREADY_REDACTED_VALUES:
-        return False
-    if _SECRET_REFERENCE_RE.match(stripped):
-        return False
-    return True
+    return (
+        bool(stripped)
+        and stripped not in _ALREADY_REDACTED_VALUES
+        and _SECRET_REFERENCE_RE.match(stripped) is None
+    )
 
 
 def _replace_json_private_key(match: re.Match[str]) -> str:
@@ -216,187 +219,154 @@ def _replace_json_private_key(match: re.Match[str]) -> str:
     return f"{prefix}{REDACTED_PRIVATE_KEY}{suffix}"
 
 
-def _is_b64_continuation_line(chunk: str) -> bool:
-    """Returns True when `chunk` looks like a wrapped base64 line."""
-    normalized = chunk.replace(r"\/", "/")
-    if not normalized:
-        return False
-    body = normalized.rstrip("=")
-    pad_len = len(normalized) - len(body)
-    if pad_len > 2 or not body:
-        return False
-    if not all(ch in _B64_DATA_CHARS for ch in body):
-        return False
-    return len(normalized) >= 16 or (pad_len > 0 and len(body) >= 2)
+def _scan_left(
+    text: str, pos: int, chars: frozenset[str], allow_escaped_slash: bool
+) -> int:
+    while pos > 0:
+        if text[pos - 1] in chars:
+            pos -= 1
+        elif allow_escaped_slash and pos >= 2 and text[pos - 2:pos] == r"\/":
+            pos -= 2
+        else:
+            break
+    return pos
 
 
-def _is_hex_continuation_line(chunk: str) -> bool:
-    """Returns True when `chunk` looks like a wrapped hex line."""
-    if len(chunk) < 2 or len(chunk) % 2 != 0:
-        return False
-    if not all(ch in _HEX_CHARS for ch in chunk):
-        return False
-    return len(chunk) >= 16
-
-
-def _expand_b64_span(text: str, start: int, end: int) -> tuple[int, int]:
-    """Expands a base64 match outward to its enclosing base64 blob."""
+def _scan_right(
+    text: str,
+    pos: int,
+    chars: frozenset[str],
+    allow_escaped_slash: bool,
+    allow_padding: bool,
+) -> tuple[int, int]:
     n = len(text)
-    # Never expand left across '=' so KEY=base64... preserves KEY=.
-    while start > 0:
-        if text[start - 1] in _B64_DATA_CHARS:
-            start -= 1
-        elif start >= 2 and text[start - 2:start] == r"\/":
-            start -= 2
+    while pos < n:
+        if text[pos] in chars:
+            pos += 1
+        elif allow_escaped_slash and pos + 1 < n and text[pos:pos + 2] == r"\/":
+            pos += 2
         else:
             break
-
-    while end < n:
-        if text[end] in _B64_DATA_CHARS:
-            end += 1
-        elif end + 1 < n and text[end:end + 2] == r"\/":
-            end += 2
-        else:
-            break
-    # Base64 padding '=' only appears at the end (at most two characters).
     pad = 0
-    while end < n and pad < 2 and text[end] == "=":
-        end += 1
-        pad += 1
-
-    # Extend backward across wrapped base64 lines.
-    while start > 0:
-        lb = _PREV_LINE_BREAK_RE.search(text, 0, start)
-        if lb is None:
-            break
-        line_end = lb.start()
-        line_start = line_end
-        while line_start > 0:
-            if text[line_start - 1] in _B64_DATA_CHARS:
-                line_start -= 1
-            elif (
-                line_start >= 2
-                and text[line_start - 2:line_start] == r"\/"
-            ):
-                line_start -= 2
-            else:
-                break
-        chunk = text[line_start:line_end]
-        if not _is_b64_continuation_line(chunk):
-            break
-        # Require the line to begin at start-of-string or a line break so
-        # prose or JSON prefixes on the line above stay intact. If the first
-        # wrapped line starts right after a delimiter (e.g. KEY_B64=...), absorb
-        # that base64 segment and stop.
-        if line_start > 0 and _PREV_LINE_BREAK_RE.search(
-            text, 0, line_start
-        ) is None:
-            if (
-                text[line_start - 1] in ("=", '"', "'", ":", " ", "\t")
-                and len(chunk) >= 32
-            ):
-                start = line_start
-            break
-        start = line_start
-
-    # Extend forward across wrapped base64 lines.
-    while end < n:
-        lb = _NEXT_LINE_BREAK_RE.match(text, end)
-        if lb is None:
-            break
-        line_start = lb.end()
-        line_end = line_start
-        while line_end < n:
-            if text[line_end] in _B64_DATA_CHARS:
-                line_end += 1
-            elif line_end + 1 < n and text[line_end:line_end + 2] == r"\/":
-                line_end += 2
-            else:
-                break
-        line_pad = 0
-        while line_end < n and line_pad < 2 and text[line_end] == "=":
-            line_end += 1
-            line_pad += 1
-        chunk = text[line_start:line_end]
-        if not _is_b64_continuation_line(chunk):
-            break
-        if line_end < n and (
-            _NEXT_LINE_BREAK_RE.match(text, line_end) is None
-            and text[line_end] not in ('"', "'", "}", "]", ",", " ", "\t")
-        ):
-            break
-        end = line_end
-        if line_pad > 0:
-            break
-
-    return start, end
+    if allow_padding:
+        while pos < n and pad < 2 and text[pos] == "=":
+            pos += 1
+            pad += 1
+    return pos, pad
 
 
-def _expand_hex_span(text: str, start: int, end: int) -> tuple[int, int]:
-    """Expands a hex match outward to its enclosing hex blob."""
+def _normalized_len(chunk: str, allow_escaped_slash: bool) -> int:
+    return len(chunk.replace(r"\/", "/")) if allow_escaped_slash else len(chunk)
+
+
+def _is_full_wrapped_line(length: int, quantum: int) -> bool:
+    return _MIN_WRAP_WIDTH <= length <= _MAX_WRAP_WIDTH and length % quantum == 0
+
+
+def _expand_wrapped_span(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    chars: frozenset[str],
+    quantum: int,
+    allow_escaped_slash: bool,
+    allow_padding: bool,
+) -> tuple[int, int]:
+    """Expands an encoded-key marker outward to its enclosing encoded blob."""
     n = len(text)
-    while start > 0 and text[start - 1] in _HEX_CHARS:
-        start -= 1
-    while end < n and text[end] in _HEX_CHARS:
-        end += 1
-    prev_line_len = end - start
+    # Never expand left across '=' so KEY_B64=<blob> preserves KEY_B64=.
+    start = _scan_left(text, start, chars, allow_escaped_slash)
+    end, pad = _scan_right(text, end, chars, allow_escaped_slash, allow_padding)
+    cur_len = _normalized_len(text[start:end], allow_escaped_slash)
 
+    # Extend backward across full-width wrapped lines (no '=' padding allowed
+    # on preceding lines).
     while start > 0:
         lb = _PREV_LINE_BREAK_RE.search(text, 0, start)
         if lb is None:
             break
         line_end = lb.start()
-        line_start = line_end
-        while line_start > 0 and text[line_start - 1] in _HEX_CHARS:
-            line_start -= 1
-        chunk = text[line_start:line_end]
-        if not _is_hex_continuation_line(chunk):
+        line_start = _scan_left(text, line_end, chars, allow_escaped_slash)
+        chunk_len = _normalized_len(
+            text[line_start:line_end], allow_escaped_slash
+        )
+        if not _is_full_wrapped_line(chunk_len, quantum):
             break
-        if line_start > 0 and _PREV_LINE_BREAK_RE.search(
-            text, 0, line_start
-        ) is None:
-            if (
-                text[line_start - 1] in ("=", '"', "'", ":", " ", "\t")
-                and len(chunk) >= 32
-            ):
+        if (
+            line_start > 0
+            and _PREV_LINE_BREAK_RE.search(text, 0, line_start) is None
+        ):
+            # Absorb the first wrapped line when preceded by a clean delimiter
+            # such as KEY_B64= or a JSON quote, then stop.
+            if text[line_start - 1] in _LEAD_DELIMITERS:
                 start = line_start
             break
         start = line_start
 
-    while end < n:
+    # Extend forward only when the current line is an unpadded full-width line.
+    while end < n and pad == 0 and _is_full_wrapped_line(cur_len, quantum):
         lb = _NEXT_LINE_BREAK_RE.match(text, end)
         if lb is None:
             break
         line_start = lb.end()
-        line_end = line_start
-        while line_end < n and text[line_end] in _HEX_CHARS:
-            line_end += 1
-        chunk = text[line_start:line_end]
-        if not chunk or len(chunk) % 2 != 0:
+        line_end, pad = _scan_right(
+            text, line_start, chars, allow_escaped_slash, allow_padding
+        )
+        if line_end == line_start:
             break
         is_tail = (
             line_end == n
             or _NEXT_LINE_BREAK_RE.match(text, line_end) is not None
-            or text[line_end] in ('"', "'", "}", "]", ",", " ", "\t")
+            or text[line_end] in _TAIL_DELIMITERS
         )
         if not is_tail:
             break
-        if len(chunk) < 16:
-            # Allow a short final even-length hex line only after a wrapped
-            # hex line (e.g. xxd -p 60-char lines) and only as the last line.
-            if prev_line_len < 32:
-                break
-            next_lb = _NEXT_LINE_BREAK_RE.match(text, line_end)
-            if next_lb is not None:
-                after = next_lb.end()
-                if after < n and text[after] in _HEX_CHARS:
-                    break
+        chunk_len = _normalized_len(
+            text[line_start:line_end], allow_escaped_slash
+        )
+        if _is_full_wrapped_line(chunk_len, quantum):
             end = line_end
+            cur_len = chunk_len
+            continue
+        # Final wrapped line: strictly shorter than full width. For base64,
+        # require '=' padding or >= 16 chars so a short word (like "Done")
+        # after an unpadded 76-char line stays intact.
+        if (
+            chunk_len >= cur_len
+            or chunk_len < quantum
+            or (allow_padding and pad == 0 and chunk_len < 16)
+            or (not allow_padding and chunk_len % 2 != 0)
+        ):
             break
         end = line_end
-        prev_line_len = len(chunk)
+        break
 
     return start, end
+
+
+def _expand_b64_span(text: str, start: int, end: int) -> tuple[int, int]:
+    return _expand_wrapped_span(
+        text,
+        start,
+        end,
+        chars=_B64_DATA_CHARS,
+        quantum=4,
+        allow_escaped_slash=True,
+        allow_padding=True,
+    )
+
+
+def _expand_hex_span(text: str, start: int, end: int) -> tuple[int, int]:
+    return _expand_wrapped_span(
+        text,
+        start,
+        end,
+        chars=_HEX_CHARS,
+        quantum=2,
+        allow_escaped_slash=False,
+        allow_padding=False,
+    )
 
 
 def _redact_expanded_spans(
@@ -408,9 +378,14 @@ def _redact_expanded_spans(
     """Finds marker matches in O(n), expands spans outward, and replaces."""
     spans: list[tuple[int, int]] = []
     for match in marker_re.finditer(text):
+        if spans and match.end() <= spans[-1][1]:
+            continue
         span_start, span_end = expander(text, match.start(), match.end())
         if spans and span_start <= spans[-1][1]:
-            spans[-1] = (spans[-1][0], max(spans[-1][1], span_end))
+            spans[-1] = (
+                min(spans[-1][0], span_start),
+                max(spans[-1][1], span_end),
+            )
         else:
             spans.append((span_start, span_end))
     if not spans:
@@ -430,8 +405,7 @@ def _redact_raw_text(text: str) -> str:
     if not _QUICK_CANDIDATE_RE.search(text):
         return text
 
-    out = text
-    out = _JSON_PRIVATE_KEY_PLAIN_RE.sub(_replace_json_private_key, out)
+    out = _JSON_PRIVATE_KEY_PLAIN_RE.sub(_replace_json_private_key, text)
     out = _JSON_PRIVATE_KEY_ESCAPED_RE.sub(_replace_json_private_key, out)
     out = _PEM_COMPLETE_RE.sub(REDACTED_PRIVATE_KEY, out)
     out = _PEM_TRUNCATED_RE.sub(REDACTED_PRIVATE_KEY, out)
@@ -445,8 +419,19 @@ def _redact_raw_text(text: str) -> str:
     out = _AUTHORIZATION_BEARER_RE.sub(
         lambda m: f"{m.group(1)}{REDACTED_TOKEN}", out
     )
-    out = _TOKEN_RE.sub(REDACTED_TOKEN, out)
-    return out
+    return _TOKEN_RE.sub(REDACTED_TOKEN, out)
+
+
+def _redact_named_string(name: str, value: str, depth: int) -> str:
+    """Redacts a string associated with a dict key or DataFrame column name."""
+    lower = name.lower()
+    if lower == "private_key" and _should_redact_private_key_value(value):
+        return REDACTED_PRIVATE_KEY
+    if lower == "authorization":
+        value = _BEARER_VALUE_RE.sub(
+            lambda m: f"{m.group(1)}{REDACTED_TOKEN}", value
+        )
+    return _redact_text_with_depth(value, depth)
 
 
 def _redact_json_object(obj: Any, depth: int = 0) -> tuple[Any, bool]:
@@ -455,42 +440,27 @@ def _redact_json_object(obj: Any, depth: int = 0) -> tuple[Any, bool]:
         changed = False
         out_dict: dict[Any, Any] = {}
         for key, value in obj.items():
-            if (
-                isinstance(key, str)
-                and key.lower() == "private_key"
-                and isinstance(value, str)
-                and _should_redact_private_key_value(value)
-            ):
-                out_dict[key] = REDACTED_PRIVATE_KEY
-                changed = True
-            elif (
-                isinstance(key, str)
-                and key.lower() == "authorization"
-                and isinstance(value, str)
-            ):
-                redacted_auth = _BEARER_VALUE_RE.sub(
-                    lambda m: f"{m.group(1)}{REDACTED_TOKEN}", value
-                )
-                new_val = _redact_text_with_depth(redacted_auth, depth + 1)
-                out_dict[key] = new_val
-                if new_val != value:
-                    changed = True
+            if isinstance(key, str) and isinstance(value, str):
+                new_val = _redact_named_string(key, value, depth + 1)
+                item_changed = new_val is not value and new_val != value
             else:
                 new_val, item_changed = _redact_json_object(value, depth)
-                out_dict[key] = new_val
-                if item_changed:
-                    changed = True
-        return (out_dict, True) if changed else (obj, False)
-
-    if isinstance(obj, list):
-        changed = False
-        out_list: list[Any] = []
-        for item in obj:
-            new_item, item_changed = _redact_json_object(item, depth)
-            out_list.append(new_item)
+            out_dict[key] = new_val
             if item_changed:
                 changed = True
-        return (out_list, True) if changed else (obj, False)
+        return (out_dict, True) if changed else (obj, False)
+
+    if isinstance(obj, (list, tuple)):
+        changed = False
+        out_items: list[Any] = []
+        for item in obj:
+            new_item, item_changed = _redact_json_object(item, depth)
+            out_items.append(new_item)
+            if item_changed:
+                changed = True
+        if not changed:
+            return obj, False
+        return (tuple(out_items) if isinstance(obj, tuple) else out_items), True
 
     if isinstance(obj, str):
         new_str = _redact_text_with_depth(obj, depth + 1)
@@ -500,18 +470,26 @@ def _redact_json_object(obj: Any, depth: int = 0) -> tuple[Any, bool]:
 
 
 def _looks_like_json_container(stripped: str) -> bool:
-    return (
-        len(stripped) >= 2
-        and (
-            (stripped[0] == "{" and stripped[-1] == "}")
-            or (stripped[0] == "[" and stripped[-1] == "]")
-        )
+    return len(stripped) >= 2 and (
+        (stripped[0] == "{" and stripped[-1] == "}")
+        or (stripped[0] == "[" and stripped[-1] == "]")
     )
+
+
+def _try_redact_json_str(text: str, stripped: str, depth: int) -> str | None:
+    """Returns redacted JSON string when `stripped` parses as JSON, else None."""
+    try:
+        parsed = json.loads(stripped)
+        redacted_obj, changed = _redact_json_object(parsed, depth)
+    except (ValueError, RecursionError):
+        return None
+    if not changed:
+        return text
+    return json.dumps(redacted_obj, ensure_ascii=False)
 
 
 def _redact_ndjson_text(text: str, depth: int) -> str:
     """Redacts NDJSON lines structurally while keeping non-JSON blocks grouped."""
-    lines = text.splitlines(keepends=True)
     out_parts: list[str] = []
     raw_buffer: list[str] = []
     changed = False
@@ -527,33 +505,19 @@ def _redact_ndjson_text(text: str, depth: int) -> str:
             changed = True
         out_parts.append(redacted_block)
 
-    for line in lines:
-        line_ending = ""
-        if line.endswith("\r\n"):
-            body, line_ending = line[:-2], "\r\n"
-        elif line.endswith("\n") or line.endswith("\r"):
-            body, line_ending = line[:-1], line[-1]
-        else:
-            body = line
-
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        line_ending = line[len(body):]
         stripped = body.strip()
         if depth < _MAX_JSON_DEPTH and _looks_like_json_container(stripped):
-            try:
-                parsed = json.loads(stripped)
-            except ValueError:
-                raw_buffer.append(line)
+            redacted_line = _try_redact_json_str(body, stripped, depth)
+            if redacted_line is not None:
+                flush_raw()
+                if redacted_line != body:
+                    changed = True
+                out_parts.append(redacted_line + line_ending)
                 continue
-            flush_raw()
-            redacted_obj, obj_changed = _redact_json_object(parsed, depth)
-            if obj_changed:
-                changed = True
-                out_parts.append(
-                    json.dumps(redacted_obj, ensure_ascii=False) + line_ending
-                )
-            else:
-                out_parts.append(line)
-        else:
-            raw_buffer.append(line)
+        raw_buffer.append(line)
 
     flush_raw()
     return "".join(out_parts) if changed else text
@@ -563,7 +527,6 @@ def _redact_text_with_depth(text: str, depth: int) -> str:
     if not isinstance(text, str) or not text:
         return text
 
-    # Fast path when no secret indicator or JSON escape that can hide one exists.
     if (
         not _QUICK_CANDIDATE_RE.search(text)
         and r"\/" not in text
@@ -573,15 +536,9 @@ def _redact_text_with_depth(text: str, depth: int) -> str:
 
     stripped = text.strip()
     if depth < _MAX_JSON_DEPTH and _looks_like_json_container(stripped):
-        try:
-            parsed = json.loads(stripped)
-        except ValueError:
-            pass
-        else:
-            redacted_obj, changed = _redact_json_object(parsed, depth)
-            if not changed:
-                return text
-            return json.dumps(redacted_obj, ensure_ascii=False)
+        redacted_json = _try_redact_json_str(text, stripped, depth)
+        if redacted_json is not None:
+            return redacted_json
 
     if "\n" in text or "\r" in text:
         return _redact_ndjson_text(text, depth)
@@ -599,28 +556,30 @@ def redact_text(text: str) -> str:
 
 
 def redact_value(value: Any) -> Any:
-    """Recursively redacts secrets in strings, dicts, lists, and tuples."""
+    """Recursively redacts secrets in strings, dicts, lists, and tuples.
+
+    Returns the original object unchanged when no value is redacted.
+    """
     if isinstance(value, str):
         return redact_text(value)
-    if isinstance(value, dict):
+    if isinstance(value, (dict, list, tuple)):
         redacted, changed = _redact_json_object(value)
         return redacted if changed else value
-    if isinstance(value, list):
-        redacted, changed = _redact_json_object(value)
-        return redacted if changed else value
-    if isinstance(value, tuple):
-        new_items = [redact_value(item) for item in value]
-        if any(new is not old for new, old in zip(new_items, value)):
-            return tuple(new_items)
-        return value
     return value
 
 
-def redact_dataframe(df: Any) -> Any:
-    """Returns a copy of `df` with secrets redacted in string/object columns.
+def _redact_cell(col_name: str, value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_named_string(col_name, value, depth=0)
+    return redact_value(value)
 
-    Numeric, boolean, and datetime columns stay untouched, and the input
-    DataFrame is never mutated.
+
+def redact_dataframe(df: Any) -> Any:
+    """Redacts secrets in string, object, and categorical columns of `df`.
+
+    Returns `df` unchanged when no secrets match, or a copy with modified
+    columns replaced. Numeric, boolean, and datetime columns stay untouched,
+    and the input DataFrame is never mutated.
     """
     import pandas as pd
 
@@ -630,15 +589,16 @@ def redact_dataframe(df: Any) -> Any:
     result: pd.DataFrame | None = None
     for idx in range(len(df.columns)):
         series = df.iloc[:, idx]
+        col_name = str(df.columns[idx])
         dtype = series.dtype
         if isinstance(dtype, pd.CategoricalDtype):
             categories = list(dtype.categories)
-            new_cats = [redact_value(cat) for cat in categories]
+            new_cats = [_redact_cell(col_name, cat) for cat in categories]
             if any(new is not old for new, old in zip(new_cats, categories)):
                 if result is None:
                     result = df.copy()
-                # Remap via values so collapsed duplicate categories remain valid.
-                mapped = [redact_value(val) for val in series.tolist()]
+                # Remap values so collapsed duplicate categories remain valid.
+                mapped = [_redact_cell(col_name, v) for v in series.tolist()]
                 result.isetitem(
                     idx, pd.Series(mapped, index=df.index, dtype="category")
                 )
@@ -650,11 +610,10 @@ def redact_dataframe(df: Any) -> Any:
         ):
             continue
 
-        values = series.tolist()
         redacted_values: list[Any] = []
         changed = False
-        for val in values:
-            new_val = redact_value(val)
+        for val in series.tolist():
+            new_val = _redact_cell(col_name, val)
             redacted_values.append(new_val)
             if new_val is not val:
                 changed = True

@@ -181,6 +181,8 @@ The `reporting` section specifies how and where the evaluation results will be r
 
 > `ignore_reporting_errors` (top-level run config key, optional, defaults to `false`): By default, `EvalService` (`Eval`, `Interact`, and `AgentInteract`) isolates reporter and per-table write failures so healthy tables and reporters still flush, then fails the RPC if any reporter errored. Set `ignore_reporting_errors: true` to opt into best-effort `OK` responses containing `summary["reporting_errors"]` (for `Eval`, also requires `summary_in_response: true`).
 
+> **Secret redaction:** Before persistence, `bigquery`, `csv`, and delegated remote reporters replace private keys with `[REDACTED_PRIVATE_KEY]` and common OAuth, bearer, or provider tokens with `[REDACTED_TOKEN]`. Covered key formats include PEM blocks (plain, escaped, and truncated), JSON `private_key` values, ASN.1/OpenSSH prefixes, base64-encoded headers, and hex-encoded headers. Valid JSON in `conversation_history` and `stdout` stays valid JSON, and public certificates stay intact. `gcs_artifacts` archives workspace files instead of DataFrame transcript columns.
+
 ### BigQuery streaming notes
 
 - **Tables and quota:** `bigquery` appends rows to `configs`, `results`, `scores`, `summary`, and (for multi-trial agent runs) `run_stats` using streaming inserts (`tabledata.insertAll`) rather than batch load jobs, avoiding BigQuery's 1,500 load-jobs-per-table daily limit. Note that streaming inserts are billed per GB ingested and require `bigquery.tables.updateData` (plus `bigquery.datasets.create`, `bigquery.tables.create`, and `bigquery.tables.update` when auto-creating or evolving tables).

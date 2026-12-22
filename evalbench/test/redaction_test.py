@@ -3,6 +3,7 @@
 import base64
 import copy
 import datetime
+from functools import lru_cache
 import json
 import os
 import queue
@@ -21,7 +22,11 @@ from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 from google.cloud import bigquery
 import numpy as np
 import pandas as pd
-from reporting.bqstore import BigQueryReporter, _dataframe_to_json_rows
+from reporting.bqstore import (
+    BigQueryReporter,
+    _TRUNCATION_SUFFIX,
+    _dataframe_to_json_rows,
+)
 from reporting.csv import CsvReporter
 from reporting.remote_reporter import RemoteReporter
 from reporting.report import STORETYPE
@@ -34,8 +39,9 @@ from util.redaction import (
 )
 
 
+@lru_cache(maxsize=1)
 def _generate_test_keys():
-    """Generates fresh ephemeral keys and certificates for redaction tests."""
+    """Generates and caches ephemeral keys and certificates for tests."""
     rsa_2048 = rsa.generate_private_key(65537, 2048)
     rsa_4096 = rsa.generate_private_key(65537, 4096)
     ec_p256 = ec.generate_private_key(ec.SECP256R1())
@@ -189,19 +195,28 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
                 self.assertIn(REDACTED_PRIVATE_KEY, redacted)
                 self.assertTrue(redacted.endswith(" end"))
 
-        # Truncated PEM without END marker (short body, multi-line, escaped).
+        # Truncated PEM without END marker (short body, multi-line, escaped,
+        # and encrypted PEM with armor headers separated by a blank line).
+        encrypted_truncated = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "Proc-Type: 4,ENCRYPTED\n"
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n"
+            "ABCD1234EFGH5678IJKL9012MNOP3456QRST7890UVWX1234"
+        )
         truncated_cases = [
             f"-----BEGIN PRIVATE KEY-----\n{body_line[:12]}",
             f"-----BEGIN PRIVATE KEY-----\n{body_line[:34]}",
             f"-----BEGIN PRIVATE KEY-----\\n{body_line}\\n{body_line[:20]}",
             "-----BEGIN RSA PRIVATE KEY-----",
             "Check -----BEGIN PRIVATE KEY----- in the file",
+            encrypted_truncated,
         ]
         for sample in truncated_cases:
             with self.subTest(sample=sample[:40]):
                 redacted = redact_text(sample)
                 self.assertNotIn("PRIVATE KEY", redacted)
                 self.assertNotIn(body_line[:12], redacted)
+                self.assertNotIn("ABCD1234EFGH5678", redacted)
                 self.assertIn(REDACTED_PRIVATE_KEY, redacted)
 
         # Prose around a header-only mention must stay intact.
@@ -365,6 +380,30 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
             redact_text(f"KEY_B64={wrapped_64}\nDone"),
             f"KEY_B64={REDACTED_PRIVATE_KEY}\nDone",
         )
+        # Lines after a '='-padded or unpadded single-line base64 blob stay.
+        padded_single = base64.b64encode(b"-----BEGIN PRIVATE KEY-----\n").decode(
+            "ascii"
+        )
+        self.assertEqual(
+            redact_text(f"{padded_single}\nPUBLIC_SAFE_HASH_1234567890"),
+            f"{REDACTED_PRIVATE_KEY}\nPUBLIC_SAFE_HASH_1234567890",
+        )
+        unpadded_single = base64.b64encode(
+            pem_bytes[: len(pem_bytes) - (len(pem_bytes) % 3)]
+        ).decode("ascii")
+        self.assertEqual(
+            redact_text(f"{unpadded_single}\nPUBLIC_SAFE_HASH_1234567890"),
+            f"{REDACTED_PRIVATE_KEY}\nPUBLIC_SAFE_HASH_1234567890",
+        )
+        # An exact 76-char unpadded line must not absorb a short word like Done.
+        exact_76 = base64.b64encode(
+            b"-----BEGIN PRIVATE KEY-----\n" + b"A" * 29
+        ).decode("ascii")
+        self.assertEqual(len(exact_76), 76)
+        self.assertEqual(
+            redact_text(f"{exact_76}\nDone"),
+            f"{REDACTED_PRIVATE_KEY}\nDone",
+        )
 
     def test_redacts_hex_encoded_private_keys(self):
         pem_hex = self.keys["rsa_2048_pkcs8"].encode("ascii").hex()
@@ -417,8 +456,8 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
             ),
             (
                 "auth_bearer_header",
-                "Authorization: Bearer custom-opaque-bearer-token-98765",
-                f"Authorization: Bearer {REDACTED_TOKEN}",
+                "Authorization: Bearer custom-opaque-bearer-token-98765.",
+                f"Authorization: Bearer {REDACTED_TOKEN}.",
             ),
             (
                 "auth_bearer_json",
@@ -566,15 +605,54 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
         # Outermost JSON remains valid.
         self.assertIsInstance(json.loads(redacted_deep), dict)
 
-    def test_large_payload_performance_is_linear(self):
-        # 2 MiB clean JSON payload and 2 MiB base64 payload without private key.
+    def test_large_payload_performance_and_redos_safety(self):
+        # 2 MiB clean JSON, 2 MiB base64, and adversarial unmatched inputs must
+        # all finish in linear time without catastrophic backtracking.
         big_clean = json.dumps([{"turn": i, "text": "a" * 2048} for i in range(1000)])
         big_b64 = "A" * (2 * 1024 * 1024)
+        adversarial = [
+            "-----BEGIN PRIVATE KEY-----" + " " * 20_000,
+            "-----BEGIN PRIVATE KEY-----" + "\n" * 20_000,
+            "-----BEGIN PRIVATE KEY-----\nA:" + " " * 20_000 + "\n",
+            r'\"private_key\": \"' + "\\" * 20_000,
+        ]
         start = time.monotonic()
         self.assertEqual(redact_text(big_clean), big_clean)
         self.assertEqual(redact_text(big_b64), big_b64)
-        elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 2.0)
+        for sample in adversarial:
+            redact_text(sample)
+        self.assertLess(time.monotonic() - start, 2.0)
+
+        # Deeply nested JSON arrays must fall back cleanly instead of raising
+        # RecursionError.
+        deep_token = f"{_YA29}a0AfH6SMB_bracket_secret"
+        deep_brackets = "[" * 1500 + f'"{deep_token}"' + "]" * 1500
+        redacted_brackets = redact_text(deep_brackets)
+        self.assertNotIn(deep_token, redacted_brackets)
+        self.assertIn(REDACTED_TOKEN, redacted_brackets)
+
+    def test_redact_value_handles_containers_scalars_and_identity(self):
+        self.assertEqual(redact_text(""), "")
+        self.assertIsNone(redact_text(None))
+        for scalar in (None, 42, 3.5, True, pd.NA):
+            self.assertIs(redact_value(scalar), scalar)
+
+        clean = {"a": [1, ("safe", "text")]}
+        self.assertIs(redact_value(clean), clean)
+
+        token = f"{_YA29}a0AfH6SMB_tuple_secret"
+        dirty = {
+            "private_key": "raw-secret",
+            "authorization": "Bearer opaque-value-12345",
+            "items": (token, "keep"),
+        }
+        snapshot = copy.deepcopy(dirty)
+        redacted = redact_value(dirty)
+        self.assertEqual(dirty, snapshot)
+        self.assertEqual(redacted["private_key"], REDACTED_PRIVATE_KEY)
+        self.assertEqual(redacted["authorization"], f"Bearer {REDACTED_TOKEN}")
+        self.assertIsInstance(redacted["items"], tuple)
+        self.assertEqual(redacted["items"], (REDACTED_TOKEN, "keep"))
 
     def test_redact_dataframe_preserves_dtypes_and_does_not_mutate_input(self):
         pem = self.keys["rsa_2048_pkcs8"]
@@ -591,6 +669,17 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
                 pd.NaT,
                 datetime.datetime(2026, 1, 2),
             ]),
+            "cat_col": pd.Series(
+                [pem, self.keys["rsa_2048_pkcs1"], "clean"], dtype="category"
+            ),
+            "private_key": pd.Series(
+                ["raw-non-pem-secret", "", "projects/p/secrets/s"],
+                dtype="string",
+            ),
+            "authorization": pd.Series(
+                ["Bearer opaque-secret-12345", "Bearer <TOKEN>", ""],
+                dtype="string",
+            ),
         })
         original_snapshot = df.copy(deep=True)
 
@@ -604,7 +693,26 @@ class RedactTextPrivateKeyTest(unittest.TestCase):
         self.assertEqual(
             redacted["obj_col"].iloc[0], {"private_key": REDACTED_PRIVATE_KEY}
         )
-        self.assertEqual(redacted.dtypes.to_dict(), df.dtypes.to_dict())
+        self.assertEqual(
+            redacted["cat_col"].iloc[0].strip(), REDACTED_PRIVATE_KEY
+        )
+        self.assertEqual(
+            redacted["cat_col"].iloc[1].strip(), REDACTED_PRIVATE_KEY
+        )
+        self.assertEqual(redacted["cat_col"].iloc[2], "clean")
+        self.assertEqual(
+            redacted["private_key"].iloc[0], REDACTED_PRIVATE_KEY
+        )
+        self.assertEqual(redacted["private_key"].iloc[1], "")
+        self.assertEqual(
+            redacted["private_key"].iloc[2], "projects/p/secrets/s"
+        )
+        self.assertEqual(
+            redacted["authorization"].iloc[0], f"Bearer {REDACTED_TOKEN}"
+        )
+        self.assertEqual(redacted["authorization"].iloc[1], "Bearer <TOKEN>")
+        for col in ("str_col", "obj_col", "int_col", "flt_col", "bool_col", "dt_col"):
+            self.assertEqual(redacted[col].dtype, df[col].dtype)
         # Input DataFrame must remain unmutated.
         self.assertEqual(df["str_col"].iloc[0], original_snapshot["str_col"].iloc[0])
         self.assertEqual(df["obj_col"].iloc[0]["private_key"], pem)
@@ -711,6 +819,9 @@ class ReporterWriteTimeRedactionTest(unittest.TestCase):
         with patch("reporting.bqstore._MAX_STREAMING_REQUEST_BYTES", 320):
             reporter.store(oversized_df, STORETYPE.EVALS)
         trunc_row = mock_client.insert_rows_json.call_args.args[1][0]
+        self.assertTrue(
+            trunc_row["conversation_history"].endswith(_TRUNCATION_SUFFIX)
+        )
         self.assertNotIn("PRIVATE KEY", trunc_row["conversation_history"])
         self.assertNotIn(
             pem.splitlines()[1][:16], trunc_row["conversation_history"]
@@ -822,23 +933,26 @@ class ReporterWriteTimeRedactionTest(unittest.TestCase):
             )
             inboxes[msg.correlation_id].put(reply)
 
-        thread = threading.Thread(target=responder)
+        thread = threading.Thread(target=responder, daemon=True)
         thread.start()
-
-        reporter = RemoteReporter(
-            "bigquery",
-            {"timeout_seconds": 5.0},
-            job_id="job-remote",
-            run_time=self.run_time,
-            session_id=session_id,
-        )
-        df = pd.DataFrame([{
-            "eval_id": "s1",
-            "conversation_history": json.dumps([{"user": "u", "agent": pem}]),
-            "stdout": "Authorization: Bearer remote-secret-bearer-token",
-        }])
-        reporter.store(df, STORETYPE.EVALS)
-        thread.join(timeout=3.0)
+        try:
+            reporter = RemoteReporter(
+                "bigquery",
+                {"timeout_seconds": 5.0},
+                job_id="job-remote",
+                run_time=self.run_time,
+                session_id=session_id,
+            )
+            df = pd.DataFrame([{
+                "eval_id": "s1",
+                "conversation_history": json.dumps([
+                    {"user": "u", "agent": pem}
+                ]),
+                "stdout": "Authorization: Bearer remote-secret-bearer-token",
+            }])
+            reporter.store(df, STORETYPE.EVALS)
+        finally:
+            thread.join(timeout=3.0)
 
         rows = json.loads(captured_json["results"])
         parsed_history = json.loads(rows[0]["conversation_history"])
