@@ -1,0 +1,4 @@
+# Use the case pod's Workload Identity and the metadata project's quota.
+generator: agy_cli
+model: "Gemini 3.1 Pro (Low)"
+timeout: "20m"
