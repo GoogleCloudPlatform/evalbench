@@ -30,7 +30,7 @@ class State:
     cache_cleared_message: str = ""
     ai_summary: str = ""
     is_summarizing: bool = False
-    ai_score: float = 0.0
+    ai_score: float | None = None
     status_agent_tab: str = "Gemini"
     list_agent_tab: str = "Gemini"
     trends_agent_tab: str = "Gemini"
@@ -208,6 +208,56 @@ def get_eval_details(results_dir, dir_name):
     return details
 
 
+def _usable_summary(text):
+    if not isinstance(text, str):
+        return ""
+    stripped = text.strip()
+    if not stripped or stripped == "N/A" or stripped.startswith("Error"):
+        return ""
+    return text
+
+
+def _job_ai_result(results_dir, job_id):
+    """Prefer the per-job result, which can be ready before the index updates."""
+    summary = precompute_trends.read_ai_summary(results_dir, job_id)
+    score = precompute_trends.parse_ai_score(summary)
+    if score is not None:
+        return summary, score
+
+    # Older writers also saved error messages or N/A as summaries.
+    summary = _usable_summary(summary)
+    path = os.path.join(results_dir, "trends_cache.csv")
+    wanted = {"job_id", "ai_score", "ai_summary", "ai_attempts"}
+    try:
+        with pd.read_csv(
+            path, usecols=lambda c: c in wanted, dtype={"job_id": str}, chunksize=1000
+        ) as chunks:
+            for chunk in chunks:
+                if "job_id" not in chunk.columns:
+                    break
+                matches = chunk[chunk["job_id"] == job_id]
+                if matches.empty:
+                    continue
+                row = matches.iloc[0]
+                if not summary:
+                    summary = _usable_summary(row.get("ai_summary"))
+                score = precompute_trends.parse_ai_score(summary)
+                # Legacy writers used zero for missing scores as well as real zeros.
+                if score is None:
+                    raw_score = pd.to_numeric(row.get("ai_score"), errors="coerce")
+                    attempts = pd.to_numeric(row.get("ai_attempts"), errors="coerce")
+                    if pd.notna(raw_score):
+                        value = float(raw_score)
+                        if 0 < value <= 100 or (value == 0 and pd.notna(attempts)):
+                            score = value
+                break
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError) as error:
+        logging.error("Error reading AI summary from cache: %s", error)
+    return summary, score
+
+
 def get_color_for_pct(val_str):
     if not val_str or not val_str.endswith("%"):
         return "#334155"  # Default color
@@ -243,6 +293,8 @@ def on_load(e: me.LoadEvent):
     job_id = me.query_params.get("job_id") or me.query_params.get("jobid")
     if job_id and run_index.is_run_directory(results_dir, job_id):
         state.selected_directory = job_id
+        state.ai_summary = ""
+        state.ai_score = None
 
     tab = me.query_params.get("tab")
     eval1 = me.query_params.get("eval1")
@@ -2055,9 +2107,13 @@ def render_app_content():
                 "Rejected the run directory %r.", state.selected_directory
             )
             state.selected_directory = ""
+            state.ai_summary = ""
+            state.ai_score = None
 
         def on_title_click(e: me.ClickEvent):
             state.selected_directory = ""
+            state.ai_summary = ""
+            state.ai_score = None
             state.conversation_index = 0
             me.navigate("/")
 
@@ -2200,16 +2256,13 @@ def render_app_content():
                         results_dir, state.selected_directory
                     )
                     if not run_dir:
+                        state.ai_score = None
                         state.ai_summary = "Error: invalid run directory."
                         return
                     from summarizer import summarize_eval_scoring
 
-                    state.ai_summary = summarize_eval_scoring(run_dir)
-                    # Parse score
-                    import re
-                    match = re.search(r"\*\*General Score:\s*(\d+(\.\d+)?)[^*]*\*\*", state.ai_summary)
-                    if match:
-                        state.ai_score = float(match.group(1))
+                    state.ai_summary = summarize_eval_scoring(run_dir) or ""
+                    state.ai_score = precompute_trends.parse_ai_score(state.ai_summary)
 
                 def on_info_click(e: me.ClickEvent):
                     state = me.state(State)
@@ -2257,7 +2310,7 @@ def render_app_content():
                 config_path = os.path.join(
                     results_dir, state.selected_directory, "configs.csv"
                 )
-                interesting_configs = {}
+                interesting_configs = {"Eval ID": state.selected_directory}
                 if os.path.exists(config_path):
                     try:
                         config_df = pd.read_csv(config_path)
@@ -2307,44 +2360,14 @@ def render_app_content():
                     me.divider()
                     me.text("AI Summary", type="headline-5")
 
-                    if not state.ai_summary and state.selected_directory:
-                        # The cache only carries summaries for the recent window.
-                        state.ai_summary = precompute_trends.read_ai_summary(
+                    if not state.ai_summary and state.ai_score is None:
+                        state.ai_summary, state.ai_score = _job_ai_result(
                             results_dir, state.selected_directory
                         )
-
-                        trends_cache_file = os.path.join(results_dir, "trends_cache.csv")
-                        if os.path.exists(trends_cache_file):
-                            try:
-                                wanted = ['job_id', 'ai_score']
-                                if not state.ai_summary:
-                                    wanted.append('ai_summary')
-                                cache_df = pd.read_csv(
-                                    trends_cache_file, usecols=lambda c: c in wanted
-                                )
-                                run_data = cache_df[cache_df['job_id'] == state.selected_directory]
-                                if not state.ai_summary and not run_data.empty and 'ai_summary' in run_data.columns:
-                                    summary = run_data['ai_summary'].values[0]
-                                    if not pd.isna(summary) and summary != "N/A":
-                                        state.ai_summary = summary
-                                if not run_data.empty and 'ai_score' in run_data.columns:
-                                    score = run_data['ai_score'].values[0]
-                                    if not pd.isna(score):
-                                        state.ai_score = float(score)
-
-                                # Fallback if score was not parsed correctly in cache
-                                if state.ai_score == 0.0 and state.ai_summary:
-                                    import re
-                                    match = re.search(r"General Score:.*?(\d+(\.\d+)?)", state.ai_summary)
-                                    if match:
-                                        state.ai_score = float(match.group(1))
-                            except Exception as e:
-                                logging.error(f"Error reading AI summary from cache: {e}")
-
-                    if not state.ai_summary:
+                    if not state.ai_summary or state.ai_summary.startswith("Error"):
                         me.button("Generate AI Summary", on_click=on_generate_summary_click)
 
-                    if state.ai_summary:
+                    if state.ai_score is not None:
                         with me.box(style=me.Style(display="flex", align_items="flex-start", margin=me.Margin(bottom="8px"))):
                             me.text(f"General Score: {state.ai_score}", type="headline-6")
                             with me.box(style=me.Style(margin=me.Margin(left="2px"), cursor="pointer"), on_click=on_info_click):
@@ -2353,10 +2376,11 @@ def render_app_content():
                         if state.show_formula:
                             me.text("Formula: 0.4 * goal_completion + 0.2 * trajectory_matcher + 0.2 * behavioral_metrics + 0.2 * parameter_analysis", style=me.Style(font_size="14px", color="#6b7280", margin=me.Margin(bottom="16px")))
 
-                        # Strip score from summary if present to avoid duplication
-                        import re
-                        clean_summary = re.sub(r"^\s*\*\*General Score:\s*\d+(\.\d+)?[^*]*\*\*\s*", "", state.ai_summary)
-                        me.markdown(clean_summary)
+                    summary = state.ai_summary
+                    if precompute_trends.parse_ai_score(summary) is not None:
+                        summary = summary.strip().partition("\n")[2].lstrip()
+                    if summary:
+                        me.markdown(summary)
 
                 elif selected_tab == "Stability":
 
