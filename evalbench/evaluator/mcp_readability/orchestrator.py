@@ -35,10 +35,14 @@ import threading
 
 from evaluator.orchestrator import Orchestrator
 from generators.models import get_generator
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from scorers.mcp_readability.fingerprint import tool_fingerprints
 from scorers.mcp_readability.registry import SCORER_REGISTRY
 from scorers.mcp_readability.scoring import EndpointContext
-from util.config import load_yaml_config
+from util.config import load_yaml_config, redact_secrets
 
 from evaluator.mcp_readability import exceptions as exceptions_mod
 
@@ -117,7 +121,19 @@ class McpReadabilityOrchestrator(Orchestrator):
         if not endpoints_config:
             raise ValueError("mcp_readability requires 'endpoints_config'")
         parsed = load_yaml_config(endpoints_config) or {}
-        self.endpoints = parsed.get("endpoints") or []
+        if not isinstance(parsed, dict):
+            raise McpToolsInvalidConfigError(
+                "mcp_readability: endpoints_config must be a mapping"
+            )
+        raw_endpoints = parsed.get("endpoints")
+        if raw_endpoints is None:
+            self.endpoints = []
+        elif not isinstance(raw_endpoints, list):
+            raise McpToolsInvalidConfigError(
+                "mcp_readability: 'endpoints' must be a list"
+            )
+        else:
+            self.endpoints = raw_endpoints
         if not self.endpoints:
             logging.warning(
                 "mcp_readability: no endpoints found in %s", endpoints_config
@@ -243,6 +259,10 @@ class McpReadabilityOrchestrator(Orchestrator):
 
         Any failure propagates (fail-fast); the run aborts and nothing persists.
         """
+        if not isinstance(endpoint, dict):
+            raise McpToolsInvalidConfigError(
+                "mcp_readability: each endpoint entry must be a mapping"
+            )
         product_name = endpoint.get("product_name", "")
         endpoint_type = _validate_endpoint_type(endpoint.get("endpoint_type"))
         endpoint_url = self._endpoint_ref(endpoint)
@@ -286,11 +306,19 @@ class McpReadabilityOrchestrator(Orchestrator):
                         "comparison_error": None,
                     }
                 )
+        except (McpToolsNotPermittedError, McpToolsInvalidConfigError) as e:
+            logging.warning(
+                "mcp_readability: rejected endpoint %s (%s): %s",
+                product_name,
+                redact_secrets(endpoint_url),
+                e,
+            )
+            raise
         except Exception:
             logging.exception(
                 "mcp_readability: check failed for %s (%s); aborting run.",
                 product_name,
-                endpoint_url,
+                redact_secrets(endpoint_url),
             )
             raise
 
@@ -307,8 +335,16 @@ class McpReadabilityOrchestrator(Orchestrator):
         the score-row id. Falls back to the file ``path`` for offline sources
         (which have no ``url``) so distinct endpoints don't collapse to "".
         """
-        src = endpoint.get("tools_source") or {}
-        return src.get("url") or src.get("path") or ""
+        src = endpoint.get("tools_source")
+        if not isinstance(src, dict):
+            return ""
+        url = src.get("url")
+        if isinstance(url, str) and url:
+            return url
+        path = src.get("path")
+        if isinstance(path, str) and path:
+            return path
+        return ""
 
     @staticmethod
     def _dump_temp_json(rows) -> str:
@@ -323,6 +359,10 @@ class McpReadabilityOrchestrator(Orchestrator):
             return list(self.endpoints)
         kept = []
         for ep in self.endpoints:
+            if not isinstance(ep, dict):
+                raise McpToolsInvalidConfigError(
+                    "mcp_readability: each endpoint entry must be a mapping"
+                )
             if _validate_endpoint_type(ep.get("endpoint_type")) in (
                 self.endpoint_type_filter
             ):
