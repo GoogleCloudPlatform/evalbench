@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sys
@@ -8,39 +9,39 @@ import pytest
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generators.models.gemini_cli import GeminiCliGenerator
+from util.safepath import SessionPathConfinementError
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
-@patch('generators.models.gemini_cli.os.path.exists')
 @patch('generators.models.gemini_cli.shutil.copytree')
 @patch('generators.models.gemini_cli.shutil.rmtree')
 def test_setup_single_skill_string(
     mock_rmtree,
     mock_copytree,
-    mock_exists,
     mock_run,
+    tmp_path,
     monkeypatch,
 ):
-    real_home = "/fake/real_home"
-    real_skill_path = os.path.join(real_home, ".gemini", "skills", "my-single-skill")
+    real_home = tmp_path / "real_home"
+    real_skill_path = real_home / ".gemini" / "skills" / "my-single-skill"
+    real_skill_path.mkdir(parents=True)
 
-    mock_exists.side_effect = lambda path: path == real_skill_path
     mock_run.return_value = MagicMock(returncode=0, stdout="fake-token")
 
     config = {"setup": {"skills": ["my-single-skill"]}}
 
-    monkeypatch.setenv("HOME", real_home)
-    with (
-        patch('generators.models.gemini_cli.os.makedirs'),
-        patch('generators.models.gemini_cli.open', create=True),
-    ):
-        GeminiCliGenerator(config)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    GeminiCliGenerator(config)
 
-    expected_fake_home = os.path.abspath(os.path.join(".venv", "fake_home"))
+    expected_fake_home = os.path.realpath(os.path.join(".venv", "fake_home"))
     expected_fake_skill_path = os.path.join(
         expected_fake_home, ".gemini", "skills", "my-single-skill"
     )
-    mock_copytree.assert_called_once_with(real_skill_path, expected_fake_skill_path)
+    mock_copytree.assert_called_once_with(
+        os.path.realpath(str(real_skill_path)), expected_fake_skill_path
+    )
 
 
 def test_skill_content_preserved(tmp_path, monkeypatch):
@@ -72,39 +73,37 @@ def test_skill_content_preserved(tmp_path, monkeypatch):
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
-@patch('generators.models.gemini_cli.os.path.exists')
 @patch('generators.models.gemini_cli.shutil.copytree')
 @patch('generators.models.gemini_cli.shutil.rmtree')
 def test_setup_multiple_skills_string(
     mock_rmtree,
     mock_copytree,
-    mock_exists,
     mock_run,
+    tmp_path,
     monkeypatch,
 ):
-    real_home = "/fake/real_home"
-    skill_a_path = os.path.join(real_home, ".gemini", "skills", "skill-A")
-    skill_b_path = os.path.join(real_home, ".gemini", "skills", "skill-B")
+    real_home = tmp_path / "real_home"
+    skill_a_path = real_home / ".gemini" / "skills" / "skill-A"
+    skill_b_path = real_home / ".gemini" / "skills" / "skill-B"
+    skill_a_path.mkdir(parents=True)
+    skill_b_path.mkdir(parents=True)
 
-    mock_exists.side_effect = lambda path: path in (skill_a_path, skill_b_path)
     mock_run.return_value = MagicMock(returncode=0, stdout="fake-token")
 
     config = {"setup": {"skills": ["skill-A", "skill-B"]}}
 
-    monkeypatch.setenv("HOME", real_home)
-    with (
-        patch('generators.models.gemini_cli.os.makedirs'),
-        patch('generators.models.gemini_cli.open', create=True),
-    ):
-        GeminiCliGenerator(config)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    GeminiCliGenerator(config)
 
-    expected_fake_home = os.path.abspath(os.path.join(".venv", "fake_home"))
+    expected_fake_home = os.path.realpath(os.path.join(".venv", "fake_home"))
     expected_fake_a = os.path.join(expected_fake_home, ".gemini", "skills", "skill-A")
     expected_fake_b = os.path.join(expected_fake_home, ".gemini", "skills", "skill-B")
 
     assert mock_copytree.call_count == 2
-    mock_copytree.assert_any_call(skill_a_path, expected_fake_a)
-    mock_copytree.assert_any_call(skill_b_path, expected_fake_b)
+    mock_copytree.assert_any_call(os.path.realpath(str(skill_a_path)), expected_fake_a)
+    mock_copytree.assert_any_call(os.path.realpath(str(skill_b_path)), expected_fake_b)
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
@@ -518,3 +517,467 @@ def test_setup_mcp_servers_allows_googleapis_and_non_google_auth(tmp_path):
 
     written = json.loads(settings_path.read_text())
     assert written["mcpServers"] == mcp_servers
+
+
+def _make_skill_test_generator(tmp_path, monkeypatch, work_dir=None, real_home=None):
+    """Creates a GeminiCliGenerator rooted in tmp_path with separate real_home."""
+    real_home = real_home or (tmp_path / "real_home")
+    real_home.mkdir(parents=True, exist_ok=True)
+    work_dir = work_dir or tmp_path
+    work_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    return GeminiCliGenerator({}), real_home, work_dir / ".venv" / "fake_home" / ".gemini" / "skills"
+
+
+@pytest.mark.parametrize("bad_name", [
+    "", "   ", ".", "..", "../outside", "../../../outside",
+    "sub/../../outside", "..\\outside", "nested/skill", "nested\\skill",
+    "my-skill/", "/tmp/outside", "skill\x00name",
+], ids=[
+    "empty", "whitespace", "dot", "dotdot", "parent_traversal", "deep_traversal",
+    "mixed_traversal", "backslash_traversal", "nested_slash", "nested_backslash",
+    "trailing_slash", "absolute_path", "nul_byte",
+])
+def test_setup_skills_rejects_invalid_skill_names(tmp_path, monkeypatch, bad_name):
+    generator, _, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+
+    with pytest.raises(SessionPathConfinementError, match="Invalid skill name"):
+        generator._setup_skills([bad_name])
+
+    assert list(fake_skills_dir.iterdir()) == []
+
+
+def test_setup_skills_blocks_absolute_path_delete(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    marker = outside_dir / "keep.txt"
+    marker.write_text("keep")
+
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+
+    with pytest.raises(SessionPathConfinementError, match="Invalid skill name"):
+        generator._setup_skills([str(outside_dir)])
+
+    assert outside_dir.is_dir()
+    assert marker.read_text() == "keep"
+
+
+def test_setup_skills_blocks_relative_traversal_copy(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "data.txt").write_text("private")
+
+    work_dir = tmp_path / "deep" / "sandbox" / "root"
+    generator, real_home, _ = _make_skill_test_generator(
+        tmp_path, monkeypatch, work_dir=work_dir
+    )
+    (real_home / ".gemini" / "skills").mkdir(parents=True)
+
+    with pytest.raises(SessionPathConfinementError, match="Invalid skill name"):
+        generator._setup_skills(["../../../outside_dir"])
+
+    assert (outside_dir / "data.txt").read_text() == "private"
+    assert list((work_dir / ".venv" / "fake_home").rglob("data.txt")) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
+def test_setup_skills_rejects_symlinked_source_skill(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "data.txt").write_text("private")
+
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skills_dir = real_home / ".gemini" / "skills"
+    real_skill = real_skills_dir / "real-skill"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Real skill")
+
+    os.symlink(outside_dir, real_skills_dir / "linked-outside")
+    os.symlink(real_skill, real_skills_dir / "linked-sibling")
+
+    for name in ("linked-outside", "linked-sibling"):
+        with pytest.raises(
+            SessionPathConfinementError, match="symlinked skill path"
+        ) as exc_info:
+            generator._setup_skills([name])
+        assert str(tmp_path) not in str(exc_info.value)
+
+    assert list(fake_skills_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
+def test_setup_skills_rejects_symlinked_destination_skill(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_marker = outside_dir / "keep.txt"
+    outside_marker.write_text("keep")
+
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+
+    sibling_skill = fake_skills_dir / "sibling-skill"
+    sibling_skill.mkdir()
+    sibling_marker = sibling_skill / "keep.txt"
+    sibling_marker.write_text("sibling")
+
+    dest_link = fake_skills_dir / "my-skill"
+    for target in (outside_dir, sibling_skill, outside_dir / "missing"):
+        if dest_link.is_symlink():
+            dest_link.unlink()
+        os.symlink(target, dest_link)
+        with pytest.raises(
+            SessionPathConfinementError, match="symlinked skill path"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+        assert str(tmp_path) not in str(exc_info.value)
+
+    assert outside_marker.read_text() == "keep"
+    assert sibling_marker.read_text() == "sibling"
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
+def test_setup_skills_rejects_symlinked_sandbox_directories(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    marker = outside_dir / "my-skill" / "keep.txt"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("keep")
+
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+
+    fake_skills_dir.rmdir()
+    os.symlink(outside_dir, fake_skills_dir)
+    with pytest.raises(
+        SessionPathConfinementError, match="symlinked skills directory"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert marker.read_text() == "keep"
+
+    fake_skills_dir.unlink()
+    gemini_home = fake_skills_dir.parent
+    for child in list(gemini_home.iterdir()):
+        child.rmdir() if child.is_dir() else child.unlink()
+    gemini_home.rmdir()
+    os.symlink(outside_dir, gemini_home)
+    with pytest.raises(
+        SessionPathConfinementError, match="symlinked gemini directory"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert marker.read_text() == "keep"
+
+    gemini_home.unlink()
+    fake_home = gemini_home.parent
+    fake_home.rmdir()
+    os.symlink(outside_dir, fake_home)
+    with pytest.raises(
+        SessionPathConfinementError, match="symlinked fake home"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert marker.read_text() == "keep"
+
+
+def test_setup_skills_wraps_contained_path_error_without_host_paths(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    generator.skills_dir = str(outside_dir)
+
+    with pytest.raises(
+        SessionPathConfinementError, match="escapes fake home"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
+@pytest.mark.parametrize("link_kind", [
+    "outside_file", "outside_dir", "dangling_outside",
+    "dangling_internal", "internal_dir", "parent_loop", "self_loop",
+])
+def test_setup_skills_rejects_unsafe_inner_symlinks(tmp_path, monkeypatch, link_kind):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "data.txt"
+    outside_file.write_text("private")
+
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    sub_dir = real_skill / "sub"
+    sub_dir.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+
+    existing_dest = fake_skills_dir / "my-skill"
+    existing_dest.mkdir(parents=True)
+    existing_marker = existing_dest / "keep.txt"
+    existing_marker.write_text("existing")
+
+    links = {
+        "outside_file": (outside_file, real_skill / "escape.txt"),
+        "outside_dir": (outside_dir, real_skill / "escape_dir"),
+        "dangling_outside": (outside_dir / "missing.txt", real_skill / "dangling.txt"),
+        "dangling_internal": ("missing.txt", real_skill / "dangling_internal.txt"),
+        "internal_dir": ("sub", real_skill / "sub_alias"),
+        "parent_loop": ("..", sub_dir / "loop"),
+        "self_loop": (".", sub_dir / "loop"),
+    }
+    target, link_path = links[link_kind]
+    os.symlink(target, link_path)
+
+    with pytest.raises(SessionPathConfinementError) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert existing_marker.read_text() == "existing"
+
+
+def test_setup_skills_rejects_non_directory_source_skill(tmp_path, monkeypatch):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skills_dir = real_home / ".gemini" / "skills"
+    real_skills_dir.mkdir(parents=True)
+    (real_skills_dir / "my-skill").write_text("not a directory")
+
+    existing_dest = fake_skills_dir / "my-skill"
+    existing_dest.mkdir(parents=True)
+    existing_marker = existing_dest / "keep.txt"
+    existing_marker.write_text("existing")
+
+    with pytest.raises(
+        SessionPathConfinementError, match="not a directory"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert existing_marker.read_text() == "existing"
+
+
+@pytest.mark.skipif(
+    not (hasattr(os, "symlink") and hasattr(os, "mkfifo")),
+    reason="symlinks or FIFOs not supported",
+)
+def test_setup_skills_handles_fifo_in_source_and_destination(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+
+    # Non-directory special file at destination is unlinked and replaced.
+    dest = fake_skills_dir / "my-skill"
+    os.mkfifo(dest)
+    generator._setup_skills(["my-skill"])
+    assert dest.is_dir()
+    assert (dest / "SKILL.md").read_text() == "# Skill"
+
+    # Symlink to a FIFO in a subdirectory hits the symlink target check first
+    # (top-down walk visits the root symlink before the child FIFO).
+    sub = real_skill / "sub"
+    sub.mkdir()
+    os.mkfifo(sub / "pipe")
+    pipe_link = real_skill / "pipe_link"
+    os.symlink("sub/pipe", pipe_link)
+    with pytest.raises(
+        SessionPathConfinementError, match="non-file symlink target"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Skill"
+
+    # Removing the symlink leaves the direct FIFO, which is rejected as unsupported.
+    pipe_link.unlink()
+    with pytest.raises(
+        SessionPathConfinementError, match="unsupported entry"
+    ) as exc_info:
+        generator._setup_skills(["my-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Skill"
+
+    # Top-level FIFO as source skill is rejected as non-directory.
+    fifo_skill = real_home / ".gemini" / "skills" / "fifo-skill"
+    os.mkfifo(fifo_skill)
+    with pytest.raises(
+        SessionPathConfinementError, match="not a directory"
+    ) as exc_info:
+        generator._setup_skills(["fifo-skill"])
+    assert str(tmp_path) not in str(exc_info.value)
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks not supported")
+def test_setup_skills_allows_internal_file_symlink_and_replaces_existing_dir(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    bin_dir = real_skill / "scripts" / "bin"
+    bin_dir.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+    (real_skill / "scripts" / "run.sh").write_text("echo ok")
+    os.symlink("../run.sh", bin_dir / "run")
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_marker = outside_dir / "keep.txt"
+    outside_marker.write_text("keep")
+
+    existing_dest = fake_skills_dir / "my-skill"
+    existing_dest.mkdir(parents=True)
+    (existing_dest / "stale.txt").write_text("stale")
+    os.symlink(outside_dir, existing_dest / "inner_link")
+
+    generator._setup_skills(["my-skill"])
+
+    assert outside_marker.read_text() == "keep"
+    assert not (existing_dest / "stale.txt").exists()
+    assert (existing_dest / "SKILL.md").read_text() == "# Skill"
+    assert (existing_dest / "scripts" / "bin" / "run").read_text() == "echo ok"
+
+
+def test_setup_skills_replaces_file_skips_same_path_and_ignores_missing(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("# Skill")
+
+    dest = fake_skills_dir / "my-skill"
+    dest.write_text("not a directory")
+    generator._setup_skills(["my-skill", "nonexistent-skill"])
+    assert dest.is_dir()
+    assert (dest / "SKILL.md").read_text() == "# Skill"
+
+    fake_home = tmp_path / ".venv" / "fake_home"
+    same_home_gen, _, _ = _make_skill_test_generator(
+        tmp_path, monkeypatch, real_home=fake_home
+    )
+    same_home_gen._setup_skills(["my-skill"])
+    assert (dest / "SKILL.md").read_text() == "# Skill"
+
+
+def test_init_rejects_unsafe_string_skill_before_touching_host(tmp_path, monkeypatch):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    marker = outside_dir / "keep.txt"
+    marker.write_text("keep")
+
+    real_home = tmp_path / "real_home"
+    real_home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+
+    with patch(
+        "generators.models.gemini_cli.subprocess.run",
+        return_value=MagicMock(returncode=0, stdout="fake-token"),
+    ):
+        with pytest.raises(SessionPathConfinementError, match="Invalid skill name"):
+            GeminiCliGenerator({"setup": {"skills": [str(outside_dir)]}})
+
+    assert outside_dir.is_dir()
+    assert marker.read_text() == "keep"
+
+
+def test_setup_skills_rejects_overlong_skill_name_without_host_path(
+    tmp_path, monkeypatch
+):
+    generator, _, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
+    long_name = "a" * 300
+
+    with pytest.raises(
+        SessionPathConfinementError, match="exceeds maximum length"
+    ) as exc_info:
+        generator._setup_skills([long_name])
+
+    msg = str(exc_info.value)
+    assert str(tmp_path) not in msg
+    assert long_name not in msg
+    assert list(fake_skills_dir.iterdir()) == []
+
+
+def test_setup_skills_wraps_lstat_oserror_on_skill_root_without_host_path(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(
+        tmp_path, monkeypatch
+    )
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    real_skill.mkdir(parents=True)
+    dest = fake_skills_dir / "my-skill"
+    dest.mkdir(parents=True)
+    (dest / "SKILL.md").write_text("# Keep")
+
+    real_skill_resolved = os.path.realpath(str(real_skill))
+    orig_lstat = os.lstat
+
+    def _failing_lstat(path, *args, **kwargs):
+        if os.fspath(path) == real_skill_resolved:
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(real_skill))
+        return orig_lstat(path, *args, **kwargs)
+
+    with patch("generators.models.gemini_cli.os.lstat", side_effect=_failing_lstat):
+        with pytest.raises(
+            SessionPathConfinementError, match="Unable to inspect skill path"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Keep"
+
+
+def test_setup_skills_fails_on_unreadable_subdir_or_entry_before_deleting_dest(
+    tmp_path, monkeypatch
+):
+    generator, real_home, fake_skills_dir = _make_skill_test_generator(
+        tmp_path, monkeypatch
+    )
+    real_skill = real_home / ".gemini" / "skills" / "my-skill"
+    sub = real_skill / "restricted"
+    sub.mkdir(parents=True)
+    entry = real_skill / "SKILL.md"
+    entry.write_text("# New")
+
+    dest = fake_skills_dir / "my-skill"
+    dest.mkdir(parents=True)
+    (dest / "SKILL.md").write_text("# Keep")
+
+    sub_resolved = os.path.realpath(str(sub))
+    orig_scandir = os.scandir
+
+    def _failing_scandir(path=".", *args, **kwargs):
+        if os.fspath(path) == sub_resolved:
+            raise PermissionError(errno.EACCES, "Permission denied", str(sub))
+        return orig_scandir(path, *args, **kwargs)
+
+    with patch("os.scandir", side_effect=_failing_scandir):
+        with pytest.raises(
+            SessionPathConfinementError, match="Unable to inspect skill directory"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Keep"
+
+    entry_resolved = os.path.realpath(str(entry))
+    orig_lstat = os.lstat
+
+    def _failing_entry_lstat(path, *args, **kwargs):
+        if os.fspath(path) == entry_resolved:
+            raise PermissionError(errno.EACCES, "Permission denied", str(entry))
+        return orig_lstat(path, *args, **kwargs)
+
+    with patch("generators.models.gemini_cli.os.lstat", side_effect=_failing_entry_lstat):
+        with pytest.raises(
+            SessionPathConfinementError, match="Unable to inspect skill entry"
+        ) as exc_info:
+            generator._setup_skills(["my-skill"])
+
+    assert str(tmp_path) not in str(exc_info.value)
+    assert "SKILL.md" in str(exc_info.value)
+    assert (dest / "SKILL.md").read_text() == "# Keep"

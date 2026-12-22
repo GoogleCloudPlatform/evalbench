@@ -7,8 +7,8 @@ server pod, it packages each scenario (or each trial when `num_trials > 1`) as
 an `EvalCaseSpec`, dispatches it to a container on a worker pool (round-robin),
 and collects the rows the container produced.
 
-Claude Code and Gemini CLI each get a fresh sandbox home per case. All
-turns of a scenario run in the same container so the CLI can resume its session.
+Each case gets a fresh sandbox home. All turns of a scenario run in the
+same container so the CLI can resume its session.
 """
 
 from typing import Any, Optional
@@ -72,7 +72,7 @@ from util.safepath import (
 )
 from work.agentscorework import AgentScoreWork
 
-SUPPORTED_GENERATORS = frozenset({"claude_code", "gemini_cli"})
+SUPPORTED_GENERATORS = frozenset({"agy_cli", "claude_code", "gemini_cli"})
 
 # Max concurrent threads for server-side scoring of completed case rows.
 _SERVER_SCORING_MAX_WORKERS = 10
