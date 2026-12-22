@@ -1,6 +1,7 @@
 """Unit tests for mcp_client auth, scope extraction, and SSRF restrictions."""
 
 import socket
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -307,6 +308,16 @@ class _SingleStreamBackend(httpcore.AsyncNetworkBackend):
 class FetchToolsServerRestrictionsTest(unittest.TestCase):
     """Tests SSRF guard, URL/timeout validation, and stdio blocking in mcp_client."""
 
+    def setUp(self):
+        patcher = patch.object(netguard, "_mcp_tools_restricted", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_mcp_tools_error_is_unified_with_mcp_tools(self):
+        self.assertIs(McpToolsError, mcp_tools.McpToolsError)
+        self.assertTrue(issubclass(McpToolsNotPermittedError, McpToolsError))
+        self.assertTrue(issubclass(McpToolsInvalidConfigError, McpToolsError))
+
     def test_invalid_urls_and_timeouts_raise_invalid_config(self):
         for bad_url in (
             "",
@@ -420,26 +431,32 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
         class _HangingClient:
             async def __aenter__(self):
                 await anyio.sleep(5)
-                return None
+                return (MagicMock(), MagicMock(), None)
 
             async def __aexit__(self, *args):
                 return False
 
+        start = time.monotonic()
         with patch.object(
             mcp_client, "streamablehttp_client", return_value=_HangingClient()
         ):
-            with self.assertRaises(McpToolsError):
+            with self.assertRaises(McpToolsError) as raised:
                 fetch_tools_http("https://example.com/mcp", timeout=0.05)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertIn("TimeoutError", str(raised.exception))
 
     def test_unrestricted_http_error_redacts_url_credentials(self):
         with patch.object(
             mcp_client,
             "streamablehttp_client",
-            side_effect=RuntimeError("boom"),
+            side_effect=RuntimeError(
+                "boom for https://user:inner-secret@example.com/mcp"
+            ),
         ):
             with self.assertRaises(McpToolsError) as raised:
                 fetch_tools_http("https://user:top-secret@example.com/mcp")
         self.assertNotIn("top-secret", str(raised.exception))
+        self.assertNotIn("inner-secret", str(raised.exception))
 
     def test_restricted_stdio_blocked_before_process_launch(self):
         netguard.restrict_mcp_tools()

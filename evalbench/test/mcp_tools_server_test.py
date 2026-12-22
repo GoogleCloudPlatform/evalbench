@@ -29,6 +29,7 @@ from evaluator.mcp_readability.orchestrator import McpReadabilityOrchestrator  #
 from evalproto import (  # noqa: E402
     eval_config_pb2,
     eval_connect_pb2,
+    eval_request_pb2,
     eval_service_pb2_grpc,
 )
 from generators.models import mcp_tools  # noqa: E402
@@ -1268,6 +1269,65 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(
                     all(r.exc_info is None for r in handler.records)
                 )
+
+    async def test_eval_rpc_maps_dataset_quality_mcp_errors(self):
+        cases = [
+            (
+                "mcp_dq_http_scheme_session_01",
+                "http://169.254.169.254/mcp",
+                grpc.StatusCode.PERMISSION_DENIED,
+            ),
+            (
+                "mcp_dq_invalid_scheme_session_01",
+                "ftp://example.com/mcp",
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+        ]
+        wrapper_payload = json.dumps({
+            "scenarios": [{
+                "id": "dataset_quality",
+                "starting_prompt": "",
+                "all_cujs": [{"id": "c1", "starting_prompt": "list items"}],
+            }]
+        })
+
+        async def _dq_stream():
+            yield eval_request_pb2.EvalInputRequest(
+                id=1, payload=wrapper_payload
+            )
+
+        for session_id, url, expected_code in cases:
+            with self.subTest(session_id=session_id):
+                noop_yaml = yaml.safe_dump({"generator": "noop_agent"})
+                product_yaml = yaml.safe_dump({
+                    "setup": {"mcp_servers": {"target": {"httpUrl": url}}}
+                })
+                run_cfg = {
+                    "orchestrator": "agent",
+                    "model_config": "noop_model.yaml",
+                    "simulated_user_model_config": "noop_model.yaml",
+                    "scorers": {
+                        "dataset_quality": {
+                            "product_name": "Target",
+                            "model_config": "product_model.yaml",
+                            "sub_scorers": {"naming_distribution": {}},
+                        }
+                    },
+                }
+                resources = [
+                    eval_config_pb2.Google3Resources(
+                        address="noop_model.yaml",
+                        content=noop_yaml.encode("utf-8"),
+                    ),
+                    eval_config_pb2.Google3Resources(
+                        address="product_model.yaml",
+                        content=product_yaml.encode("utf-8"),
+                    ),
+                ]
+                metadata = await self._configure(session_id, run_cfg, resources)
+                with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                    await self.stub.Eval(_dq_stream(), metadata=metadata)
+                self.assertEqual(raised.exception.code(), expected_code)
 
 
 if __name__ == "__main__":

@@ -22,16 +22,13 @@ from util.config import redact_secrets
 from util.netguard import is_mcp_tools_restricted
 
 from .mcp_tools import (
+    McpToolsError,
     McpToolsInvalidConfigError,
     McpToolsNotPermittedError,
     _make_restricted_httpx_client_factory,
     _unwrap_mcp_tools_error,
     _validate_timeout,
 )
-
-
-class McpToolsError(Exception):
-    """Raised when a tools spec cannot be fetched or parsed."""
 
 
 def _format_error(e: BaseException) -> str:
@@ -283,7 +280,7 @@ def fetch_tools_http(
         if isinstance(e, Exception):
             err = _format_error(e)
             raise McpToolsError(
-                f"Failed to fetch tools from {redact_secrets(url)}: {err}"
+                redact_secrets(f"Failed to fetch tools from {url}: {err}")
             ) from e
         raise
 
