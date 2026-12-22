@@ -749,13 +749,13 @@ def _try_redact_json_str(text: str, stripped: str, depth: int) -> str | None:
     try:
         dumped = json.dumps(redacted_obj, ensure_ascii=False, allow_nan=False)
         dumped.encode("utf-8")
-    except ValueError:
-        return None
     except UnicodeEncodeError:
         try:
             return json.dumps(redacted_obj, ensure_ascii=True, allow_nan=False)
         except ValueError:
             return None
+    except ValueError:
+        return None
     return dumped.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
