@@ -1,0 +1,23 @@
+# Run one Antigravity CLI case per GKE Job. See docs/containerized_evals.md.
+dataset_config: datasets/agy-cli-tools/agy-cli-sandbox.evalset.json
+dataset_format: agent-format
+orchestrator: agent
+containerization: true
+eval_case_timeout: 30m
+
+# Remote runs must upload both model files as EvalConfig session resources.
+model_config: datasets/model_configs/agy_cli_sandbox_model.yaml
+# Replace the no-op user with a simulated user model for multi-turn cases.
+simulated_user_model_config: datasets/model_configs/noop_agent_model.yaml
+
+scorers:
+  trajectory_matcher:
+    # Count agy's built-in run_command tool even without an MCP server.
+    filter_native_tools: false
+  turn_count: {}
+  end_to_end_latency: {}
+  token_consumption: {}
+
+reporting:
+  csv:
+    output_directory: results

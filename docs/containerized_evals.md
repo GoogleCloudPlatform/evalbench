@@ -5,7 +5,7 @@ By default, agentic evaluations run every scenario as a subprocess inside the ev
 **Containerized execution** runs each eval case as its own short-lived Kubernetes Job on dedicated, autoscaling GKE worker node pools. Enable it per run config with `containerization: true` (or `containerization: {enabled: true}`).
 
 > [!NOTE]
-> Containerized execution supports **Gemini CLI** (`generator: gemini_cli`) and **Claude Code** (`generator: claude_code`) on the batch `agent` and `geminicli` orchestrators. Other generators, custom `generator_class` overrides, other orchestrators, and streaming evaluations raise `ValueError`.
+> Containerized execution supports **Antigravity CLI** (`generator: agy_cli`), **Claude Code** (`generator: claude_code`), and **Gemini CLI** (`generator: gemini_cli`) on the batch `agent` and `geminicli` orchestrators. Other generators, custom `generator_class` overrides, other orchestrators, and streaming evaluations raise `ValueError`.
 
 ## How it works
 
@@ -98,11 +98,17 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 
 ## Run config reference
 
-Choose the [Gemini CLI example](/datasets/gemini-cli-tools/example_run_containerized_config.yaml) or the [Claude Code example](/datasets/claude-code-tools/example_run_containerized_config.yaml). Remote gRPC containerized runs must upload `model_config` and `simulated_user_model_config` as `EvalConfig` session resources (the stock `evalbench/client/eval_client.py` does not upload resources).
+Choose the [Antigravity CLI example](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code example](/datasets/claude-code-tools/example_run_containerized_config.yaml), or [Gemini CLI example](/datasets/gemini-cli-tools/example_run_containerized_config.yaml). Each case starts with a fresh home directory. All turns in a case share that home and CLI session.
 
-The Gemini CLI example asks the agent to create a greeting file in its sandbox. The server scores the `write_file` tool call, not the file contents. Each case starts with a fresh home directory. All turns in a case share that home and CLI session.
+Remote gRPC runs must upload `model_config` and `simulated_user_model_config` as `EvalConfig` session resources (the stock `evalbench/client/eval_client.py` does not upload resources). For multi-turn scenarios, replace the no-op simulated user in the Antigravity and Gemini examples with a user model.
 
-The [Gemini CLI model config](/datasets/model_configs/gemini_cli_vertex_model.yaml) uses Vertex AI and the eval server's `GOOGLE_CLOUD_PROJECT`. Grant the case service account access to the model in that project. Workers need access to the npm registry for the configured `gemini_cli_version`. For multi-turn scenarios, replace the example's no-op `simulated_user_model_config` with a user model.
+The Antigravity example asks `agy` to run `echo evalbench-agy-ok` with `run_command`. It needs no MCP server. The trajectory score checks the tool name, not the command output or exit status.
+
+Each Antigravity case downloads the latest `agy` release and probes the model before the first turn. Workers need network access to the [installer](https://antigravity.google/cli/install.sh) and its downloads. The [model config](/datasets/model_configs/agy_cli_sandbox_model.yaml) uses Workload Identity and the metadata project for quota. The case service account needs access to the selected model. To use another quota project, set `env.GOOGLE_CLOUD_QUOTA_PROJECT` in the uploaded model YAML.
+
+The Gemini CLI example asks the agent to create a greeting file in its sandbox. The server scores the `write_file` tool call, not the file contents.
+
+The [Gemini CLI model config](/datasets/model_configs/gemini_cli_vertex_model.yaml) uses Vertex AI and the eval server's `GOOGLE_CLOUD_PROJECT`. Grant the case service account access to the model in that project. Workers need access to the npm registry for the configured `gemini_cli_version`.
 
 ### Remote run config setting
 
@@ -176,6 +182,7 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
 ## Related
 
 - [Agentic evaluations](/docs/agentic-evals.md)
+- [Antigravity CLI agent testing](/docs/agy_cli_agent_testing.md)
 - [Claude Code agent testing](/docs/claude_code_agent_testing.md)
 - [Gemini CLI agent testing](/docs/gemini_cli_agent_testing.md)
 - [Run config reference](/docs/configs/run-config.md)
