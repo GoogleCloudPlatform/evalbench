@@ -210,11 +210,13 @@ steps:
         CHILD_ACTIVE=1
         cleanup_child() {
           if [[ "$$CHILD_ACTIVE" -eq 1 ]]; then
+            CHILD_ACTIVE=0
             gcloud builds cancel "$$CHILD_ID" \
               --project="$PROJECT_ID" --region="$LOCATION" --quiet >/dev/null 2>&1 || true
           fi
         }
         trap cleanup_child EXIT
+        trap 'exit 143' TERM INT
 
         # Leave 60 s before the step timeout so failure prints RELEASE_RESULT
         # and cancels the child build cleanly.
@@ -566,8 +568,8 @@ substitutions:
   # The Build trigger took 15 to 26 min in 59 runs.
   _IMAGE_WAIT_SECONDS: '1800'
 
-# Sum of the step timeouts.
-timeout: '6120s'
+# Sum of the step timeouts (6120s) plus a 60s buffer.
+timeout: '6180s'
 
 options:
   logging: CLOUD_LOGGING_ONLY
