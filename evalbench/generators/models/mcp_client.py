@@ -98,10 +98,19 @@ _FORBIDDEN_RESTRICTED_HEADERS = frozenset({
 })
 
 
+_URL_QUERY_OR_FRAGMENT_RE = re.compile(r"(://[^\s?#'\"]*)[?#][^\s'\"]*")
+
+
+def _redact_error_text(text: str) -> str:
+    """Strips URL query strings/fragments and redacts secrets in error text."""
+    text = _URL_QUERY_OR_FRAGMENT_RE.sub(r"\1", text)
+    return redact_secrets(text)
+
+
 def _safe_url_for_error(url: Any) -> str:
     """Strips query/fragment and redacts credentials for safe error logging."""
     if not isinstance(url, str):
-        return repr(url)
+        return _redact_error_text(repr(url))
     try:
         parts = urllib.parse.urlsplit(url)
         stripped = urllib.parse.urlunsplit(
@@ -352,7 +361,9 @@ def fetch_tools_http(
             err = _format_error(e)
             safe_url = _safe_url_for_error(url)
             raise McpToolsError(
-                redact_secrets(f"Failed to fetch tools from {safe_url}: {err}")
+                _redact_error_text(
+                    f"Failed to fetch tools from {safe_url}: {err}"
+                )
             ) from e
         raise
 

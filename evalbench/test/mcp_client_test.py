@@ -648,20 +648,37 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
     def test_error_messages_strip_query_strings(self):
         with self.assertRaises(ValueError) as val_err:
             validate_google_credentials_url(
-                "https://evil.example.com/mcp?api_key=super-secret-qs"
+                "https://evil.example.com/mcp?api_key=super-secret-qs#frag-val"
             )
         self.assertNotIn("super-secret-qs", str(val_err.exception))
+        self.assertNotIn("frag-val", str(val_err.exception))
+
+        with self.assertRaises(ValueError) as non_str_err:
+            validate_google_credentials_url(
+                ["https://user:pw@evil.example.com/mcp?api_key=list-qs#list-frag"]
+            )
+        self.assertNotIn("pw", str(non_str_err.exception))
+        self.assertNotIn("list-qs", str(non_str_err.exception))
+        self.assertNotIn("list-frag", str(non_str_err.exception))
 
         with patch.object(
             mcp_client,
             "streamablehttp_client",
-            side_effect=RuntimeError("boom"),
+            side_effect=RuntimeError(
+                "Client error '401 Unauthorized' for url "
+                "'https://example.com/mcp?token=inner-query-val#inner-frag'"
+            ),
         ):
             with self.assertRaises(McpToolsError) as http_err:
                 fetch_tools_http(
-                    "https://example.com/mcp?token=secret-query-val"
+                    "https://example.com/mcp?token=secret-query-val#outer-frag"
                 )
-        self.assertNotIn("secret-query-val", str(http_err.exception))
+        msg = str(http_err.exception)
+        self.assertNotIn("secret-query-val", msg)
+        self.assertNotIn("outer-frag", msg)
+        self.assertNotIn("inner-query-val", msg)
+        self.assertNotIn("inner-frag", msg)
+        self.assertIn("https://example.com/mcp", msg)
 
     def test_unrestricted_happy_path_http_localhost_and_stdio(self):
         tool = MagicMock()
