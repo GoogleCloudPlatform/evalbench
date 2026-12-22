@@ -576,10 +576,12 @@ class ContainerAgentEvaluator:
             return scored, errors
 
         max_workers = min(len(active_indices), _SERVER_SCORING_MAX_WORKERS)
-        with concurrent.futures.ThreadPoolExecutor(
+        pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="evalbench-container-score",
-        ) as pool:
+        )
+        abort_fast = False
+        try:
             futures = {
                 pool.submit(
                     contextvars.copy_context().run,
@@ -596,11 +598,14 @@ class ContainerAgentEvaluator:
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
                 ):
+                    abort_fast = True
                     for pending in futures:
                         pending.cancel()
                     raise
                 except Exception as e:
                     record_error(index, e)
+        finally:
+            pool.shutdown(wait=not abort_fast, cancel_futures=abort_fast)
         return scored, errors
 
     @staticmethod

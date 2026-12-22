@@ -575,6 +575,131 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
         self.assertNotIn("top-secret", str(raised.exception))
         mock_default.assert_not_called()
 
+    @patch("google.auth.default")
+    def test_auth_headers_validates_headers_before_adc_and_strips_auth(
+        self, mock_default
+    ):
+        base_cfg = {
+            "httpUrl": "https://sqladmin.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {
+                "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+            },
+        }
+        for bad_headers in (
+            ["X-Test: 1"],
+            "X-Test: 1",
+            {123: "val"},
+            {"": "val"},
+            {"X-Test": 123},
+            {"X-Test": "ok\r\nInjected: yes"},
+            {"X-Bad\nName": "val"},
+            {"X-Null": "a\x00b"},
+        ):
+            with self.subTest(headers=bad_headers):
+                with self.assertRaises(McpToolsInvalidConfigError):
+                    auth_headers({**base_cfg, "headers": bad_headers})
+        mock_default.assert_not_called()
+
+        creds = MagicMock()
+        creds.token = "minted-token"
+        mock_default.return_value = (creds, "proj")
+        hdrs = auth_headers({
+            **base_cfg,
+            "headers": {"authorization": "Bearer stale", "X-Custom": "1"},
+        })
+        self.assertEqual(
+            hdrs,
+            {"X-Custom": "1", "Authorization": "Bearer minted-token"},
+        )
+
+    @patch("google.auth.default")
+    def test_restricted_mode_rejects_override_headers(self, mock_default):
+        netguard.restrict_mcp_tools()
+        forbidden = (
+            "Host",
+            "content-length",
+            "Transfer-Encoding",
+            "connection",
+            "TE",
+            "Upgrade",
+            "Proxy-Connection",
+            "proxy-authorization",
+        )
+        for name in forbidden:
+            with self.subTest(header=name):
+                with self.assertRaises(McpToolsNotPermittedError):
+                    auth_headers({
+                        "httpUrl": "https://sqladmin.googleapis.com/mcp",
+                        "authProviderType": "google_credentials",
+                        "oauth": {
+                            "scopes": [
+                                "https://www.googleapis.com/auth/cloud-platform"
+                            ]
+                        },
+                        "headers": {name: "override"},
+                    })
+                with self.assertRaises(McpToolsNotPermittedError):
+                    fetch_tools_http(
+                        "https://example.com/mcp", headers={name: "override"}
+                    )
+        mock_default.assert_not_called()
+
+    def test_error_messages_strip_query_strings(self):
+        with self.assertRaises(ValueError) as val_err:
+            validate_google_credentials_url(
+                "https://evil.example.com/mcp?api_key=super-secret-qs"
+            )
+        self.assertNotIn("super-secret-qs", str(val_err.exception))
+
+        with patch.object(
+            mcp_client,
+            "streamablehttp_client",
+            side_effect=RuntimeError("boom"),
+        ):
+            with self.assertRaises(McpToolsError) as http_err:
+                fetch_tools_http(
+                    "https://example.com/mcp?token=secret-query-val"
+                )
+        self.assertNotIn("secret-query-val", str(http_err.exception))
+
+    def test_unrestricted_happy_path_http_localhost_and_stdio(self):
+        tool = MagicMock()
+        tool.name = "ping"
+        list_resp = MagicMock(tools=[tool])
+
+        session = AsyncMock()
+        session.initialize = AsyncMock()
+        session.list_tools = AsyncMock(return_value=list_resp)
+        session_cm = MagicMock()
+        session_cm.__aenter__ = AsyncMock(return_value=session)
+        session_cm.__aexit__ = AsyncMock(return_value=False)
+
+        http_cm = MagicMock()
+        http_cm.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock(), None))
+        http_cm.__aexit__ = AsyncMock(return_value=False)
+
+        stdio_cm = MagicMock()
+        stdio_cm.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock()))
+        stdio_cm.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch.object(
+                mcp_client, "streamablehttp_client", return_value=http_cm
+            ) as mock_http,
+            patch.object(
+                mcp_client, "stdio_client", return_value=stdio_cm
+            ) as mock_stdio,
+            patch.object(mcp_client, "ClientSession", return_value=session_cm),
+        ):
+            http_tools = fetch_tools_http("http://localhost:8080/mcp")
+            stdio_tools = fetch_tools_stdio("echo", args=["ok"])
+
+        self.assertEqual(http_tools, [tool])
+        self.assertEqual(stdio_tools, [tool])
+        mock_http.assert_called_once()
+        mock_stdio.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

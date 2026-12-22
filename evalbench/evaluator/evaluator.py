@@ -330,6 +330,8 @@ class Evaluator:
                         except Exception as e:
                             logging.error(f"Multi-trial scoring future error: {e}")
 
+            return eval_outputs, scoring_results, multi_trial_scoring_results
+        finally:
             if close_connections and db_queue:
                 while True:
                     try:
@@ -339,9 +341,6 @@ class Evaluator:
                         break
                     except Exception:
                         break
-
-            return eval_outputs, scoring_results, multi_trial_scoring_results
-        finally:
             self._shutdown_runners()
 
     def _shutdown_runners(self) -> None:

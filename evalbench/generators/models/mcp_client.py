@@ -5,6 +5,7 @@ Transport plus the auth translation for the ``mcp_servers`` config schema
 URL or command.
 """
 
+from collections.abc import Mapping
 import functools
 import re
 from typing import Any
@@ -85,6 +86,66 @@ _GOOGLE_CREDENTIALS_URL_RE = re.compile(
 )
 
 
+_FORBIDDEN_RESTRICTED_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authorization",
+})
+
+
+def _safe_url_for_error(url: Any) -> str:
+    """Strips query/fragment and redacts credentials for safe error logging."""
+    if not isinstance(url, str):
+        return repr(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        stripped = urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, "", "")
+        )
+    except ValueError:
+        stripped = url.split("?", 1)[0].split("#", 1)[0]
+    return redact_secrets(stripped)
+
+
+def _validate_headers(raw_headers: Any) -> dict[str, str]:
+    """Validates caller-supplied HTTP headers before auth or transport use."""
+    if raw_headers is None:
+        return {}
+    if not isinstance(raw_headers, Mapping):
+        raise McpToolsInvalidConfigError(
+            "MCP server 'headers' must be a mapping of string names to "
+            "string values"
+        )
+    restricted = is_mcp_tools_restricted()
+    validated: dict[str, str] = {}
+    for key, value in raw_headers.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(
+            value, str
+        ):
+            raise McpToolsInvalidConfigError(
+                "MCP server 'headers' entries must have non-empty string "
+                "names and string values"
+            )
+        if any(ch in key or ch in value for ch in ("\r", "\n", "\x00")):
+            raise McpToolsInvalidConfigError(
+                "MCP server 'headers' must not contain CR, LF, or NUL "
+                "characters"
+            )
+        lower_key = key.strip().lower()
+        if restricted and lower_key in _FORBIDDEN_RESTRICTED_HEADERS:
+            raise McpToolsNotPermittedError(
+                f"Header '{key.strip()}' is not permitted for MCP tool "
+                "sources on eval_server"
+            )
+        validated[key] = value
+    return validated
+
+
 def validate_google_credentials_url(url) -> str:
     """Checks that a Google access token can go to an MCP server URL.
 
@@ -96,8 +157,9 @@ def validate_google_credentials_url(url) -> str:
         ValueError: If the URL is not https on a host below googleapis.com.
     """
     if not isinstance(url, str) or not _GOOGLE_CREDENTIALS_URL_RE.fullmatch(url):
+        safe_url = _safe_url_for_error(url)
         raise ValueError(
-            f"MCP server URL {url!r} cannot use google_credentials auth. "
+            f"MCP server URL {safe_url!r} cannot use google_credentials auth. "
             "The URL must be https on a host below googleapis.com."
         )
     return url
@@ -136,7 +198,7 @@ def auth_headers(server_config: dict) -> dict | None:
     ``validate_google_credentials_url``). Returns ``None`` when the server
     needs no headers.
     """
-    headers = dict(server_config.get("headers") or {})
+    headers = _validate_headers(server_config.get("headers"))
     if server_config.get("authProviderType") == "google_credentials":
         import google.auth
         import google.auth.transport.requests
@@ -175,6 +237,9 @@ def auth_headers(server_config: dict) -> dict | None:
                 "Failed to acquire GCP Application Default Credentials. "
                 "Run `gcloud auth application-default login`."
             ) from e
+        headers = {
+            k: v for k, v in headers.items() if k.strip().lower() != "authorization"
+        }
         headers["Authorization"] = f"Bearer {creds.token}"
     return headers or None
 
@@ -261,13 +326,14 @@ def fetch_tools_http(
     """``tools/list`` over Streamable HTTP."""
     effective_timeout = _validate_timeout(timeout)
     url = _validate_http_url(raw_url)
+    validated_headers = _validate_headers(headers) or None
     policy_errors: list[McpToolsNotPermittedError] = []
     try:
         return anyio.run(
             functools.partial(
                 _async_fetch_http,
                 url,
-                headers,
+                validated_headers,
                 effective_timeout,
                 policy_errors,
             )
@@ -284,8 +350,9 @@ def fetch_tools_http(
             raise policy_errors[0] from None
         if isinstance(e, Exception):
             err = _format_error(e)
+            safe_url = _safe_url_for_error(url)
             raise McpToolsError(
-                redact_secrets(f"Failed to fetch tools from {url}: {err}")
+                redact_secrets(f"Failed to fetch tools from {safe_url}: {err}")
             ) from e
         raise
 

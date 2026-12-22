@@ -1325,9 +1325,19 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
                     ),
                 ]
                 metadata = await self._configure(session_id, run_cfg, resources)
-                with self.assertRaises(grpc.aio.AioRpcError) as raised:
-                    await self.stub.Eval(_dq_stream(), metadata=metadata)
+                handler = _CaptureLogHandler()
+                root_logger = logging.getLogger()
+                root_logger.addHandler(handler)
+                try:
+                    with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                        await self.stub.Eval(_dq_stream(), metadata=metadata)
+                finally:
+                    root_logger.removeHandler(handler)
                 self.assertEqual(raised.exception.code(), expected_code)
+                self.assertEqual(
+                    [r for r in handler.records if r.levelno >= logging.ERROR],
+                    [],
+                )
 
 
 class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
@@ -1426,7 +1436,9 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                     patch("evaluator.evaluator.EvalOutput", side_effect=lambda x: dict(x.copy())),
                     patch("evaluator.evaluator.promptgenwork.SQLPromptGenWork"),
                     patch("evaluator.evaluator.sqlgenwork.SQLGenWork"),
-                    patch("evaluator.evaluator.sqlexecwork.SQLExecWork"),
+                    patch(
+                        "evaluator.evaluator.sqlexecwork.SQLExecWork"
+                    ) as mock_sqlexec_work,
                     patch(
                         "evaluator.evaluator.scorework.ScorerWork"
                     ) as mock_score_work,
@@ -1440,8 +1452,12 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                     mock_score_work.return_value.run.side_effect = exc_cls(
                         "blocked"
                     )
+                    mock_db = MagicMock()
                     db_queue = Queue()
-                    db_queue.put(MagicMock())
+                    db_queue.put(mock_db)
+                    mock_sqlexec_work.return_value.run.side_effect = (
+                        lambda *_args, **_kwargs: db_queue.put(mock_db)
+                    )
                     with self.assertRaises(exc_cls):
                         ev.evaluate(
                             dataset=[eval_input],
@@ -1452,8 +1468,51 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                             run_time=datetime.datetime.now(),
                             progress_reporting={},
                             global_models={},
-                            close_connections=False,
+                            close_connections=True,
                         )
+                    mock_db.close_connections.assert_called_once()
+
+    def test_oneshot_orchestrator_reraises_mcp_errors_and_closes_core_db(self):
+        from evaluator.oneshotorchestrator import OneShotOrchestrator
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                orch = OneShotOrchestrator(
+                    config={"model_config": {}},
+                    db_configs={},
+                    setup_config={},
+                )
+                core_db = MagicMock()
+                sub_datasets = {"sqlite": {"db1": {"dql": [MagicMock()]}}}
+                with (
+                    patch(
+                        "evaluator.oneshotorchestrator.databases.get_database",
+                        return_value=core_db,
+                    ),
+                    patch("evaluator.oneshotorchestrator.prompts.get_generator"),
+                    patch("evaluator.oneshotorchestrator.models.get_generator"),
+                    patch("evaluator.oneshotorchestrator.build_db_queue"),
+                    patch(
+                        "evaluator.oneshotorchestrator.record_successful_setup"
+                    ),
+                    patch(
+                        "evaluator.oneshotorchestrator.Evaluator"
+                    ) as mock_eval_cls,
+                ):
+                    mock_eval_cls.return_value.evaluate.side_effect = exc_cls(
+                        "blocked"
+                    )
+                    with self.assertRaises(exc_cls):
+                        orch.evaluate_sub_dataset(
+                            sub_datasets,
+                            db_config={},
+                            dialect="sqlite",
+                            database="db1",
+                            progress_reporting={},
+                            global_models={},
+                        )
+                core_db.clean_tmp_creations.assert_called_once()
+                core_db.close_connections.assert_called_once()
 
 
 if __name__ == "__main__":
