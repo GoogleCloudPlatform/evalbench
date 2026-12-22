@@ -1,8 +1,10 @@
 # Isolated smoke gate for the weekly eval_server release pipeline.
 #
 # Submitted by .ci/release.cloudbuild.yaml with --no-source under the
-# least-privilege evalbench-smoke service account so the candidate image cannot
-# access release credentials, the parent /workspace, or the /release volume.
+# evalbench-smoke service account so the candidate image cannot access release
+# credentials, the parent /workspace, or the /release volume. On failure, this
+# build exits non-zero without RELEASE_RESULT. The parent step prints
+# RELEASE_RESULT with a link to this build log so alert_policy.yaml fires.
 #
 # Serves the pinned candidate image digest over gRPC and runs three checks:
 #   1. The smoke eval: the server generates SQL with a model. eval_client
@@ -112,7 +114,8 @@ steps:
       - 'UV_CACHE_DIR=/tmp/uv-cache'
 
 substitutions:
-  # Passed by .ci/release.cloudbuild.yaml, so this public file has no project names.
+  # Passed by .ci/release.cloudbuild.yaml, so this public file has no project
+  # names. _IMAGE_DIGEST must be a sha256:... digest.
   _DEPLOY_PROJECT: ''
   _IMAGE_DIGEST: ''
   _EVAL_REGION: 'global'

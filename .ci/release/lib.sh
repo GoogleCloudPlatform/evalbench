@@ -1,20 +1,18 @@
 # Helpers for the steps in release.cloudbuild.yaml:
 #   . /release/ci/lib.sh
 #
-# POSIX sh, so the busybox shell in the gcrane image can source it. Needs
-# BUILD_ID, COMMIT_SHA, LOCATION and PROJECT_ID from options.env.
+# POSIX sh, so the busybox shell in the gcrane image can source it.
+# release_result needs BUILD_ID, COMMIT_SHA, LOCATION, and PROJECT_ID from
+# options.env. .ci/smoke_gate.cloudbuild.yaml sources this file only for
+# log_problems.
 
 # alert_policy.yaml matches this prefix and parses the line format. If you
 # change either, update the policy.
 RELEASE_RESULT_PREFIX="RELEASE_RESULT"
 
-# The steps keep their state in the release-state volume at /release. The
-# smoke gate runs the candidate image and does not mount the volume, so it
-# reads the copies from share_result_files.
-#
-# Cloud Build also shares the home directory between the steps. git, gcloud,
-# and kubectl read their config from it. So a step with the volume uses a
-# home directory in the volume.
+# Parent release steps keep their state in the release-state volume at /release.
+# Cloud Build shares the default home directory between steps, and git, gcloud,
+# and kubectl read config from it, so steps with /release keep HOME inside it.
 if [ -d /release ]; then
   RELEASE_STATE_DIR=/release
   HOME=/release/home
@@ -23,19 +21,6 @@ if [ -d /release ]; then
 else
   RELEASE_STATE_DIR=/workspace
 fi
-
-# Copies the files of the result line to /workspace for the smoke gate. No
-# other step reads the copies. -T --remove-destination replaces a file or
-# directory symlink and does not write through it.
-#
-# Usage: share_result_files
-share_result_files() {
-  for _file in release_tag.txt release_prs.txt release_compare.txt; do
-    [ -f "$RELEASE_STATE_DIR/$_file" ] \
-      && cp -T --remove-destination "$RELEASE_STATE_DIR/$_file" "/workspace/$_file"
-  done
-  return 0
-}
 
 # Prints the result line of the run.
 #

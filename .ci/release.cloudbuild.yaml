@@ -13,12 +13,12 @@
 # the eval_server images and the GKE cluster. The trigger sets
 # _DEPLOY_PROJECT, so this public file has no project names.
 #
-# The smoke gate executes the candidate image in a separate child Cloud Build
-# (.ci/smoke_gate.cloudbuild.yaml) under the least-privilege evalbench-smoke
-# service account with --no-source, so the candidate image cannot read release
-# credentials, /workspace, or /release. Release steps still keep their helpers,
-# state, and home directory in the release-state volume at /release, and they do
-# not read /workspace again after resolve-release. lib.sh sets HOME.
+# The smoke gate runs the candidate image in a separate child Cloud Build
+# (.ci/smoke_gate.cloudbuild.yaml) under the evalbench-smoke service account
+# with --no-source, so the candidate image cannot access release credentials or
+# the parent /workspace and /release volumes. Parent release steps keep their
+# helpers, state, and home directory in the release-state volume at /release
+# and do not read /workspace again after resolve-release. lib.sh sets HOME.
 #
 # Use $$ for shell variables and $$(...). Cloud Build expands a single $.
 
@@ -87,7 +87,6 @@ steps:
         echo "$$REPO"   > /release/image_repo.txt
         echo "$$DIGEST" > /release/image_digest.txt
         echo "$$TAG"    > /release/release_tag.txt
-        share_result_files
         echo "digest = $$DIGEST"
         echo "tag    = $$TAG"
 
@@ -106,7 +105,6 @@ steps:
       - |
         set -uo pipefail
         . /release/ci/lib.sh
-        trap share_result_files EXIT
         NOTES=/release/release_prs.txt
         GITHUB=https://github.com/GoogleCloudPlatform/evalbench
 
@@ -159,10 +157,11 @@ steps:
         cat "$$NOTES"
 
   # Submits the pinned candidate digest to .ci/smoke_gate.cloudbuild.yaml in a
-  # separate Cloud Build under the least-privilege evalbench-smoke service
-  # account. Uses --no-source (no staging bucket writes) and --async plus
-  # polling (GA gcloud does not stream CLOUD_LOGGING_ONLY logs, and the release
-  # service account does not hold logging.viewer).
+  # separate Cloud Build under the evalbench-smoke service account. This parent
+  # step runs cloud-sdk (not the candidate image), so it safely mounts /release.
+  # Uses --no-source to avoid staging-bucket writes, and --async with polling
+  # because GA `gcloud builds submit` does not stream CLOUD_LOGGING_ONLY logs
+  # and the release service account does not hold roles/logging.viewer.
   - id: smoke-gate
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     volumes:
@@ -279,7 +278,8 @@ steps:
         DIGEST=$$(cat /release/image_digest.txt)
         TAG=$$(cat /release/release_tag.txt)
 
-        # If a Build re-run moved :$COMMIT_SHA, the gate tested another image.
+        # Stop if a Build re-run moved :$COMMIT_SHA to a different digest while
+        # the gate ran, so this step does not tag a stale rebuild of the commit.
         CURRENT=$$(gcloud artifacts docker images describe \
           "$$REPO:$COMMIT_SHA" --format='value(image_summary.digest)')
         if [[ "$$CURRENT" != "$$DIGEST" ]]; then
