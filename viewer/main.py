@@ -2006,23 +2006,41 @@ def on_compare_tab_click(e: me.ClickEvent):
 
 def _read_list_summaries(cache_file):
     """Build the entire replacement before changing the browser's last good list."""
+    import math
     import re
 
     def percent(value):
         return "N/A" if pd.isna(value) else f"{value:.0f}%"
+
+    def parse_number(value):
+        if pd.isna(value) or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def format_ai_score(row):
+        # Rows with an attempt count leave ai_score blank while pending, so 0 is real.
+        # Legacy rows used 0 as a sentinel when summarization failed or was skipped.
+        tracked = parse_number(row.get("ai_attempts")) is not None
+        score = parse_number(row.get("ai_score"))
+        if score is not None and (tracked or score != 0.0):
+            return percent(0.0 if score == 0.0 else score)
+
+        summary = row.get("ai_summary")
+        if isinstance(summary, str) and not summary.lstrip().startswith("Error"):
+            match = re.search(r"General Score:.*?(\d+(\.\d+)?)", summary)
+            if match:
+                return percent(float(match.group(1)))
+        return "N/A"
 
     runs = precompute_trends.filter_valid_cache_rows(
         pd.read_csv(cache_file, dtype={"job_id": str})
     )
     summaries = []
     for _, row in runs.iterrows():
-        score = row.get("ai_score", 0.0)
-        summary = row.get("ai_summary")
-        if (score == 0.0 or pd.isna(score)) and not pd.isna(summary):
-            match = re.search(r"General Score:.*?(\d+(\.\d+)?)", summary)
-            if match:
-                score = float(match.group(1))
-
         generator = row.get("model_config.generator")
         latency = row["latency"]
         summaries.append({
@@ -2032,7 +2050,7 @@ def _read_list_summaries(cache_file):
             "requester": str(row["requester"]) if not pd.isna(row["requester"]) else "N/A",
             "dataset": str(row["dataset"]) if not pd.isna(row.get("dataset")) else "N/A",
             "model_config.generator": str(generator) if not pd.isna(generator) else "unknown",
-            "ai_score": percent(score) if score != 0.0 else "N/A",
+            "ai_score": format_ai_score(row),
             "exact_match": percent(row["exact_match"]),
             "llmrater": percent(row["llmrater"]),
             "trajectory_matcher": percent(row["trajectory"]),

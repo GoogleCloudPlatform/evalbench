@@ -236,6 +236,50 @@ def verify(results_dir):
         if ids != ["000723", "723"]:
             failures.append(f"{label} changed the job IDs to {ids!r}")
 
+    def check_list_ai_scores(label):
+        # Tracked rows distinguish a real 0 from pending, while legacy 0 stays N/A.
+        from io import StringIO
+
+        base = "2026-01-05,example,user,10,1,2,3,4,5,6"
+        mixed = StringIO(
+            "job_id,run_time,product,requester,latency,exact_match,llmrater,trajectory,"
+            "turn_count,executable,tokens,ai_score,ai_summary,ai_attempts\n"
+            f"pending,{base},,,0\n"
+            f"exhausted,{base},,,3\n"
+            f"new-zero,{base},0,,1\n"
+            f"new-scored,{base},84,,1\n"
+            f"legacy-zero,{base},0,,\n"
+            f"legacy-error,{base},0,Error: General Score: 50,\n"
+            f"legacy-scored,{base},75,,\n"
+            f"legacy-fallback,{base},0,General Score: 62,\n"
+        )
+        got = {row["id"]: row["ai_score"] for row in viewer_app._read_list_summaries(mixed)}
+        expected = {
+            "pending": "N/A",
+            "exhausted": "N/A",
+            "new-zero": "0%",
+            "new-scored": "84%",
+            "legacy-zero": "N/A",
+            "legacy-error": "N/A",
+            "legacy-scored": "75%",
+            "legacy-fallback": "62%",
+        }
+        if got != expected:
+            failures.append(f"{label} produced {got!r}, expected {expected!r}")
+
+        legacy_only = StringIO(
+            "job_id,run_time,product,requester,latency,exact_match,llmrater,trajectory,"
+            "turn_count,executable,tokens,ai_score,ai_summary\n"
+            f"old-zero,{base},0,\n"
+            f"old-scored,{base},91,\n"
+        )
+        got_legacy = {
+            row["id"]: row["ai_score"]
+            for row in viewer_app._read_list_summaries(legacy_only)
+        }
+        if got_legacy != {"old-zero": "N/A", "old-scored": "91%"}:
+            failures.append(f"{label} changed legacy CSV scores to {got_legacy!r}")
+
     def check_list_refresh(label):
         from unittest.mock import patch
 
@@ -363,6 +407,7 @@ def verify(results_dir):
 
     attempt("the chart page", check_chart_script)
     attempt("reading numeric List job IDs", check_list_job_ids)
+    attempt("formatting List AI scores", check_list_ai_scores)
     # Last, since these checks modify the temporary fixture.
     attempt("switching tabs after a cache update", check_tab_change)
     attempt("refreshing the List tab", check_list_refresh)
