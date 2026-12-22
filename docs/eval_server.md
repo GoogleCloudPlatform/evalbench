@@ -61,28 +61,29 @@ To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_
 
 ## Limit Secret Manager access
 
-Database configs (`secret_manager_path`) and Codex CLI model configs (`openai_api_key_secret` or `env.OPENAI_API_KEY`) can read secrets from Google Cloud Secret Manager using the server's GCP identity. Restrict which Secret Manager resources the server can read with these environment variables:
+Database configs (`secret_manager_path`) and Codex CLI configs (`openai_api_key_secret` or `env.OPENAI_API_KEY`) can read secrets from Google Cloud Secret Manager using the server's credentials. Limit which secrets the server can read with these environment variables:
 
 | **Setting** | **Description** |
 | ----------- | --------------- |
-| `EVALBENCH_ALLOWED_DB_SECRETS` | Comma-separated Secret Manager entries permitted for database connectors. Each entry must be `projects/<project>/`, `projects/<project>/secrets/<secret>`, or `projects/<project>/secrets/<secret>/versions/<version>`. Empty by default. |
-| `EVALBENCH_ALLOWED_MODEL_SECRETS` | Comma-separated Secret Manager entries permitted for model generators, using the same entry formats as `EVALBENCH_ALLOWED_DB_SECRETS`. Empty by default. |
-| `EVALBENCH_SECRET_CHECK` | `log` (default): logs a `WARNING` for unlisted paths and does not reject them. <br> `enforce`: rejects unlisted paths with `PERMISSION_DENIED`. |
+| `EVALBENCH_ALLOWED_DB_SECRETS` | Comma-separated Secret Manager entries allowed for database configs. Empty by default. |
+| `EVALBENCH_ALLOWED_MODEL_SECRETS` | Comma-separated Secret Manager entries allowed for model configs. Empty by default. |
+| `EVALBENCH_SECRET_CHECK` | `log` (default): logs a warning for unlisted paths and allows them. <br> `enforce`: rejects unlisted paths with `PERMISSION_DENIED`. |
 
-Key rules:
+Each allowlist entry must use one of these formats:
 
-- Entries match on slash boundaries and compare literal project strings. A GCP project ID and project number for the same project are distinct strings, so list the exact form that configs use.
-- Empty allowlists are valid in `enforce` mode and deny all Secret Manager lookups for that purpose.
-- Keeping DB and model allowlists separate prevents model generators from reading database credentials.
-- The server validates `EVALBENCH_SECRET_CHECK` and both allowlists at startup before importing `eval_service`. Invalid values stop startup so `supervisord` enters `FATAL`.
-- Allowlist checks activate on ALTS servers, on `--localhost` servers bound to a non-loopback `EVALBENCH_HOST`, on any server with `EVALBENCH_SECRET_CHECK` set, and in per-case container pods. `DEFAULT_INHERITED_ENV` forwards all three variables to case pods unless a custom `inherit_env` overrides the default.
-- In Kubernetes, store these variables in the existing `evalbench-caller-policy` Secret (not a ConfigMap) and apply deployment updates with `kubectl patch` and a pod restart.
+- `projects/<project>/` (any secret in that project)
+- `projects/<project>/secrets/<secret>` (any numeric version of that secret)
+- `projects/<project>/secrets/<secret>/versions/<version>` (one specific version)
 
-Additional sink guards apply in all modes:
+Start with `log` to see which secret paths your runs use, add them to the matching allowlist, and switch to `enforce`. The server does not start if `EVALBENCH_SECRET_CHECK` or any allowlist entry is invalid.
 
-- `secret_manager_path` is permitted only for `postgres` and `mysql` with the Cloud SQL connector (`use_cloud_sql: true` or a valid `project:region:instance` `database_path`), `alloydb`, and `sqlserver`. Connectors that do not send `self.password` over the wire (`sqlite`, `bigquery`, `bigtable`, `spanner`, and `mongodb`) skip fetching `secret_manager_path`. `alloydb_omni` and other database types fail with `PERMISSION_DENIED`.
-- AlloyDB `api_endpoint` accepts only bare hostnames or `https://` URLs matching `*.alloydb.googleapis.com` or `*.alloydb.sandbox.googleapis.com`.
-- Codex CLI blocks client `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` environment overrides when a Secret Manager path supplies `OPENAI_API_KEY`. It also blocks `model_providers`, `model_provider`, `base_url`, `chatgpt_base_url`, `profiles`, and non-bare keys in `setup.config`. In server and container modes, Codex CLI does not fall back to the host process's `OPENAI_API_KEY`.
+Notes:
+
+- Project IDs and project numbers match as literal strings. List the exact form that your configs use.
+- In `enforce` mode, an empty allowlist is valid and blocks all Secret Manager reads for that type.
+- Checks apply to ALTS servers, `--localhost` servers bound to a non-loopback `EVALBENCH_HOST`, servers with `EVALBENCH_SECRET_CHECK` set, and containerized case pods.
+- In Kubernetes, add these variables to the `evalbench-caller-policy` Secret alongside the caller settings.
+- `secret_manager_path` works only with managed Google Cloud connectors (`postgres` and `mysql` via Cloud SQL, `alloydb`, and `sqlserver`). Direct-host configs fail with `PERMISSION_DENIED`, and connectors that do not use passwords ignore `secret_manager_path`.
 
 ## Local server
 

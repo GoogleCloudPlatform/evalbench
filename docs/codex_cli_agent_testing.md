@@ -215,7 +215,7 @@ The model config defines the Codex CLI version, model, auth, sandbox/approval po
 | `pricing` | Optional | Per-model rates used to compute `cost_usd` per turn. See [Pricing & Cost Tracking](#pricing--cost-tracking). |
 | `env` | Optional | Environment variables passed to the CLI process (e.g., `GOOGLE_CLOUD_PROJECT` for Cloud SQL MCP) |
 | `setup.mcp_servers` | Optional | MCP server configurations (see [MCP Servers](#mcp-servers)) |
-| `setup.config` | Optional | Free-form key/value pairs written to the top of `~/.codex/config.toml`. Merged on top of the default `forced_login_method = "api"`. |
+| `setup.config` | Optional | Top-level key/value pairs written to `~/.codex/config.toml` on top of `forced_login_method = "api"`. Keys must be plain names (letters, digits, `_`, `-`) and cannot set provider, profile, or base URL overrides. |
 
 **Example** ([codex_cli_model.yaml](../datasets/model_configs/codex_cli_model.yaml)):
 
@@ -275,9 +275,9 @@ Minimal example ([codex-cli.evalset.json](../datasets/codex-cli-tools/codex-cli.
 Codex CLI uses an OpenAI API key. The generator resolves it in this order, then writes it to `~/.codex/auth.json` (the same file `codex login --api-key` produces) so `codex exec` picks it up:
 
 1. **`openai_api_key_secret`** in the model config — a Google Secret Manager resource path. Bare form `projects/<num>/secrets/<NAME>/versions/<N>` or `secret_manager://projects/...` URL form. Requires a numeric version (no `latest`).
-2. **`env.OPENAI_API_KEY`** in the model config, or **`OPENAI_API_KEY`** in the shell env (local CLI runs only). Server and container runs do not fall back to the host process's `OPENAI_API_KEY`. If the value itself looks like a Secret Manager path, it is resolved transparently.
+2. **`env.OPENAI_API_KEY`** in the model config, or **`OPENAI_API_KEY`** in the shell env for local CLI runs. The eval server and case containers do not read `OPENAI_API_KEY` from the host environment. If `env.OPENAI_API_KEY` is a Secret Manager path, EvalBench resolves it automatically.
 
-When a Secret Manager path supplies `OPENAI_API_KEY`, client overrides of `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` are rejected. In `setup.config`, keys must match `^[A-Za-z0-9_-]+$`, and `model_providers`, `model_provider`, `base_url`, `chatgpt_base_url`, and `profiles` are blocked.
+When a Secret Manager path supplies `OPENAI_API_KEY`, custom API base URL and proxy env overrides (`OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are rejected.
 
 ```yaml
 # Option 1: Secret Manager (recommended for shared / CI environments)
