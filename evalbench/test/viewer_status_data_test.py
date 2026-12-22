@@ -135,6 +135,19 @@ class StatusDataTest(unittest.TestCase):
                 self.assertEqual([20], rows["Trajectory Matcher"].dropna().tolist())
         read.assert_called_once()
 
+    def test_invalid_browser_refresh_times_do_not_force_repeated_reads(self):
+        self._write({"trajectory": 10})
+        with (
+            patch("status_data.time.time", return_value=1000.0),
+            patch.object(pd, "read_csv", wraps=pd.read_csv) as read,
+        ):
+            status_data.load_status(self.results)
+            for stamp in (1001.0, float("inf"), float("-inf"), float("nan"), "bad", None):
+                with self.subTest(stamp=stamp):
+                    rows = status_data.load_status(self.results, refreshed_at=stamp)
+                    self.assertEqual([10], rows["Trajectory Matcher"].dropna().tolist())
+        read.assert_called_once()
+
     def test_transient_read_error_does_not_cache_placeholder_rows(self):
         self._write({})
         with self.assertLogs(level="ERROR"), patch.object(

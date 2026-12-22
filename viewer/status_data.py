@@ -79,6 +79,7 @@ def invalidate() -> float:
 
 def load_status(results_dir, *, refreshed_at=0.0) -> pd.DataFrame:
     """Return grouped rows across agents. A missing CSV raises FileNotFoundError."""
+    requested_at = time.time()
     path = os.path.join(results_dir, "trends_cache.csv")
     try:
         stat = os.stat(path)
@@ -86,7 +87,9 @@ def load_status(results_dir, *, refreshed_at=0.0) -> pd.DataFrame:
         started_at, groups = _read_summary(path, version)
         # A different worker may have handled Refresh. Keep the timestamp out
         # of the cache key so all browsers share the new summary once loaded.
-        if started_at < refreshed_at:
+        # Ignore invalid browser state, especially future timestamps that
+        # would force another CSV read on every render.
+        if isinstance(refreshed_at, (int, float)) and started_at < refreshed_at <= requested_at:
             _read_summary.cache_clear()
             _, groups = _read_summary(path, version)
         return groups.copy()
