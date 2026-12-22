@@ -14,6 +14,16 @@ from dataset.evalinput import EvalInputRequest
 # responsible for evaluating sub-datasets with specific database configurations. The `process`
 # method is likely intended to execute the evaluation process.
 class Orchestrator:
+    # Set by evaluate() when a run stored partial results and could not finish
+    # every item.
+    incomplete_reason: str | None = None
+    # Whether the Eval RPC fails when a run of this orchestrator stored its
+    # results and set `incomplete_reason`. The command line fails such a run
+    # for every orchestrator. The RPC does so for a containerized run, and
+    # otherwise only for an orchestrator that sets this to True, so that the
+    # other orchestrators keep the RPC result they have today.
+    fails_rpc_when_incomplete = False
+
     def __init__(
         self,
         config,
