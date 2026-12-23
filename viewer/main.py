@@ -5,6 +5,7 @@ import yaml
 import logging
 import json
 import subprocess
+import status_data
 import precompute_trends
 import dataset_quality
 import run_index
@@ -32,6 +33,7 @@ class State:
     is_summarizing: bool = False
     ai_score: float = 0.0
     status_agent_tab: str = "Gemini"
+    status_refresh_time: float = 0.0
     list_agent_tab: str = "Gemini"
     trends_agent_tab: str = "Gemini"
     show_formula: bool = False
@@ -303,79 +305,16 @@ def status_component(results_dir):
         )
         me.box(style=me.Style(height="16px"))
 
-        # Build summary data from precomputed trends cache
-        data = []
-        cache_file = os.path.join(results_dir, "trends_cache.csv")
-        if os.path.exists(cache_file):
-            try:
-                cache_df = pd.read_csv(
-                    cache_file, usecols=lambda c: c != 'ai_summary'
-                )
-                cache_df = precompute_trends.filter_valid_cache_rows(cache_df)
-                for _, row in cache_df.iterrows():
-                    data.append({
-                        'AI Score': row['ai_score'] if 'ai_score' in row else None,
-                        'Product': row['product'],
-                        'Dataset': row['dataset'] if 'dataset' in row and not pd.isna(row['dataset']) else "N/A",
-                        'model_config.generator': row['model_config.generator'] if 'model_config.generator' in row else "unknown",
-                        'Trajectory Matcher': row['trajectory'],
-                        'Goal Completion': row['goal_completion'] if 'goal_completion' in row else None,
-                        'Turn Count': row['turn_count'],
-                        'Executable': row['executable'],
-                        'Token Consumption': row['tokens'],
-                        'End-to-End Latency': row['latency'],
-                        'Run Time': row['run_time']
-                    })
-            except Exception as e:
-                logging.error(f"Error reading trends cache: {e}")
-        else:
-            logging.warning(f"Trends cache file not found at {cache_file}")
+        try:
+            groups = status_data.load_status(
+                results_dir, refreshed_at=state.status_refresh_time
+            )
+        except FileNotFoundError:
+            logging.warning("Trends cache file not found in %s", results_dir)
             me.text("Trends cache file not found. Please run precompute.")
-            return
-
-        # Add requested default products if not present in data
-        default_products = ['spanner', 'bigtable', 'alloydb', 'memorystore', 'dms', 'datastream']
-        products_in_data = [d['Product'] for d in data]
-        for p in default_products:
-            if p not in products_in_data:
-                data.append({
-                    'Product': p,
-                    'Dataset': 'N/A',
-                    'model_config.generator': 'unknown',
-                    'AI Score': None,
-                    'Trajectory Matcher': None,
-                    'Goal Completion': None,
-                    'Turn Count': None,
-                    'Executable': None,
-                    'Token Consumption': None,
-                    'End-to-End Latency': None,
-                    'Run Time': None
-                })
-
-        if data:
-            df = pd.DataFrame(data)
-            # Filter out unknown products
-            df = df[df['Product'].notna() & (df['Product'] != 'unknown')]
-
-            if not df.empty:
-                # Sort by Run Time descending to get the latest
-                df['Run Time'] = pd.to_datetime(
-                    df['Run Time'], format='mixed', errors='coerce'
-                )
-                df = df.sort_values('Run Time', ascending=False, na_position='last')
-
-                # Group by Product and Dataset and take the first (latest)
-                summary_df = df.groupby(["Product", "Dataset", "model_config.generator"], dropna=False).first().reset_index()
-
-                # Filter by agent tab
-                if state.status_agent_tab == "Gemini":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'gemini_cli') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A') | summary_df['Product'].isin(default_products)]
-                elif state.status_agent_tab == "Claude":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'claude_code') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A')]
-                elif state.status_agent_tab == "Codex":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'codex_cli')]
-                elif state.status_agent_tab == "Antigravity":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'agy_cli')]
+        else:
+            if not groups.empty:
+                summary_df = status_data.for_agent(groups, state.status_agent_tab)
 
                 # Render table similar to lists tab
                 with me.box(
@@ -537,8 +476,6 @@ def status_component(results_dir):
                                         render_cell(f"{row['End-to-End Latency'] / 60000.0:.2f}m")
             else:
                 me.text("No evaluation data found for known products.")
-        else:
-            me.text("No evaluation data found in results directories.")
 
 
 def list_view_component(directories, results_dir):
@@ -2068,10 +2005,10 @@ def render_app_content():
             # threw away every precomputed row and forced a rebuild of tens
             # of thousands of runs, one Gemini call each, which left the
             # dashboard stale for days. The background precompute loop (under
-            # PrecomputeLease) already picks up new runs, so only drop the
-            # cached run listing so they show up in the run list immediately.
-            # For a deliberate full rebuild, use `make run-recompute-job`.
+            # PrecomputeLease) already picks up new runs. Only drop in-memory
+            # caches here. For a full rebuild, use `make run-recompute-job`.
             try:
+                state.status_refresh_time = status_data.invalidate()
                 run_index.invalidate()
                 logging.info("Run listing cache invalidated from the UI.")
                 state.cache_cleared_message = (
