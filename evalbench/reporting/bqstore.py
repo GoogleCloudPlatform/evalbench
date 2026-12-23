@@ -347,7 +347,8 @@ def _truncate_str_to_json_bytes(
     """Shrinks a STRING to its byte budget or the smallest marked preview."""
     # BigQuery STRING columns can hold JSON transcripts. Compact them before
     # discarding any content. Never cut through a JSON token on the wire.
-    cur_bytes = len(json.dumps(val))
+    original_bytes = len(json.dumps(val))
+    cur_bytes = original_bytes
     compact = None
     try:
         decoded = json.loads(val)
@@ -356,14 +357,20 @@ def _truncate_str_to_json_bytes(
     else:
         is_json = True
         try:
-            compact = compact_json(decoded)
+            candidate = compact_json(decoded)
         except (ValueError, RecursionError):
             pass  # Keep the original text for the preview.
         else:
-            cur_bytes = len(json.dumps(compact))
-            if cur_bytes <= target_json_bytes:
-                return compact
-            val = decoded if isinstance(decoded, str) else compact
+            # Escaped line separators and normalized numbers can cost more bytes.
+            compact_bytes = len(json.dumps(candidate))
+            if compact_bytes < original_bytes:
+                if compact_bytes <= target_json_bytes:
+                    return candidate
+                compact = candidate
+                cur_bytes = compact_bytes
+                val = compact
+            if isinstance(decoded, str):
+                val = decoded
 
     def preview(cut: int) -> str:
         text = val[:cut] + _TRUNCATION_SUFFIX
@@ -426,7 +433,7 @@ def _fit_row_to_limit(
         target = val_bytes - (current_bytes - max_bytes)
         shrunk = _truncate_str_to_json_bytes(val, target)
         unshrinkable.add(col)
-        if shrunk is None or shrunk == val:
+        if shrunk is None or len(json.dumps(shrunk)) >= val_bytes:
             continue
         truncated[col] = shrunk
         truncated_cols.append(col)

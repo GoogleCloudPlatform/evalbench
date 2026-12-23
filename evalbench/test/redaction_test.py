@@ -1233,6 +1233,18 @@ class RedactionReviewRegressionTest(unittest.TestCase):
         self.assertEqual(parsed["msg"], "a\u2028b\u2029c")
         self.assertEqual(parsed["token"], REDACTED_TOKEN)
 
+    def test_short_two_line_blocks_with_split_headers(self):
+        header = b"-----BEGIN PRIVATE KEY-----"
+        encoded = base64.b64encode(b"A" * 39 + header).decode("ascii")
+        wrapped_b64 = f"{encoded[:64]}\n{encoded[64:]}"
+        self.assertEqual(len(wrapped_b64), 89)
+        self.assertEqual(redact_text(wrapped_b64), REDACTED_PRIVATE_KEY)
+
+        encoded_hex = (b"A" * 23 + header).hex()
+        wrapped_hex = f"{encoded_hex[:60]}\n{encoded_hex[60:]}"
+        self.assertEqual(len(wrapped_hex), 101)
+        self.assertEqual(redact_text(wrapped_hex), REDACTED_PRIVATE_KEY)
+
     def test_exact_width_final_lines_padded_and_delimited(self):
         # 2-line exact-width (64 chars each) base64 blob with a split marker
         # across the line break and trailing '=' padding on line 2.

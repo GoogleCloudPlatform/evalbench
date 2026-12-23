@@ -586,7 +586,8 @@ def _redact_split_wrapped_spans(
 
 def _has_wrapped_line_hint(text: str) -> bool:
     """Fast O(n) prefilter for multi-line wrapped base64/hex blocks."""
-    if len(text) < _MIN_WRAP_WIDTH * 2:
+    # The shortest tail is a newline followed by two hex digits.
+    if len(text) < _MIN_WRAP_WIDTH + 3:
         return False
     if (
         "\n" not in text

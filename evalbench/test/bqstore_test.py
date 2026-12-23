@@ -36,6 +36,7 @@ from reporting.bqstore import (
     _is_transient_insert_error,
     _iter_streaming_batches,
     _serialized_row_bytes,
+    _truncate_str_to_json_bytes,
 )
 from reporting.report import STORETYPE
 import requests
@@ -799,6 +800,24 @@ class TestBigQueryReporterStreaming(unittest.TestCase):
         }
         fitted = _fit_row_to_limit(row, frozenset(row), 240, "p.d.t")
         self.assertEqual(fitted, {"stdout": "{}", "conversation_history": "[]"})
+
+    def test_compaction_skips_equal_or_larger_json_encodings(self):
+        # Normalizing the exponent to 1e+50 cannot save any bytes.
+        for value in ("1e50", "1E+50"):
+            with self.subTest(value=value):
+                self.assertIsNone(_truncate_str_to_json_bytes(value, 1))
+
+    def test_oversized_row_keeps_json_when_escaping_would_expand_it(self):
+        for separator in ("\u2028", "\u2029"):
+            value = json.dumps("ab" + separator * 7, ensure_ascii=False)
+            row = {"left": value, "next": " " * 40 + "{}"}
+            self.assertEqual(_serialized_row_bytes(row), 178)
+            # Only the padded column needs to shrink, even at the exact fit.
+            for limit in (168, 138):
+                with self.subTest(separator=repr(separator), limit=limit):
+                    fitted = _fit_row_to_limit(row, frozenset(row), limit, "p.d.t")
+                    self.assertEqual(fitted, {"left": value, "next": "{}"})
+                    self.assertEqual(_serialized_row_bytes(fitted), 138)
 
     def test_oversized_single_row_truncates_strings_and_skips_unshrinkable_rows(
         self,
