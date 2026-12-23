@@ -4,6 +4,11 @@ from typing import Any, Callable
 import json
 import logging
 
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
+from util.secretauth import SecretNotPermittedError
 from work.work import Work
 
 
@@ -61,6 +66,12 @@ class AgentGenWork(Work):
                     self.metadata,
                     self.simulated_user
                 )
+        except (
+            McpToolsNotPermittedError,
+            McpToolsInvalidConfigError,
+            SecretNotPermittedError,
+        ):
+            raise
         except Exception as e:
             logging.error(f"Error processing item: {e}")
 

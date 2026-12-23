@@ -215,7 +215,7 @@ The model config defines the Codex CLI version, model, auth, sandbox/approval po
 | `pricing` | Optional | Per-model rates used to compute `cost_usd` per turn. See [Pricing & Cost Tracking](#pricing--cost-tracking). |
 | `env` | Optional | Environment variables passed to the CLI process (e.g., `GOOGLE_CLOUD_PROJECT` for Cloud SQL MCP) |
 | `setup.mcp_servers` | Optional | MCP server configurations (see [MCP Servers](#mcp-servers)) |
-| `setup.config` | Optional | Free-form key/value pairs written to the top of `~/.codex/config.toml`. Merged on top of the default `forced_login_method = "api"`. |
+| `setup.config` | Optional | Top-level settings in `~/.codex/config.toml` with `forced_login_method = "api"` as the default. Keys must match `[A-Za-z0-9_-]+`. EvalBench rejects provider, profile, and base URL overrides, plus `mcp_servers`, `plugins`, `otel`, and `projects`. Use `setup.mcp_servers` for MCP servers. |
 
 **Example** ([codex_cli_model.yaml](../datasets/model_configs/codex_cli_model.yaml)):
 
@@ -275,7 +275,10 @@ Minimal example ([codex-cli.evalset.json](../datasets/codex-cli-tools/codex-cli.
 Codex CLI uses an OpenAI API key. The generator resolves it in this order, then writes it to `~/.codex/auth.json` (the same file `codex login --api-key` produces) so `codex exec` picks it up:
 
 1. **`openai_api_key_secret`** in the model config — a Google Secret Manager resource path. Bare form `projects/<num>/secrets/<NAME>/versions/<N>` or `secret_manager://projects/...` URL form. Requires a numeric version (no `latest`).
-2. **`env.OPENAI_API_KEY`** in the model config, or **`OPENAI_API_KEY`** in the shell env. If the value itself looks like a Secret Manager path, it's resolved transparently.
+2. **`env.OPENAI_API_KEY`** in the model config. EvalBench resolves Secret Manager paths in this field automatically.
+3. **`OPENAI_API_KEY`** in the shell environment for local CLI runs only. The eval server does not use the host key.
+
+If Secret Manager supplies the key, EvalBench rejects model and scenario overrides for `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`. This restriction also applies in [log mode](eval_server.md#limit-secret-manager-access).
 
 ```yaml
 # Option 1: Secret Manager (recommended for shared / CI environments)
@@ -551,7 +554,7 @@ export EVAL_CONFIG=datasets/codex-cli-tools/example_run_config.yaml
 
 Codex fell back to ChatGPT-OAuth because no API key was found. Check:
 - `openai_api_key_secret` resolves successfully (look for `Failed to fetch OPENAI_API_KEY from Secret Manager` in logs)
-- Or `OPENAI_API_KEY` is set in your shell / model config `env`
+- Or set `env.OPENAI_API_KEY` in the model config. For local CLI runs only, you can set `OPENAI_API_KEY` in your shell.
 - The generator logs `Codex API key resolved (length=N) and written to .../auth.json` on a successful resolve. If you see `Codex API key could not be resolved`, fix that first.
 
 ### `error: unexpected argument '--json' found` (or similar)

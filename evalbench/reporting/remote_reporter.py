@@ -9,6 +9,7 @@ from evalproto import eval_agent_pb2
 from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 from reporting.report import Reporter
 from util.context import rpc_id_var
+from util.redaction import redact_dataframe
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,9 @@ class RemoteReporter(Reporter):
         results_json = ""
         if isinstance(results, pd.DataFrame) and not results.empty:
             try:
-                results_json = results.to_json(orient="records", date_format="iso")
+                results_json = redact_dataframe(results).to_json(
+                    orient="records", date_format="iso"
+                )
             except Exception as e:
                 logger.warning(
                     "RemoteReporter: Failed to serialize DataFrame to JSON: %s",

@@ -4,6 +4,10 @@ import os
 from typing import Any
 
 from dataset.evaloutput import EvalOutput
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from scorers import agentsteps
 from scorers import analyticsscorer
 from scorers import behavioralmetrics
@@ -354,6 +358,8 @@ def compare(
                         else:
                             score, logs = result
                             rows = [(comp.name, score, logs, None)]
+                except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                    raise
                 except Exception as exc:
                     # Preserve the existing comparison-error convention.
                     rows = [(comp.name, 0, None, exc)]
@@ -377,6 +383,8 @@ def compare(
                         "job_id": eval_output_item["job_id"],
                     })
                     staged.append(record)
+            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                raise
             except Exception as exc:
                 logging.exception("Scorer %s could not serialize result", comp.name)
                 staged = [_scorer_error_row(eval_output_item, comp.name, exc)]

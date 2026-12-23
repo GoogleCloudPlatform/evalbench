@@ -68,6 +68,35 @@ This allowlist helps stop accidental leaks, such as `env` or `set -x` output in 
 
 To forward extra server environment variables to scripts, set `EVALBENCH_SCRIPT_ENV_VARS` to a comma-separated list of variable names. Credential and script-specific variables stay opt-in. If your scripts rely on omitted variables such as `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, or `EVAL_DATAFORM_SETUP_ENV_FILES_DIR`, add them to `EVALBENCH_SCRIPT_ENV_VARS`. Local CLI runs (`evalbench.py`) keep their full environment unchanged.
 
+## Limit Secret Manager access
+
+Database configs (`secret_manager_path`) and Codex CLI configs (`openai_api_key_secret` or `env.OPENAI_API_KEY`) can read secrets from Google Cloud Secret Manager using the server's credentials. Limit which secrets the server can read with these environment variables:
+
+| **Setting** | **Description** |
+| ----------- | --------------- |
+| `EVALBENCH_ALLOWED_DB_SECRETS` | Comma-separated Secret Manager entries allowed for database configs. Empty by default. |
+| `EVALBENCH_ALLOWED_MODEL_SECRETS` | Comma-separated Secret Manager entries allowed for model configs. Empty by default. |
+| `EVALBENCH_SECRET_CHECK` | `log` (default): logs a warning for unlisted paths and allows them. <br> `enforce`: rejects unlisted paths with `PERMISSION_DENIED`. |
+
+Each allowlist entry must use one of these formats:
+
+- `projects/<project>/` (any secret in that project)
+- `projects/<project>/secrets/<secret>` (any numeric version of that secret)
+- `projects/<project>/secrets/<secret>/versions/<version>` (one specific version)
+
+Start with `log` to identify unlisted paths. Add each required path to the appropriate allowlist. Then switch to `enforce`.
+
+The mode controls only how EvalBench handles unlisted paths. Both modes validate Secret Manager paths, database connectors, and Codex settings. When secret checks apply, an invalid mode or allowlist entry prevents server startup.
+
+Notes:
+
+- Project IDs and project numbers match as literal strings. List the exact form that your configs use.
+- In `enforce` mode, an empty allowlist is valid and blocks all Secret Manager reads for that type.
+- Allowlist checks apply to ALTS servers, `--localhost` servers with a non-loopback `EVALBENCH_HOST`, and case pods. A loopback `--localhost` server checks allowlists only if `EVALBENCH_SECRET_CHECK` has a nonblank value.
+- If you customize `containerization.inherit_env`, include all three policy variables. A custom list replaces `DEFAULT_INHERITED_ENV`.
+- In Kubernetes, add these variables to the `evalbench-caller-policy` Secret alongside the caller settings.
+- `secret_manager_path` works only with managed Google Cloud connectors (`postgres` and `mysql` via Cloud SQL, `alloydb`, and `sqlserver`); this managed-connector guard also applies on local CLI runs. Direct-host configs fail with `PERMISSION_DENIED`, and connectors that do not use passwords ignore `secret_manager_path`.
+
 ## Local server
 
 A server started with `--localhost` does not use ALTS and skips caller and host-scorer validation. Setup scripts, teardown scripts, and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources), or the RPC fails with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset files, not scripts yet. By default, it accepts connections from the same machine only.

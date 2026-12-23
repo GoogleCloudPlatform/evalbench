@@ -29,6 +29,7 @@ from evaluator.mcp_readability.orchestrator import McpReadabilityOrchestrator  #
 from evalproto import (  # noqa: E402
     eval_config_pb2,
     eval_connect_pb2,
+    eval_request_pb2,
     eval_service_pb2_grpc,
 )
 from generators.models import mcp_tools  # noqa: E402
@@ -1268,6 +1269,361 @@ class EvalServiceMcpToolsErrorMappingTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(
                     all(r.exc_info is None for r in handler.records)
                 )
+
+    async def test_eval_rpc_maps_dataset_quality_mcp_errors(self):
+        cases = [
+            (
+                "mcp_dq_http_scheme_session_01",
+                "http://169.254.169.254/mcp",
+                grpc.StatusCode.PERMISSION_DENIED,
+            ),
+            (
+                "mcp_dq_invalid_scheme_session_01",
+                "ftp://example.com/mcp",
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+        ]
+        wrapper_payload = json.dumps({
+            "scenarios": [{
+                "id": "dataset_quality",
+                "starting_prompt": "",
+                "all_cujs": [{"id": "c1", "starting_prompt": "list items"}],
+            }]
+        })
+
+        async def _dq_stream():
+            yield eval_request_pb2.EvalInputRequest(
+                id=1, payload=wrapper_payload
+            )
+
+        for session_id, url, expected_code in cases:
+            with self.subTest(session_id=session_id):
+                noop_yaml = yaml.safe_dump({"generator": "noop_agent"})
+                product_yaml = yaml.safe_dump({
+                    "setup": {"mcp_servers": {"target": {"httpUrl": url}}}
+                })
+                run_cfg = {
+                    "orchestrator": "agent",
+                    "model_config": "noop_model.yaml",
+                    "simulated_user_model_config": "noop_model.yaml",
+                    "scorers": {
+                        "dataset_quality": {
+                            "product_name": "Target",
+                            "model_config": "product_model.yaml",
+                            "sub_scorers": {"naming_distribution": {}},
+                        }
+                    },
+                }
+                resources = [
+                    eval_config_pb2.Google3Resources(
+                        address="noop_model.yaml",
+                        content=noop_yaml.encode("utf-8"),
+                    ),
+                    eval_config_pb2.Google3Resources(
+                        address="product_model.yaml",
+                        content=product_yaml.encode("utf-8"),
+                    ),
+                ]
+                metadata = await self._configure(session_id, run_cfg, resources)
+                handler = _CaptureLogHandler()
+                root_logger = logging.getLogger()
+                root_logger.addHandler(handler)
+                try:
+                    with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                        await self.stub.Eval(_dq_stream(), metadata=metadata)
+                finally:
+                    root_logger.removeHandler(handler)
+                self.assertEqual(raised.exception.code(), expected_code)
+                self.assertEqual(
+                    [r for r in handler.records if r.levelno >= logging.ERROR],
+                    [],
+                )
+
+
+class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
+    """Sibling evaluators re-raise MCP policy/config errors from worker futures."""
+
+    def test_cortado_evaluator_reraises_mcp_errors(self):
+        import datetime
+        from types import SimpleNamespace
+        from evaluator.cortadoevaluator import CortadoEvaluator
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                ev = CortadoEvaluator.__new__(CortadoEvaluator)
+                ev.config = {"scorers": {}}
+                ev.agent_runners = 1
+                item = SimpleNamespace(
+                    payload=json.dumps({"scenarios": [{"id": "s1"}]}),
+                    agent_results=[],
+                    scoring_results=[],
+                )
+                with (
+                    patch("evaluator.cortadoevaluator.SimulatedUser"),
+                    patch.object(
+                        ev, "process_scenario", side_effect=exc_cls("blocked")
+                    ),
+                ):
+                    with self.assertRaises(exc_cls):
+                        ev.evaluate(
+                            [item], "job1", datetime.datetime.now()
+                        )
+
+    def test_dea_evaluator_reraises_mcp_errors(self):
+        import datetime
+        from types import SimpleNamespace
+        from evaluator.dataengineeringagentevaluator import (
+            DataEngineeringAgentEvaluator,
+        )
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                ev = DataEngineeringAgentEvaluator.__new__(
+                    DataEngineeringAgentEvaluator
+                )
+                ev.config = {
+                    "dataform_repository": "repo",
+                    "dataform_workspace": "ws",
+                    "gcp_project_id": "proj",
+                    "gcp_region": "us-central1",
+                    "scorers": {},
+                }
+                ev.agent_runners = 1
+                item = SimpleNamespace(
+                    payload=json.dumps({"scenarios": [{"id": "s1"}]}),
+                    agent_results=[],
+                    scoring_results=[],
+                )
+                with (
+                    patch(
+                        "evaluator.dataengineeringagentevaluator.SimulatedUser"
+                    ),
+                    patch.object(
+                        ev, "process_scenario", side_effect=exc_cls("blocked")
+                    ),
+                    patch.object(ev, "_archive_workspace_to_gcs"),
+                ):
+                    with self.assertRaises(exc_cls):
+                        ev.evaluate(
+                            [item], "job1", datetime.datetime.now()
+                        )
+
+    def test_oneshot_evaluator_reraises_mcp_errors_from_scoring(self):
+        import datetime
+        from queue import Queue
+        from evaluator.evaluator import Evaluator
+
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                ev = Evaluator({"runners": {"scoring_runners": 1}})
+                prompt_gen = MagicMock()
+                model_gen = MagicMock()
+                eval_input = MagicMock()
+                eval_input.copy.return_value = {
+                    "id": 1,
+                    "prompt_id": "p1",
+                    "nl_prompt": "select 1",
+                    "query_type": "dql",
+                    "dialect": "sqlite",
+                    "database": "db",
+                    "golden_sql": ["SELECT 1"],
+                    "eval_query": [],
+                    "setup_sql": [],
+                    "cleanup_sql": [],
+                    "tags": [],
+                }
+                with (
+                    patch("evaluator.evaluator.EvalOutput", side_effect=lambda x: dict(x.copy())),
+                    patch("evaluator.evaluator.promptgenwork.SQLPromptGenWork"),
+                    patch("evaluator.evaluator.sqlgenwork.SQLGenWork"),
+                    patch(
+                        "evaluator.evaluator.sqlexecwork.SQLExecWork"
+                    ) as mock_sqlexec_work,
+                    patch(
+                        "evaluator.evaluator.scorework.ScorerWork"
+                    ) as mock_score_work,
+                    patch(
+                        "evaluator.evaluator.record_successful_prompt_gen"
+                    ),
+                    patch("evaluator.evaluator.record_successful_sql_gen"),
+                    patch("evaluator.evaluator.record_successful_sql_exec"),
+                    patch("evaluator.evaluator.record_successful_scoring"),
+                ):
+                    mock_score_work.return_value.run.side_effect = exc_cls(
+                        "blocked"
+                    )
+                    mock_db = MagicMock()
+                    failing_db = MagicMock()
+                    failing_db.close_connections.side_effect = RuntimeError("close failed")
+                    db_queue = Queue()
+                    db_queue.put(mock_db)  # SQLExecWork returns it behind failing_db.
+                    db_queue.put(failing_db)
+                    db_queue.put(mock_db)  # A shared handle must only close once.
+                    mock_sqlexec_work.return_value.run.side_effect = (
+                        lambda *_args, **_kwargs: db_queue.put(mock_db)
+                    )
+                    with self.assertRaises(exc_cls):
+                        ev.evaluate(
+                            dataset=[eval_input],
+                            db_queue=db_queue,
+                            prompt_generator=prompt_gen,
+                            model_generator=model_gen,
+                            job_id="job1",
+                            run_time=datetime.datetime.now(),
+                            progress_reporting={},
+                            global_models={},
+                            close_connections=True,
+                        )
+                    failing_db.close_connections.assert_called_once()
+                    mock_db.close_connections.assert_called_once()
+                    self.assertTrue(db_queue.empty())
+
+    def test_interactive_batches_propagate_mcp_errors_and_close_databases(self):
+        from queue import Queue
+        from dataset.evalinteractinput import EvalInteractInputRequest, InteractionType
+        from evaluator import dataagentorchestrator, interactorchestrator
+        from evaluator.interactevaluator import InteractEvaluator
+        from work.scorework import ScorerWork
+
+        item = EvalInteractInputRequest(
+            id="q1", amb_user_query="Count rows", query_type="dql",
+            database="db1", dialects=["sqlite"], eval_query=[], tags=[],
+            payload={"max_turn": 1, "turn": 0, "amb_user_query": "Count rows",
+                     "preprocess_sql": [], "sol_sql": []},
+        )
+        for module, batch_class in (
+            (interactorchestrator, interactorchestrator.InteractOrchestrator),
+            (dataagentorchestrator, dataagentorchestrator.DataAgentOrchestrator),
+        ):
+            for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                for stage in ("setup", "score"):
+                    error = exc_cls("blocked")
+                    core_db, queued_db = MagicMock(), MagicMock()
+                    queued_db.close_connections.side_effect = RuntimeError("close failed")
+                    db_queue = Queue()
+                    db_queue.put(queued_db)
+                    batch = batch_class({"model_config": {}, "vuser_model_config": {}}, {}, {})
+                    with (
+                        self.subTest(batch=batch_class.__name__, error=exc_cls.__name__, stage=stage),
+                        patch.object(module.databases, "get_database", return_value=core_db),
+                        patch.object(module, "build_db_queue", return_value=db_queue),
+                        patch.object(module.prompts, "get_generator") as prompt,
+                        patch.object(module.models, "get_generator") as model,
+                        patch.object(InteractEvaluator, "next_step", side_effect=[InteractionType.SCORE]),
+                        patch.object(ScorerWork, "run") as score,
+                        self.assertNoLogs(level=logging.ERROR),
+                    ):
+                        # DataAgent runs the prompt and model before scoring in its worker.
+                        prompt.return_value.generate.side_effect = lambda row: row.update(prompt="Count rows")
+                        model.return_value.generate.side_effect = lambda row: {**row, "nl_response": "ok"}
+                        if stage == "setup":
+                            prompt.return_value.setup.side_effect = error
+                        else:
+                            score.side_effect = error
+                        with self.assertRaises(exc_cls) as raised:
+                            batch.evaluate_sub_dataset(
+                                {"sqlite": {"db1": {"dql": [item.copy()]}}},
+                                {}, "sqlite", "db1", None, {},
+                            )
+                        self.assertIs(raised.exception, error)
+                        queued_db.close_connections.assert_called_once()
+                        self.assertTrue(db_queue.empty())
+                        core_db.clean_tmp_creations.assert_called_once()
+                        core_db.close_connections.assert_called_once()
+
+    def test_successful_interactive_evaluation_reports_first_close_error(self):
+        import datetime
+        from queue import Queue
+        from evaluator.dataagentevaluator import DataAgentEvaluator
+        from evaluator.interactevaluator import InteractEvaluator
+
+        for evaluator_class in (InteractEvaluator, DataAgentEvaluator):
+            error = RuntimeError("first close failed")
+            first, second, last = MagicMock(), MagicMock(), MagicMock()
+            first.close_connections.side_effect = error
+            second.close_connections.side_effect = RuntimeError("second close failed")
+            db_queue = Queue()
+            for db in (first, second, last):
+                db_queue.put(db)
+            evaluator = evaluator_class({"model_config": {}, "vuser_model_config": {}})
+            with (
+                self.subTest(evaluator=evaluator_class.__name__),
+                patch("generators.prompts.get_generator"),
+                patch("generators.models.get_generator"),
+            ):
+                with self.assertRaises(RuntimeError) as raised:
+                    evaluator.evaluate(
+                        [], db_queue, MagicMock(), MagicMock(), "job1",
+                        datetime.datetime.now(), None, {}, MagicMock(),
+                    )
+                self.assertIs(raised.exception, error)
+                first.close_connections.assert_called_once()
+                second.close_connections.assert_called_once()
+                last.close_connections.assert_called_once()
+                self.assertTrue(db_queue.empty())
+
+    def test_streaming_propagates_mcp_errors_during_resource_setup(self):
+        from dataset.evalinput import EvalInputRequest
+        from evaluator import streamingorchestrator as streaming
+
+        item = EvalInputRequest(
+            id="q1", query_type="dql", database="db1", nl_prompt="Count rows",
+            dialects=["sqlite"], golden_sql=[], eval_query=[], setup_sql=[],
+            cleanup_sql=[], tags=[], other={},
+        )
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            orch = streaming.StreamingOrchestrator({"model_config": {}}, {"sqlite": [{}]}, {})
+            error = exc_cls("blocked")
+            with (
+                self.subTest(error=exc_cls.__name__),
+                patch.object(streaming.databases, "get_database") as get_db,
+                patch.object(streaming.prompts, "get_generator"),
+                patch.object(streaming.models, "get_generator", side_effect=error),
+                self.assertNoLogs(level=logging.ERROR),
+            ):
+                try:
+                    with self.assertRaises(exc_cls) as raised:
+                        orch.evaluate_item(item)
+                finally:
+                    orch.cleanup()
+                self.assertIs(raised.exception, error)
+                get_db.return_value.close_connections.assert_called_once()
+
+    def test_oneshot_orchestrator_reraises_mcp_errors_and_closes_core_db(self):
+        from evaluator import oneshotorchestrator as oneshot
+
+        dataset = [{"id": "q1"}]
+        sub_datasets = {"sqlite": {"db1": {"dql": dataset}}}
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            for stage in ("model", "evaluate"):
+                orch = oneshot.OneShotOrchestrator(
+                    config={"model_config": {}},
+                    db_configs={"sqlite": [{}]},
+                    setup_config={},
+                )
+                error = exc_cls("blocked")
+                core_db = MagicMock()
+                core_db.clean_tmp_creations.side_effect = RuntimeError("cleanup failed")
+                core_db.close_connections.side_effect = RuntimeError("close failed")
+                with (
+                    self.subTest(exc=exc_cls.__name__, stage=stage),
+                    patch.object(oneshot, "get_context"),
+                    patch.object(oneshot, "breakdown_datasets", return_value=(sub_datasets, 1, 1)),
+                    patch.object(oneshot.databases, "get_database", return_value=core_db),
+                    patch.object(oneshot.prompts, "get_generator"),
+                    patch.object(oneshot.models, "get_generator") as model,
+                    patch.object(oneshot, "build_db_queue"),
+                    patch.object(oneshot, "Evaluator", autospec=True) as evaluator,
+                ):
+                    if stage == "model":
+                        model.side_effect = error
+                    else:
+                        evaluator.return_value.evaluate.side_effect = error
+                    with self.assertRaises(exc_cls) as raised:
+                        orch.evaluate(dataset)
+                    self.assertIs(raised.exception, error)
+                    core_db.clean_tmp_creations.assert_called_once()
+                    core_db.close_connections.assert_called_once()
 
 
 if __name__ == "__main__":

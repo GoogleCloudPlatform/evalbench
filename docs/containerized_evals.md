@@ -131,7 +131,7 @@ All other containerization settings — including `worker_pools`, `max_concurren
 | Failed Job retention | Kept for `900s` (`ttl_seconds_after_finished`) | Successful Jobs are deleted immediately |
 | Image-pull / unschedulable grace | `300s` / `600s` | Allows cold-start pulls and scale-from-zero node provisioning |
 
-Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` from the server environment when set.
+By default, case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `EVALBENCH_CUSTOM_CLASS_MODULES` when the server sets them. They also inherit the [Secret Manager policy](eval_server.md#limit-secret-manager-access): `EVALBENCH_SECRET_CHECK`, `EVALBENCH_ALLOWED_DB_SECRETS`, and `EVALBENCH_ALLOWED_MODEL_SECRETS`.
 
 ### Server and local CLI environment variables
 
