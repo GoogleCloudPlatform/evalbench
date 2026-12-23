@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from queue import Queue
 from copy import deepcopy
 import os
@@ -7,6 +8,28 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Optional
 import logging
+
+
+@contextmanager
+def managed_core_db(core_db: DB):
+    """Runs both optional cleanup hooks without masking a batch failure."""
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        first_error = None
+        for name in ("clean_tmp_creations", "close_connections"):
+            try:
+                hook = getattr(core_db, name, None)
+                if hook is not None:
+                    hook()
+            except Exception as exc:
+                logging.warning("Database cleanup failed in %s", name)
+                if first_error is None:
+                    first_error = exc
+        if completed and first_error is not None:
+            raise first_error
 
 
 def build_db_queue(
