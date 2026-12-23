@@ -490,6 +490,33 @@ class FetchToolsServerRestrictionsTest(unittest.TestCase):
             self.assertEqual(len(logs.records), 1)
             self.assertIn("Clamping mcp_tools timeout", logs.output[0])
 
+    def test_agent_cli_reuses_timeout_across_servers(self):
+        servers = {
+            "first": {"httpUrl": "https://example.com/first"},
+            "second": {"url": "https://example.com/second"},
+        }
+        with patch.object(mcp_client, "fetch_tools_http", return_value=[]) as fetch:
+            AgentCliGenerator.fetch_mcp_tools(servers, timeout=90)
+            self.assertEqual([c.args[2] for c in fetch.call_args_list], [90, 90])
+
+            fetch.reset_mock()
+            netguard.restrict_mcp_tools()
+            with self.assertLogs(level="WARNING") as logs:
+                AgentCliGenerator.fetch_mcp_tools(servers, timeout=90)
+            self.assertEqual(
+                [c.args[2] for c in fetch.call_args_list],
+                [MAX_RESTRICTED_TIMEOUT_SECONDS] * 2,
+            )
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("Clamping mcp_tools timeout", logs.output[0])
+
+    def test_agent_cli_skips_timeout_validation_without_urls(self):
+        with patch.object(mcp_client, "fetch_tools_http") as fetch:
+            with self.assertLogs(level="WARNING"):
+                tools = AgentCliGenerator.fetch_mcp_tools({"local": {}}, timeout=0)
+            self.assertEqual(tools, [])
+            fetch.assert_not_called()
+
     def test_agent_cli_fetch_mcp_tools_propagates_not_permitted(self):
         netguard.restrict_mcp_tools()
         with self.assertRaises(McpToolsNotPermittedError):

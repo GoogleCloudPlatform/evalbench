@@ -1478,6 +1478,117 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                     mock_db.close_connections.assert_called_once()
                     self.assertTrue(db_queue.empty())
 
+    def test_interactive_batches_propagate_mcp_errors_and_close_databases(self):
+        from queue import Queue
+        from dataset.evalinteractinput import EvalInteractInputRequest, InteractionType
+        from evaluator import dataagentorchestrator, interactorchestrator
+        from evaluator.interactevaluator import InteractEvaluator
+        from work.scorework import ScorerWork
+
+        item = EvalInteractInputRequest(
+            id="q1", amb_user_query="Count rows", query_type="dql",
+            database="db1", dialects=["sqlite"], eval_query=[], tags=[],
+            payload={"max_turn": 1, "turn": 0, "amb_user_query": "Count rows",
+                     "preprocess_sql": [], "sol_sql": []},
+        )
+        for module, batch_class in (
+            (interactorchestrator, interactorchestrator.InteractOrchestrator),
+            (dataagentorchestrator, dataagentorchestrator.DataAgentOrchestrator),
+        ):
+            for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                for stage in ("setup", "score"):
+                    error = exc_cls("blocked")
+                    core_db, queued_db = MagicMock(), MagicMock()
+                    queued_db.close_connections.side_effect = RuntimeError("close failed")
+                    db_queue = Queue()
+                    db_queue.put(queued_db)
+                    batch = batch_class({"model_config": {}, "vuser_model_config": {}}, {}, {})
+                    with (
+                        self.subTest(batch=batch_class.__name__, error=exc_cls.__name__, stage=stage),
+                        patch.object(module.databases, "get_database", return_value=core_db),
+                        patch.object(module, "build_db_queue", return_value=db_queue),
+                        patch.object(module.prompts, "get_generator") as prompt,
+                        patch.object(module.models, "get_generator") as model,
+                        patch.object(InteractEvaluator, "next_step", side_effect=[InteractionType.SCORE]),
+                        patch.object(ScorerWork, "run") as score,
+                        self.assertNoLogs(level=logging.ERROR),
+                    ):
+                        # DataAgent runs the prompt and model before scoring in its worker.
+                        prompt.return_value.generate.side_effect = lambda row: row.update(prompt="Count rows")
+                        model.return_value.generate.side_effect = lambda row: {**row, "nl_response": "ok"}
+                        if stage == "setup":
+                            prompt.return_value.setup.side_effect = error
+                        else:
+                            score.side_effect = error
+                        with self.assertRaises(exc_cls) as raised:
+                            batch.evaluate_sub_dataset(
+                                {"sqlite": {"db1": {"dql": [item.copy()]}}},
+                                {}, "sqlite", "db1", None, {},
+                            )
+                        self.assertIs(raised.exception, error)
+                        queued_db.close_connections.assert_called_once()
+                        self.assertTrue(db_queue.empty())
+                        core_db.clean_tmp_creations.assert_called_once()
+                        core_db.close_connections.assert_called_once()
+
+    def test_successful_interactive_evaluation_reports_first_close_error(self):
+        import datetime
+        from queue import Queue
+        from evaluator.dataagentevaluator import DataAgentEvaluator
+        from evaluator.interactevaluator import InteractEvaluator
+
+        for evaluator_class in (InteractEvaluator, DataAgentEvaluator):
+            error = RuntimeError("first close failed")
+            first, second, last = MagicMock(), MagicMock(), MagicMock()
+            first.close_connections.side_effect = error
+            second.close_connections.side_effect = RuntimeError("second close failed")
+            db_queue = Queue()
+            for db in (first, second, last):
+                db_queue.put(db)
+            evaluator = evaluator_class({"model_config": {}, "vuser_model_config": {}})
+            with (
+                self.subTest(evaluator=evaluator_class.__name__),
+                patch("generators.prompts.get_generator"),
+                patch("generators.models.get_generator"),
+            ):
+                with self.assertRaises(RuntimeError) as raised:
+                    evaluator.evaluate(
+                        [], db_queue, MagicMock(), MagicMock(), "job1",
+                        datetime.datetime.now(), None, {}, MagicMock(),
+                    )
+                self.assertIs(raised.exception, error)
+                first.close_connections.assert_called_once()
+                second.close_connections.assert_called_once()
+                last.close_connections.assert_called_once()
+                self.assertTrue(db_queue.empty())
+
+    def test_streaming_propagates_mcp_errors_during_resource_setup(self):
+        from dataset.evalinput import EvalInputRequest
+        from evaluator import streamingorchestrator as streaming
+
+        item = EvalInputRequest(
+            id="q1", query_type="dql", database="db1", nl_prompt="Count rows",
+            dialects=["sqlite"], golden_sql=[], eval_query=[], setup_sql=[],
+            cleanup_sql=[], tags=[], other={},
+        )
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            orch = streaming.StreamingOrchestrator({"model_config": {}}, {"sqlite": [{}]}, {})
+            error = exc_cls("blocked")
+            with (
+                self.subTest(error=exc_cls.__name__),
+                patch.object(streaming.databases, "get_database") as get_db,
+                patch.object(streaming.prompts, "get_generator"),
+                patch.object(streaming.models, "get_generator", side_effect=error),
+                self.assertNoLogs(level=logging.ERROR),
+            ):
+                try:
+                    with self.assertRaises(exc_cls) as raised:
+                        orch.evaluate_item(item)
+                finally:
+                    orch.cleanup()
+                self.assertIs(raised.exception, error)
+                get_db.return_value.close_connections.assert_called_once()
+
     def test_oneshot_orchestrator_reraises_mcp_errors_and_closes_core_db(self):
         from evaluator import oneshotorchestrator as oneshot
 

@@ -8,6 +8,10 @@ import uuid
 
 import databases
 import generators.models as models
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 import generators.prompts as prompts
 from dataset.evalinput import EvalInputRequest
 from evaluator.db_manager import build_db_queue
@@ -120,7 +124,12 @@ class StreamingOrchestrator(Orchestrator):
             db_queue, prompt_gen, model_gen = self._get_or_create_resources(
                 db_key, queue_key, dialect, database, query_type, db_config
             )
-        except (CustomClassNotPermittedError, SecretNotPermittedError):
+        except (
+            CustomClassNotPermittedError,
+            McpToolsNotPermittedError,
+            McpToolsInvalidConfigError,
+            SecretNotPermittedError,
+        ):
             raise
         except Exception as e:
             logging.error(

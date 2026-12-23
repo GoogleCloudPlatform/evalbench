@@ -10,6 +10,10 @@ from multiprocessing import Manager
 
 import databases
 import generators.models as models
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 import generators.prompts as prompts
 from dataset.evalinteractinput import EvalInteractInputRequest, breakdown_datasets
 from evaluator.db_manager import build_db_queue, managed_core_db
@@ -208,7 +212,11 @@ class InteractOrchestrator(Orchestrator):
                     total_eval_outputs.extend(eval_outputs)
                     total_scoring_results.extend(scoring_results)
                     break
-                except SecretNotPermittedError:
+                except (
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                    SecretNotPermittedError,
+                ):
                     raise
                 except Exception as e:
                     logging.error(

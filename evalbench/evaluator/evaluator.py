@@ -9,6 +9,7 @@ from typing import Any, List
 from databases import DB
 from dataset.evalinput import EvalInputRequest
 from dataset.evaloutput import EvalOutput
+from evaluator.db_manager import close_db_queue
 from evaluator.progress_reporter import (
     record_successful_prompt_gen,
     record_successful_scoring,
@@ -332,24 +333,8 @@ class Evaluator:
 
             return eval_outputs, scoring_results, multi_trial_scoring_results
         finally:
-            if close_connections and db_queue:
-                # DQL and DML can enqueue the same connector more than once.
-                seen = set()
-                while True:
-                    try:
-                        db = db_queue.get(block=False)
-                    except queue.Empty:
-                        break
-                    except Exception:
-                        logging.warning("Failed to drain the database queue")
-                        break
-                    if id(db) in seen:
-                        continue
-                    seen.add(id(db))
-                    try:
-                        db.close_connections()
-                    except Exception:
-                        logging.warning("Failed to close a queued database connection")
+            if close_connections:
+                close_db_queue(db_queue)
             self._shutdown_runners()
 
     def _shutdown_runners(self) -> None:
