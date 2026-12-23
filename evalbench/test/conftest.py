@@ -6,6 +6,7 @@ import pytest
 
 from util import class_loader
 from util import context
+from util import dataform_workspace
 from util import netguard
 from util import secretauth
 
@@ -45,6 +46,18 @@ def _restore_secret_access_restriction():
     restricted = secretauth._restricted
     yield
     secretauth._restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_dynamic_dataform_repositories():
+    """Resets the Dataform per-job repository lock after each test.
+
+    eval_server, EvalServicer, and the container case runner turn this
+    restriction on for the process.
+    """
+    enforced = dataform_workspace._ENFORCE_DYNAMIC_REPOSITORIES
+    yield
+    dataform_workspace._ENFORCE_DYNAMIC_REPOSITORIES = enforced
 
 
 @pytest.fixture(autouse=True)
