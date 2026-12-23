@@ -1,5 +1,6 @@
 import json
 import os
+import pwd
 import sys
 from unittest.mock import MagicMock, patch, ANY
 
@@ -8,7 +9,8 @@ import pytest
 # Add parent directory to path so we can import generators
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from generators.models.claude_code import ClaudeCodeGenerator
+from generators.models.agent_cli import AgentSetupError
+from generators.models.claude_code import ClaudeCodeGenerator, _check_work_dir, _chown_tree
 
 
 @patch('generators.models.claude_code.os.makedirs')
@@ -375,6 +377,225 @@ def test_local_run_copies_gcloud_credentials_into_the_sandbox(
     assert os.path.exists(os.path.join(fake_gcloud, "access_tokens.db"))
     assert generator.env["GOOGLE_APPLICATION_CREDENTIALS"] == os.path.join(
         fake_gcloud, "application_default_credentials.json")
+
+
+def _bare_generator(fake_home: str) -> ClaudeCodeGenerator:
+    generator = object.__new__(ClaudeCodeGenerator)
+    generator.fake_home = fake_home
+    return generator
+
+
+def _account(uid=1001, gid=1001):
+    return pwd.struct_passwd(
+        ("claudeuser", "x", uid, gid, "", "/home/claudeuser", "/bin/bash"))
+
+
+def _as_root(account, extra_groups=None):
+    """Makes the generator see a root EvalBench and the given passwd entry."""
+    lookup = {"return_value": account} if account else {"side_effect": KeyError("claudeuser")}
+    groups = (
+        extra_groups
+        if extra_groups is not None
+        else ([account.pw_gid] if account else [1001])
+    )
+    return (
+        patch('generators.models.claude_code.os.geteuid', return_value=0),
+        patch('generators.models.claude_code.pwd.getpwnam', **lookup),
+        patch('generators.models.claude_code.os.getgrouplist', return_value=groups),
+    )
+
+
+def test_claude_code_keeps_the_account_when_evalbench_is_not_root():
+    generator = _bare_generator(os.getcwd())
+
+    with patch('generators.models.claude_code.os.geteuid', return_value=1000), \
+            patch('generators.models.claude_code._chown_tree') as mock_chown, \
+            patch('generators.models.claude_code.subprocess.run') as mock_run:
+        generator._execute_cli_command(["claude", "-p", "hi"], env={})
+
+    mock_chown.assert_not_called()
+    for name in ("user", "group", "extra_groups"):
+        assert name not in mock_run.call_args.kwargs
+
+
+def test_non_root_account_returns_none_on_non_posix_hosts(monkeypatch):
+    monkeypatch.setattr('generators.models.claude_code.pwd', None)
+    with patch('generators.models.claude_code.os.geteuid', return_value=0):
+        assert ClaudeCodeGenerator._non_root_account() is None
+
+    monkeypatch.delattr(os, "geteuid", raising=False)
+    assert ClaudeCodeGenerator._non_root_account() is None
+
+
+def test_claude_code_runs_as_the_non_root_account_when_evalbench_is_root(tmp_path):
+    generator = _bare_generator(str(tmp_path))
+    proc = MagicMock(stdout=[], stderr=[], returncode=0)
+
+    root, getpwnam, groups = _as_root(_account())
+    with root, getpwnam as mock_getpwnam, groups, \
+            patch('generators.models.claude_code._chown_tree') as mock_chown, \
+            patch('generators.models.claude_code.subprocess.Popen', return_value=proc) as mock_popen, \
+            patch('generators.models.claude_code.subprocess.run') as mock_run:
+        generator._execute_cli_streaming(["claude", "-p", "hi"], env={})
+        generator._execute_cli_command(["claude", "plugins", "install", "x"], env={})
+
+    mock_getpwnam.assert_called_with("claudeuser")
+    for call in (mock_popen.call_args, mock_run.call_args):
+        assert call.kwargs["user"] == 1001
+        assert call.kwargs["group"] == 1001
+        assert call.kwargs["extra_groups"] == [1001]
+        assert call.kwargs["cwd"] == str(tmp_path)
+    mock_chown.assert_called_with(str(tmp_path), 1001, 1001)
+
+
+@pytest.mark.parametrize("execute", ["_execute_cli_command", "_execute_cli_streaming"])
+def test_inaccessible_work_dir_stops_before_claude(tmp_path, execute):
+    home = tmp_path / "home"
+    home.mkdir()
+    generator = _bare_generator(str(home))
+    work_dir = tmp_path / "external work dir"
+    work_dir.mkdir()
+    link = home / "link"
+    link.symlink_to(work_dir)
+
+    root, getpwnam, groups = _as_root(_account(), extra_groups=[1001, 1002])
+    with (root, getpwnam, groups,
+          patch('generators.models.claude_code._chown_tree') as chown,
+          patch('generators.models.claude_code.subprocess') as proc):
+        proc.run.return_value.returncode = 1
+        with pytest.raises(AgentSetupError, match="claudeuser.*work_dir") as exc:
+            getattr(generator, execute)(["claude"], cwd=str(link))
+
+    assert str(link) in str(exc.value)
+    chown.assert_called_once_with(str(home), 1001, 1001)
+    proc.run.assert_called_once_with(
+        ["/usr/bin/test", "-w", str(link) + "/."], env={}, stdin=proc.DEVNULL,
+        user=1001, group=1001, extra_groups=[1001, 1002])
+    proc.Popen.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o775, 0o1777])
+def test_access_check_leaves_writable_work_dir_unchanged(tmp_path, mode):
+    work_dir = tmp_path / "external work dir"
+    work_dir.mkdir()
+    work_dir.chmod(mode)
+    before = work_dir.stat()
+    _check_work_dir(str(work_dir), {})
+    assert work_dir.stat() == before
+    assert not list(work_dir.iterdir())
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="Root can ignore directory permissions")
+@pytest.mark.parametrize("mode, parent_mode", [(0o500, 0o700), (0o600, 0o700), (0o700, 0o600)])
+def test_access_check_requires_write_and_search(tmp_path, mode, parent_mode):
+    parent = tmp_path / "parent"
+    work_dir = parent / "work"
+    work_dir.mkdir(parents=True)
+    work_dir.chmod(mode)
+    parent.chmod(parent_mode)
+    try:
+        with pytest.raises(AgentSetupError, match="cannot write"):
+            _check_work_dir(str(work_dir), {})
+    finally:
+        parent.chmod(0o700)
+
+
+def test_failed_work_dir_probe_is_a_setup_error(tmp_path):
+    with patch('generators.models.claude_code.subprocess') as proc:
+        proc.run.side_effect = FileNotFoundError("test not installed")
+        with pytest.raises(AgentSetupError, match="Cannot check work_dir"):
+            _check_work_dir(str(tmp_path), {})
+
+
+def test_root_evalbench_sets_cloudsdk_config_in_api_key_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+    monkeypatch.setenv("CLOUDSDK_CONFIG", "/root/.config/gcloud")
+
+    root, getpwnam, groups = _as_root(_account())
+    with root, getpwnam, groups:
+        generator = ClaudeCodeGenerator(
+            {"env": {"ANTHROPIC_API_KEY": "sk-test"}})
+
+    assert generator.env["CLOUDSDK_CONFIG"] == os.path.join(
+        generator.fake_home, ".config", "gcloud")
+
+
+def test_root_evalbench_keeps_explicit_cloudsdk_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+
+    root, getpwnam, groups = _as_root(_account())
+    with root, getpwnam, groups:
+        generator = ClaudeCodeGenerator({
+            "env": {
+                "ANTHROPIC_API_KEY": "sk-test",
+                "CLOUDSDK_CONFIG": "/custom/gcloud",
+            }
+        })
+
+    assert generator.env["CLOUDSDK_CONFIG"] == "/custom/gcloud"
+
+
+@pytest.mark.parametrize("account", [None, _account(uid=0, gid=0)], ids=["no_account", "account_is_root"])
+def test_root_evalbench_without_a_non_root_account_stops(tmp_path, monkeypatch, account):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+
+    root, getpwnam, groups = _as_root(account)
+    with root, getpwnam, groups:
+        with pytest.raises(RuntimeError, match="Claude Code must not"):
+            ClaudeCodeGenerator({})
+
+
+def test_generator_does_not_set_the_root_bypass(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "real_home"))
+
+    generator = ClaudeCodeGenerator({})
+
+    assert "IS_SANDBOX" not in generator.env
+
+
+def test_chown_tree_does_not_leave_the_tree(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("x")
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "file").write_text("x")
+    (tree / "link_to_file").symlink_to(outside / "secret")
+    (tree / "link_to_dir").symlink_to(outside, target_is_directory=True)
+    os.link(outside / "secret", tree / "hard_link")
+
+    by_name, by_fd = [], []
+
+    def fake_chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
+        if isinstance(path, int):
+            by_fd.append(path)
+        else:
+            by_name.append((path, dir_fd is not None, follow_symlinks))
+
+    # Another account, so that no entry counts as "already has this owner".
+    with patch('generators.models.claude_code.os.chown', side_effect=fake_chown):
+        _chown_tree(str(tree), os.getuid() + 1, os.getgid() + 1)
+
+    assert len(by_fd) == 2  # tree and tree/sub
+    assert sorted(name for name, _, _ in by_name) == ["file", "link_to_dir", "link_to_file", "sub"]
+    assert all(has_dir_fd and not follow for _, has_dir_fd, follow in by_name)
+
+
+def test_chown_tree_skips_a_link_at_the_root(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "file").write_text("x")
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+
+    for root_path in (str(link), str(link) + os.sep):
+        with patch('generators.models.claude_code.os.chown') as mock_chown:
+            _chown_tree(root_path, os.getuid() + 1, os.getgid() + 1)
+        mock_chown.assert_not_called()
 
 
 def test_translate_mcp_config_gives_no_google_token_to_other_host():

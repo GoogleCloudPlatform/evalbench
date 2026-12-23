@@ -85,6 +85,10 @@ def write_owner_only_file(
         os.close(dir_fd)
 
 
+class AgentSetupError(RuntimeError):
+    """The environment cannot start the agent. The trial is unscored."""
+
+
 class AgentCliGenerator(QueryGenerator):
     """Shared base for CLI-driven agent generators (gemini_cli, claude_code,
     codex_cli, agy_cli, agent_grpc_proxy).

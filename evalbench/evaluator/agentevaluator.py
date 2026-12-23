@@ -11,7 +11,7 @@ import threading
 
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from generators.models import get_generator
-from generators.models.agent_cli import AgentCliGenerator
+from generators.models.agent_cli import AgentCliGenerator, AgentSetupError
 from generators.models.mcp_tools import (
     McpToolsInvalidConfigError,
     McpToolsNotPermittedError,
@@ -438,6 +438,13 @@ class AgentEvaluator:
                             session_id = parsed["session_id"]
                 except SecretNotPermittedError:
                     raise
+                except AgentSetupError as e:
+                    generated_error = f"Agent infrastructure error: {e}"
+                    logging.error(generated_error)
+                    last_result = subprocess.CompletedProcess(
+                        args=[self.agent_version], returncode=1, stdout="", stderr=str(e)
+                    )
+                    break
                 except Exception as e:
                     logging.error(f'CLI execution failed: {e}')
                     result = subprocess.CompletedProcess(

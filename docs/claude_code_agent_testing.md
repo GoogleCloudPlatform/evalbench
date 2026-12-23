@@ -501,6 +501,13 @@ To resolve this with user ADC, re-authenticate and explicitly specify the requir
 gcloud auth application-default login --scopes="https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/<scope>"
 ```
 
+### EvalBench runs as root (container image)
+
+Claude Code runs with `--dangerously-skip-permissions`, so EvalBench does not start it as root. When EvalBench is root, it starts Claude Code as the non-root user `claudeuser` and gives the sandbox home to that user. The container image creates `claudeuser`.
+
+- `EvalBench runs as root, and Claude Code must not`: the machine has no non-root `claudeuser`. Run `useradd -m claudeuser`, or run EvalBench as a non-root user.
+- `Claude Code runs as 'claudeuser' and cannot write to work_dir`: EvalBench checks access before it starts Claude Code. If the check fails, EvalBench reports an infrastructure error and excludes the trial from the pass rate. Worker pods give their managed `/tmp/evalbench-work/<case>` directory to `claudeuser`. Other directories outside the sandbox home keep their owner and permissions. Choose a directory that `claudeuser` can enter and write to. Check search permission on each parent directory.
+
 ### `npm exec` is slow on first run
 
 `npm exec --yes <package>@<version>` downloads the package on first use (~30 sec). Subsequent runs use the cache.

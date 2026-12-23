@@ -247,6 +247,36 @@ def test_infra_error_stops_the_conversation(run_scenario):
     simulated_user.get_next_response.assert_not_called()
 
 
+def test_claude_work_dir_error_keeps_the_trial_unscored(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    generator = ClaudeCodeGenerator({})
+    work_dir = str(tmp_path / "external")
+    scenario = {"id": "s1", "starting_prompt": "hi", "max_turns": 3,
+                "resolved_work_dir": work_dir}
+    item = MagicMock(payload=json.dumps(scenario), agent_results=[], scoring_results=[])
+    with patch("evaluator.agentevaluator.get_generator", return_value=generator):
+        evaluator = AgentEvaluator({"model_config": "dummy.yaml",
+                                    "scorers": {"trajectory_matcher": {}}})
+    account = MagicMock(pw_name="claudeuser", pw_uid=1001, pw_gid=1001)
+    with (patch.object(generator, "_non_root_account", return_value=account),
+          patch("generators.models.claude_code.os.getgrouplist", return_value=[1001]),
+          patch("generators.models.claude_code._chown_tree"),
+          patch("generators.models.claude_code.subprocess") as proc,
+          patch("evaluator.agentevaluator.SimulatedUser") as user):
+        proc.run.return_value.returncode = 1
+        outputs, scores = evaluator.evaluate([item], "job1", None)
+
+    proc.Popen.assert_not_called()
+    user.return_value.get_next_response.assert_not_called()
+    error = outputs[0]["generated_error"]
+    assert error.startswith("Agent infrastructure error:")
+    assert work_dir in error
+    assert json.loads(outputs[0]["conversation_history"]) == []
+    assert scores[0]["generated_error"] == error
+    assert _summary(scores)["trajectory_matcher"]["total_results_count"] == 0
+
+
 def test_timeout_is_not_an_infra_error(run_scenario):
     error, _ = run_scenario(_result(124), "TERMINATE",
                             model_api_error="503 Service Unavailable")

@@ -452,8 +452,9 @@ class TestGeneratorsTimeout(unittest.TestCase):
         self.assertIn("TimeoutError", result.stderr)
         mock_proc.kill.assert_called_once()
 
+    @patch.object(ClaudeCodeGenerator, "_non_root_account", return_value=None)
     @patch("subprocess.run")
-    def test_claude_code_run_timeout(self, mock_subprocess_run):
+    def test_claude_code_run_timeout(self, mock_subprocess_run, _mock_account):
         mock_subprocess_run.side_effect = subprocess.TimeoutExpired(
             cmd=["claude"], timeout=5.0
         )
