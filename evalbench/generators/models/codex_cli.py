@@ -6,6 +6,7 @@ from util.secretauth import (
     PURPOSE_MODEL,
     SecretNotPermittedError,
     SecretPolicy,
+    check_secret_access,
     is_secret_access_restricted,
     is_valid_secret_manager_path,
 )
@@ -18,9 +19,11 @@ import shutil
 import threading
 import time
 from typing import Optional, Union, Dict, List
+from util.config import InvalidContainerModelError
 
 
 _SECRET_MANAGER_URL_PREFIX = "secret_manager://"
+API_KEY_ENV_VARS = frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})
 
 # Client env keys that redirect OpenAI API traffic (and the resolved Bearer
 # token) to an arbitrary endpoint or proxy when using a Secret Manager key.
@@ -115,6 +118,54 @@ def _reject_forbidden_sm_env(env) -> None:
                 f"Environment variable {key!r} is not permitted when a "
                 "Secret Manager path provides OPENAI_API_KEY."
             )
+
+
+def validate_container_env(env) -> None:
+    """Checks client-supplied environment settings before dispatch."""
+    if not isinstance(env, dict):
+        raise InvalidContainerModelError("Codex env must be a mapping.")
+    _reject_forbidden_sm_env(env)
+
+
+def validate_container_model(config: dict, *, agent: bool = True) -> None:
+    """Checks the reference without fetching a key on the dispatcher."""
+    secret = config.get("openai_api_key_secret")
+    if (agent or secret is not None) and not (
+        isinstance(secret, str) and is_valid_secret_manager_path(_strip_sm_prefix(secret))
+    ):
+        raise InvalidContainerModelError(
+            "Containerized Codex requires openai_api_key_secret with a numeric "
+            "Secret Manager version (projects/PROJECT/secrets/NAME/versions/N)."
+        )
+    if not agent and config.get("generator") == "codex_cli":
+        raise InvalidContainerModelError("A simulated user cannot share the Codex home.")
+    # This includes nested MCP server env blocks and native setup.config.
+    pending = [config]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, (dict, list)) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict) and API_KEY_ENV_VARS.intersection(item):
+            raise InvalidContainerModelError(
+                "Do not put API keys in model YAML. Use openai_api_key_secret."
+            )
+        pending.extend(item.values() if isinstance(item, dict) else item)
+
+    if not agent:
+        return
+    # Return policy errors to the caller before creating any Jobs. The worker
+    # independently enforces the same policy when it resolves the secret.
+    check_secret_access(_strip_sm_prefix(secret), purpose=PURPOSE_MODEL)
+    validate_container_env(config.get("env", {}))
+    setup = config.get("setup", {})
+    if not isinstance(setup, dict):
+        raise InvalidContainerModelError("Codex setup must be a mapping.")
+    try:
+        _validate_setup_config(setup.get("config"))
+    except ValueError as exc:
+        raise InvalidContainerModelError(str(exc)) from exc
 
 
 def _fetch_secret_manager(path: str) -> str:
@@ -1078,33 +1129,28 @@ class CodexCliGenerator(AgentCliGenerator):
         else:
             command = [cli]
 
-        # `codex exec` runs a single non-interactive turn; `codex exec resume`
-        # continues a prior session by id.
-        if cli_cmd.resume and cli_cmd.session_id:
-            command.extend(["exec", "resume", cli_cmd.session_id])
-        else:
-            command.append("exec")
+        # Sandbox and profile flags belong to `exec`, not its `resume`
+        # subcommand. Keep the prompt after the option delimiter in both modes.
+        command.extend(["exec", self.json_flag, "--skip-git-repo-check"])
 
-        command.append(self.json_flag)
-
-        command.append("--skip-git-repo-check")
-
-        # Disable approvals + sandbox so MCP/tool calls run unattended. The
-        # caller controls the strength via sandbox_mode/approval_mode in the
-        # model config; the default is full bypass (matches Gemini's --yolo
-        # and Claude Code's --dangerously-skip-permissions).
         if self.sandbox_mode == "danger-full-access":
             command.append("--dangerously-bypass-approvals-and-sandbox")
         else:
             command.extend(["--sandbox", self.sandbox_mode])
             if self.approval_mode:
-                command.extend(["--ask-for-approval", self.approval_mode])
+                # Non-interactive exec accepts the config override, not the
+                # interactive CLI's --ask-for-approval flag.
+                policy = json.dumps(self.approval_mode)
+                command.extend(["-c", f"approval_policy={policy}"])
 
         if self.model:
             command.extend(["-m", self.model])
 
         if self.profile:
             command.extend(["--profile", self.profile])
+
+        if cli_cmd.resume and cli_cmd.session_id:
+            command.extend(["resume", cli_cmd.session_id])
 
         # `--` ends the options. Without it, the CLI reads a prompt that
         # starts with `-` as an option.
@@ -1268,8 +1314,16 @@ class CodexCliGenerator(AgentCliGenerator):
                     )
                     status_str = "error" if is_error else "success"
                     if item_id and item_id in tool_calls_dict:
-                        tool_calls_dict[item_id]["status"] = status_str
-                        tool_calls_dict[item_id]["response"] = payload.get("result", "")
+                        call = tool_calls_dict[item_id]
+                        call["status"] = status_str
+                        call["response"] = payload.get("result", "")
+                        # Keep an actionable reason without logging arbitrary
+                        # error text from the MCP server.
+                        error = payload.get("error")
+                        if isinstance(error, dict):
+                            error = error.get("message")
+                        if isinstance(error, str) and "mcp tool call requires approval" in error.lower():
+                            call["error_code"] = "approval_required"
 
             elif kind == "command_execution":
                 cmd_str = payload.get("command", "")

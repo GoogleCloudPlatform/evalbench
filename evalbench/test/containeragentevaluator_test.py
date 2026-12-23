@@ -30,7 +30,7 @@ from container.pool_router import (
     reset_shared_slots,
     shared_slots,
 )
-from container.spec import MAX_SHIPPED_RESOURCE_BYTES
+from container.spec import EvalCaseSpec, MAX_SHIPPED_RESOURCE_BYTES
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.containeragentevaluator import (
     ContainerAgentEvaluator,
@@ -211,13 +211,147 @@ class _EvaluatorTestBase(unittest.TestCase):
 class TestGeneratorValidation(_EvaluatorTestBase):
 
     def test_rejects_unsupported_generator(self):
-        path = os.path.join(self.tmp, "codex.yaml")
-        with open(path, "w") as f:
-            yaml.safe_dump({"generator": "codex_cli"}, f)
-        with self.assertRaisesRegex(ValueError, "codex_cli"):
-            ContainerAgentEvaluator(
-                {"model_config": path}, self.containerization, FakeBackend(
-                    self.containerization))
+        with open(self.model_path, "w") as f:
+            yaml.safe_dump({"generator": "agent_grpc_proxy"}, f)
+        with self.assertRaisesRegex(ValueError, "agent_grpc_proxy"):
+            self._evaluator()
+
+    def _write_codex_model(self, **settings):
+        model = {
+            "generator": "codex_cli",
+            "codex_cli_version": "@openai/codex@0.174.0",
+            "openai_api_key_secret": "projects/sample/secrets/codex/versions/3",
+            **settings,
+        }
+        with open(self.model_path, "w") as f:
+            yaml.safe_dump(model, f)
+
+    def test_codex_requires_a_versioned_secret_without_inline_keys(self):
+        mcp = {"mcp_servers": {"test": {"env": {"OPENAI_API_KEY": "inline"}}}}
+        for settings in (
+            {"openai_api_key_secret": None},
+            {"openai_api_key_secret": "not-a-reference"},
+            {"openai_api_key_secret": "secret_manager://projects/sample/secrets/codex/versions/01"},
+            {"openai_api_key_secret": "projects/sample/secrets/codex/versions/1\n"},
+            {"openai_api_key_secret": "projects/sample/secrets/codex/versions/latest"},
+            {"env": {"OPENAI_API_KEY": "inline"}},
+            {"env": {"CODEX_API_KEY": "inline"}},
+            {"setup": mcp},
+            {"setup": {"config": mcp}},
+        ):
+            with self.subTest(settings=settings):
+                self._write_codex_model(**settings)
+                with self.assertRaisesRegex(ValueError, "openai_api_key_secret") as error:
+                    self._evaluator()
+                self.assertNotIn("inline", str(error.exception))
+
+    def test_codex_dispatches_only_the_secret_reference(self):
+        secret = "secret_manager://projects/sample/secrets/codex/versions/3"
+        self._write_codex_model(openai_api_key_secret=secret)
+        with unittest.mock.patch("generators.models.codex_cli._fetch_secret_manager") as fetch:
+            evaluator, backend = self._evaluator()
+            evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+            fetch.assert_not_called()
+        (spec, _, _), = backend.submissions
+        self.assertIn(secret, "".join(spec.model_files.values()))
+
+    def test_codex_rechecks_the_model_before_dispatch(self):
+        self._write_codex_model()
+        evaluator, backend = self._evaluator()
+        self._write_codex_model(env={"OPENAI_API_KEY": "inline"})
+        with self.assertRaisesRegex(ValueError, "openai_api_key_secret"):
+            evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        self.assertEqual(backend.submissions, [])
+
+    def test_packaging_rejects_switch_to_codex_after_validation(self):
+        evaluator, backend = self._evaluator()
+        self._write_codex_model()
+        with self.assertRaisesRegex(ValueError, "changed during packaging"):
+            evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        self.assertEqual(backend.submissions, [])
+
+    def test_codex_checks_the_simulated_user_model_too(self):
+        self._write_codex_model()
+        user_path = os.path.join(self.tmp, "user.yaml")
+        config = {**self.config, "simulated_user_model_config": user_path}
+        for user in ({"generator": "noop", "env": {"OPENAI_API_KEY": "inline"}},
+                     {"generator": "codex_cli"}):
+            with self.subTest(user=user):
+                with open(user_path, "w") as f:
+                    yaml.safe_dump(user, f)
+                evaluator, backend = self._evaluator(config=config)
+                with self.assertRaisesRegex(ValueError, "API keys|Codex home"):
+                    evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+                self.assertEqual(backend.submissions, [])
+
+    def test_codex_cannot_also_be_the_simulated_user(self):
+        self._write_codex_model()
+        self.config["simulated_user_model_config"] = self.model_path
+        evaluator, _ = self._evaluator()
+        with self.assertRaisesRegex(ValueError, "Codex home"):
+            evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+
+    def test_local_codex_model_keeps_env_tags_for_the_worker(self):
+        self._write_codex_model()
+        with open(self.model_path, "a") as f:
+            f.write("model: !ENV ${CODEX_TEST_MODEL}\n")
+        with unittest.mock.patch.dict(os.environ, CODEX_TEST_MODEL="sample-model"):
+            evaluator, backend = self._evaluator()
+            evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        (spec, _, _), = backend.submissions
+        model, = spec.model_files.values()
+        self.assertIn("!ENV ${CODEX_TEST_MODEL}", model)
+        self.assertNotIn("sample-model", model)
+
+    def test_codex_rejects_scenario_key_and_home_overrides(self):
+        self._write_codex_model()
+        evaluator, backend = self._evaluator()
+        for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "HOME", "CODEX_HOME"):
+            with self.subTest(key=key):
+                scenario = {"id": "a", "starting_prompt": "hi", "env": {key: "override"}}
+                with self.assertRaisesRegex(ValueError, "cannot override"):
+                    evaluator._build_specs([scenario], "job-1", _now())
+        self.assertEqual(backend.submissions, [])
+
+    def test_codex_rejects_malformed_run_env(self):
+        self._write_codex_model()
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            self._evaluator(config={**self.config, "env": [{"key": "value"}]})
+
+    def test_codex_rejects_model_and_scenario_proxy_overrides(self):
+        from util.secretauth import SecretNotPermittedError
+
+        env = {"HTTPS_PROXY": "https://proxy.example"}
+        self._write_codex_model(env=env)
+        with self.assertRaises(SecretNotPermittedError):
+            self._evaluator()
+        self._write_codex_model()
+        evaluator, backend = self._evaluator()
+        with self.assertRaises(SecretNotPermittedError):
+            evaluator._build_specs([{"id": "a", "env": env}], "job-1", _now())
+        self.assertEqual(backend.submissions, [])
+
+    def test_codex_rejects_job_key_overrides(self):
+        self._write_codex_model()
+        self.containerization.inherit_env = ["OPENAI_API_KEY"]
+        with self.assertRaisesRegex(ValueError, "Job environment"):
+            self._evaluator()
+        self.containerization.inherit_env = []
+        self.containerization.env = {"CODEX_API_KEY": "inline"}
+        with self.assertRaisesRegex(ValueError, "Job environment"):
+            self._evaluator()
+
+    def test_codex_env_files_cannot_replace_auth(self):
+        self._write_codex_model()
+        evaluator, _ = self._evaluator()
+        env_dir = os.path.join(self.tmp, "env_files", ".codex")
+        os.makedirs(env_dir)
+        with open(os.path.join(env_dir, "auth.json"), "w") as f:
+            f.write("{}")
+        scenario = {"id": "a", "env_files": ["./.codex/auth.json"]}
+        with unittest.mock.patch.object(evaluator, "_session_dir", return_value=self.tmp):
+            with self.assertRaisesRegex(ValueError, "cannot replace"):
+                evaluator._build_specs([scenario], "job-1", _now())
 
     def test_rejects_generator_class(self):
         # get_generator uses `generator_class` and ignores `generator`.
@@ -1597,9 +1731,8 @@ class TestSessionConfinement(_EvaluatorTestBase):
             evaluator, _ = self._evaluator()
             self.assertIsNone(evaluator._confined_session_dir())
             self.assertEqual(evaluator._session_dir(), venv_dir)
-            with unittest.mock.patch(
-                "evaluator.containeragentevaluator.EvalCaseSpec.build",
-                return_value=unittest.mock.sentinel.spec,
+            with unittest.mock.patch.object(
+                EvalCaseSpec, "build", wraps=EvalCaseSpec.build
             ) as build_mock:
                 evaluator._build_specs(
                     [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()
@@ -1671,9 +1804,8 @@ class TestSessionConfinement(_EvaluatorTestBase):
             }
             evaluator, _ = self._evaluator(config=good_cfg)
             self.assertEqual(evaluator._session_dir(), self.owner_dir)
-            with unittest.mock.patch(
-                "evaluator.containeragentevaluator.EvalCaseSpec.build",
-                return_value=unittest.mock.sentinel.spec,
+            with unittest.mock.patch.object(
+                EvalCaseSpec, "build", wraps=EvalCaseSpec.build
             ) as build_mock:
                 evaluator._build_specs(
                     [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()

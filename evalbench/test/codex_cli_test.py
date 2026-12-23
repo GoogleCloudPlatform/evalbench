@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from unittest.mock import MagicMock, patch
@@ -85,6 +86,33 @@ def test_register_codex_plugin_uses_merged_env(mock_run, monkeypatch):
     assert passed_env.get("PARENT_VAR") == "parent_value"
     assert passed_env.get("GENERATOR_VAR") == "gen_value"
     assert passed_env.get("HOME") == generator.fake_home
+
+
+def test_mcp_approval_failure_omits_raw_error_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    generator = CodexCliGenerator({"model": "test-model"})
+    event = {
+        "type": "item.completed",
+        "item": {
+            "id": "item_1", "type": "mcp_tool_call", "status": "failed",
+            "server": "cloud-sql", "tool": "list_instances",
+            "error": {"message": (
+                "MCP tool call requires approval, but approval policy is never. "
+                "Private detail."
+            )},
+        },
+    }
+    parsed = generator._parse_stream_json(json.dumps(event))
+    result = json.loads(parsed)
+    call, = result["tool_calls"]
+    assert call["tool_name"] == "cloud-sql__list_instances"
+    assert call["status"] == "error"
+    assert call["error_code"] == "approval_required"
+    assert result["stats"]["tools"]["totalSuccess"] == 0
+    assert result["stats"]["tools"]["totalFail"] == 1
+    assert "Private detail" not in parsed
 
 
 def test_streaming_timeout_keeps_stderr_diagnostics():

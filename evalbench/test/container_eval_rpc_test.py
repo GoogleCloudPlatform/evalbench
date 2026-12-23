@@ -129,13 +129,13 @@ class Cluster(ContainerBackend):
         self.closed = True
 
 
-async def _requests(scenario_ids):
+async def _requests(scenario_ids, **scenario_fields):
     """The request stream of an Eval RPC that carries these scenarios."""
     from evalproto import eval_request_pb2
 
     payload = {
         "scenarios": [
-            {"id": sid, "starting_prompt": f"do {sid}"}
+            {"id": sid, "starting_prompt": f"do {sid}", **scenario_fields}
             for sid in scenario_ids
         ]
     }
@@ -307,10 +307,75 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
     async def test_agy_cli_dispatches_each_trial_to_a_separate_job(self):
         await self._check_trial_dispatch("agy_cli", "agent")
 
-    async def _check_trial_dispatch(self, generator, orchestrator):
+    async def test_codex_cli_dispatches_each_trial_to_a_separate_job(self):
+        from util import secretauth
+
+        secret = "projects/sample/secrets/codex/versions/1"
+        secretauth.restrict_secret_access()
+        with unittest.mock.patch.dict(os.environ, {
+            "EVALBENCH_SECRET_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_MODEL_SECRETS": secret,
+        }):
+            await self._check_trial_dispatch(
+                "codex_cli", "agent", codex_cli_version="@openai/codex@0.174.0",
+                openai_api_key_secret=secret,
+            )
+
+    async def test_invalid_codex_config_runs_teardown_without_dispatch(self):
+        await self._check_codex_rejection(
+            {}, grpc.StatusCode.INVALID_ARGUMENT, "openai_api_key_secret")
+
+    async def test_unlisted_codex_secret_stops_before_dispatch(self):
+        from util import secretauth
+
+        secretauth.restrict_secret_access()
+        with unittest.mock.patch.dict(os.environ, {
+            "EVALBENCH_SECRET_CHECK": "enforce",
+            "EVALBENCH_ALLOWED_MODEL_SECRETS": "projects/sample/secrets/codex/versions/2",
+        }):
+            await self._check_codex_rejection(
+                {"openai_api_key_secret": "secret_manager://projects/sample/secrets/codex/versions/1"},
+                grpc.StatusCode.PERMISSION_DENIED, "not permitted")
+
+    async def test_disallowed_codex_setup_stops_before_dispatch(self):
+        await self._check_codex_rejection(
+            {"openai_api_key_secret": "projects/sample/secrets/codex/versions/1",
+             "setup": {"config": {"mcp_servers": {}}}},
+            grpc.StatusCode.PERMISSION_DENIED, "not permitted")
+
+    async def test_malformed_codex_scenario_env_runs_teardown(self):
+        await self._check_codex_rejection(
+            {"openai_api_key_secret": "projects/sample/secrets/codex/versions/1"},
+            grpc.StatusCode.INVALID_ARGUMENT, "mapping", env=True)
+
+    async def _check_codex_rejection(self, settings, code, message, **scenario_fields):
+        cluster = self._cluster()
+        setup = os.path.join(self.tmp, "setup-ran")
+        teardown = os.path.join(self.tmp, "teardown-ran")
+        config = {
+            **self.config,
+            "set_up_script": self._write_session_script(self.session_id, "setup.sh", setup),
+            "tear_down_script": self._write_session_script(self.session_id, "teardown.sh", teardown),
+        }
+        model = self._model_resource(
+            content=yaml.safe_dump({"generator": "codex_cli", **settings}).encode())
+        await self._configure(config, resources=[model])
+        with (
+            unittest.mock.patch("generators.models.codex_cli._fetch_secret_manager") as fetch,
+            self.assertRaises(grpc.aio.AioRpcError) as raised,
+        ):
+            await self.stub.Eval(_requests(["a"], **scenario_fields), metadata=self.metadata)
+        fetch.assert_not_called()
+        self.assertEqual(raised.exception.code(), code)
+        self.assertIn(message, raised.exception.details())
+        self.assertTrue(os.path.exists(setup))
+        self.assertTrue(os.path.exists(teardown))
+        self.assertEqual(cluster.submitted, [])
+
+    async def _check_trial_dispatch(self, generator, orchestrator, **settings):
         cluster = self._cluster()
         model = self._model_resource(
-            content=yaml.safe_dump({"generator": generator}).encode("utf-8"),
+            content=yaml.safe_dump({"generator": generator, **settings}).encode("utf-8"),
             address="agent.yaml",
         )
         config = {

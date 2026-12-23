@@ -19,6 +19,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -295,6 +296,117 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
             args = f.read().splitlines()
         self.assertEqual(args[args.index("--add-dir") + 1], home)
         self.assertEqual(args[args.index("--conversation") + 1], "case-chat")
+
+    def test_codex_resolves_the_key_and_resumes_in_the_case_sandbox(self):
+        from container import case_runner
+
+        version = "@openai/codex@0.174.0"
+        secret = "projects/sample/secrets/codex/versions/1"
+        model = self._write_yaml("codex.yaml", {
+            "generator": "codex_cli",
+            "codex_cli_version": version,
+            "sandbox_mode": "read-only",
+            "openai_api_key_secret": secret,
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "List instances", "max_turns": 2},
+            config=dict(self.config, model_config=model),
+        )
+        npm = os.path.join(self.tmp, "npm")
+        with open(npm, "w") as f:
+            f.write(textwrap.dedent('''\
+                #!/bin/sh
+                set -eu
+                test "$PWD" = "$HOME"
+                test "$CODEX_HOME" = "$HOME/.codex"
+                test -f "$CODEX_HOME/auth.json"
+                test "$OPENAI_API_KEY" = worker-only-value
+                echo '{"type":"thread.started","thread_id":"case-thread"}'
+                if [ ! -f "$HOME/last_args" ]; then
+                    echo '{"type":"item.completed","item":{"id":"1","type":"mcp_tool_call","server":"cloud-sql","tool":"list_instances","status":"completed"}}'
+                fi
+                printf '%s\\n' "$@" > "$HOME/last_args"
+                echo '{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"Done"}}'
+                echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
+            '''))
+        os.chmod(npm, 0o700)
+        with (
+            contextlib.chdir(self.tmp),
+            mock.patch.dict(os.environ, {
+                "HOME": self.tmp,
+                "PATH": self.tmp,
+                "EVALBENCH_SECRET_CHECK": "enforce",
+                "EVALBENCH_ALLOWED_MODEL_SECRETS": secret,
+            }, clear=True),
+            mock.patch("generators.models.codex_cli._fetch_secret_manager",
+                       return_value="worker-only-value") as fetch,
+        ):
+            payload = case_runner.run_case(case_dir)
+        fetch.assert_called_once_with(secret)
+        self.assertIsNone(payload["error"])
+        self.assertNotIn("worker-only-value", json.dumps(payload))
+        self.assertEqual(payload["agent_version"], version)
+        row, = payload["agent_results"]
+        self.assertEqual(row["returncode"], 0, row["stderr"])
+        self.assertEqual(row["accumulated_tools"], ["cloud-sql__list_instances"])
+        self.assertIsNone(row["fake_home"])
+        home = os.path.join(self.tmp, ".venv", "fake_home_codex")
+        with open(os.path.join(home, "last_args")) as f:
+            args = f.read().splitlines()
+        self.assertEqual(args[:5], ["exec", "--yes", version, "--", "exec"])
+        self.assertIn("--json", args)
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertEqual(args[args.index("-c") + 1], 'approval_policy="never"')
+        self.assertEqual(args[-4:], ["resume", "case-thread", "--", ""])
+        auth_path = os.path.join(home, ".codex", "auth.json")
+        self.assertEqual(os.stat(auth_path).st_mode & 0o777, 0o600)
+
+    def test_codex_worker_rejects_unlisted_model_secret_before_lookup(self):
+        from container import case_runner
+        from util.secretauth import SecretNotPermittedError
+
+        model = self._write_yaml("codex.yaml", {
+            "generator": "codex_cli",
+            "openai_api_key_secret": "projects/sample/secrets/codex/versions/1",
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "List instances"},
+            config=dict(self.config, model_config=model),
+        )
+        with (
+            contextlib.chdir(self.tmp),
+            mock.patch.dict(os.environ, {
+                "HOME": self.tmp,
+                "EVALBENCH_SECRET_CHECK": "enforce",
+                "EVALBENCH_ALLOWED_MODEL_SECRETS": "projects/sample/secrets/codex/versions/2",
+            }, clear=True),
+            mock.patch("generators.models.codex_cli._fetch_secret_manager") as fetch,
+        ):
+            with self.assertRaises(SecretNotPermittedError):
+                case_runner.run_case(case_dir)
+            fetch.assert_not_called()
+
+    def test_codex_secret_failure_stops_before_the_first_turn(self):
+        from container import case_runner
+
+        model = self._write_yaml("codex.yaml", {
+            "generator": "codex_cli",
+            "openai_api_key_secret": "projects/sample/secrets/codex/versions/1",
+        })
+        case_dir = self._case_dir(
+            {"id": "chat", "starting_prompt": "List instances"},
+            config=dict(self.config, model_config=model),
+        )
+        with (
+            contextlib.chdir(self.tmp),
+            mock.patch.dict(os.environ, {"HOME": self.tmp}, clear=True),
+            mock.patch("generators.models.codex_cli._fetch_secret_manager",
+                       side_effect=RuntimeError("unavailable")),
+            mock.patch("generators.models.codex_cli.CodexCliGenerator.safe_generate") as run,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Secret Manager"):
+                case_runner.run_case(case_dir)
+            run.assert_not_called()
 
     def test_logs_go_to_stderr_so_the_payload_stays_clean(self):
         case_dir = self._case_dir({"id": "cuj_01", "starting_prompt": "hi"})
