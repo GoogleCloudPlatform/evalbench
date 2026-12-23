@@ -38,6 +38,7 @@ from util.config import get_script_timeout
 from util import callerauth
 from util import class_loader
 from util import netguard
+from util import secretauth
 from util import get_SessionManager
 from util.scriptrunner import (
     run_script,
@@ -1106,6 +1107,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         class_loader.restrict_custom_classes()
         netguard.restrict_mcp_tools()
         enable_server_session_confinement()
+        if caller_policy is not None or bool(
+            os.environ.get(secretauth.SECRET_CHECK_SETTING, "").strip()
+        ):
+            secretauth.SecretPolicy.from_env()
+            secretauth.restrict_secret_access()
         # Client-supplied configs must not target local HTTP ports on the
         # server unless the operator explicitly opted in at startup.
         gcp_data_engineering_agent.configure_server_local_model_env(
@@ -1428,17 +1434,36 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     "Streaming eval mode: evaluating items as they arrive..."
                 )
                 tasks = []
-                async for request in request_iterator:
-                    eval_input = evalinput.EvalInputRequest.init_from_proto(
-                        request
-                    )
-                    ctx = contextvars.copy_context()
+                try:
+                    async for request in request_iterator:
+                        eval_input = evalinput.EvalInputRequest.init_from_proto(
+                            request
+                        )
+                        ctx = contextvars.copy_context()
 
-                    task = executor.run(
-                        ctx.run, evaluator.evaluate_item, eval_input
-                    )
-                    tasks.append(task)
-                await asyncio.gather(*tasks)
+                        task = executor.run(
+                            ctx.run, evaluator.evaluate_item, eval_input
+                        )
+                        tasks.append(task)
+                except asyncio.CancelledError:
+                    # The caller left while we were still reading requests.
+                    rpc_cancelled.set()
+                    raise
+                finally:
+                    # Cancelling an executor future does not stop its thread.
+                    # Signal the workers, then wait before closing their DBs.
+                    workers = asyncio.gather(*tasks, return_exceptions=True)
+                    try:
+                        results = await asyncio.shield(workers)
+                    except asyncio.CancelledError:
+                        rpc_cancelled.set()
+                        await workers
+                        raise
+                    finally:
+                        await executor.run(evaluator.cleanup)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
             else:
                 dataset = await get_dataset_from_request(request_iterator)
                 evaluator = get_orchestrator(
@@ -1537,6 +1562,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         except class_loader.CustomClassNotPermittedError as e:
             logging.warning(f"Eval rejected a custom class: {e}")
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return eval_response_pb2.EvalResponse(session_id=session_id)
+
+        except secretauth.SecretNotPermittedError as e:
+            if set_up_ran:
+                await _run_tear_down_script_off_loop(
+                    config, session_dir, script_timeout, executor=executor)
+            logging.warning(f"Eval rejected a secret request: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
@@ -1801,6 +1835,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except secretauth.SecretNotPermittedError as e:
+            logging.warning("Interact rejected a secret request: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         finally:
             confined_session_dir_var.reset(token)
         executor = get_eval_executor()
@@ -1879,6 +1918,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         )
                         read_task.cancel()
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except secretauth.SecretNotPermittedError as e:
+                        logging.warning(
+                            "Interact rejected a secret request: %s", e
+                        )
+                        read_task.cancel()
+                        try:
+                            await read_task
+                        except asyncio.CancelledError:
+                            logging.debug("Read task cancelled as expected.")
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
                     except Exception as e:
@@ -2127,6 +2178,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except secretauth.SecretNotPermittedError as e:
+            logging.warning("AgentInteract rejected a secret request: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         finally:
             confined_session_dir_var.reset(token)
         executor = get_eval_executor()
@@ -2232,6 +2288,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             e,
                         )
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except secretauth.SecretNotPermittedError as e:
+                        logging.warning(
+                            "AgentInteract rejected a secret request: %s", e
+                        )
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
                     except ReportingConfigError as e:
