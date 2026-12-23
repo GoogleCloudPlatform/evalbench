@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import math
 import os
+import stat
 from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
@@ -66,8 +67,14 @@ from container.spec import (
     MAX_SHIPPED_RESOURCE_BYTES,
     MODEL_CONFIG_KEYS,
     SESSION_ROOTS,
+    partition_scorers,
 )
-from dataset.dataset import load_dataset_from_json, server_env_names
+from scorers.score import configured_host_scorers
+from dataset.dataset import (
+    MAX_DATASET_FILE_BYTES,
+    load_dataset_from_json,
+    server_env_names,
+)
 
 # protoc generates flat imports in eval_service_pb2_grpc (e.g. import
 # eval_agent_pb2). Ensure evalproto is in sys.path so stubs resolve cleanly.
@@ -425,16 +432,112 @@ def _referenced_yaml_paths(config) -> set[str]:
     return paths
 
 
-def _load_client_dataset(dataset_config_json, config) -> dict:
-    """Loads the dataset of a session. The dataset comes from the client.
+class _InvalidDatasetError(ValueError):
+    """Raised when a client dataset path or file fails validation or reading."""
 
-    A ${VAR} placeholder in it can read only the variables from
-    server_env_names(). This does not depend on the command that starts the
-    server.
+
+def _validate_dataset_file_path(session_dir: str, path: object) -> str:
+    """Validates a dataset file path stays inside `session_dir`."""
+    resolved = safe_session_path(session_dir, path)
+    try:
+        st = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"Dataset path failed confinement check: {path!r}"
+        ) from e
+    if st.st_nlink > 1:
+        raise SessionPathConfinementError(
+            f"Dataset path must not be a hard link: {path!r}"
+        )
+    return resolved
+
+
+def _validate_dataset_paths(config: dict, session_dir: str) -> None:
+    """Validates dataset paths in `config` stay confined to `session_dir`."""
+    has_dataset = False
+    if "dataset_config" in config:
+        dataset_config = config["dataset_config"]
+        if dataset_config is None or dataset_config == "":
+            pass
+        elif isinstance(dataset_config, str):
+            _validate_dataset_file_path(session_dir, dataset_config)
+            has_dataset = True
+        elif isinstance(dataset_config, dict):
+            if "prompts_file" not in dataset_config:
+                raise ValueError(
+                    "dataset_config mapping must specify 'prompts_file'."
+                )
+            _validate_dataset_file_path(
+                session_dir, dataset_config["prompts_file"]
+            )
+            has_dataset = True
+        else:
+            raise ValueError(
+                "dataset_config must be a path string or mapping, got "
+                f"{type(dataset_config).__name__}"
+            )
+
+    dataset_format = config.get("dataset_format")
+    if "dataset_directory" in config:
+        dataset_dir = config["dataset_directory"]
+        if dataset_dir is None or dataset_dir == "":
+            if dataset_format == "bird-interact-format" and has_dataset:
+                raise ValueError(
+                    "bird-interact-format requires dataset_directory "
+                    "inside the session directory."
+                )
+        else:
+            resolved_dir = safe_session_path(
+                session_dir, dataset_dir, allow_directory=True
+            )
+            try:
+                dir_st = os.lstat(resolved_dir)
+            except FileNotFoundError:
+                dir_st = None
+            except OSError as e:
+                raise SessionPathConfinementError(
+                    f"dataset_directory failed confinement check: {dataset_dir!r}"
+                ) from e
+            if dir_st is not None and not stat.S_ISDIR(dir_st.st_mode):
+                raise SessionPathConfinementError(
+                    f"dataset_directory must be a directory: {dataset_dir!r}"
+                )
+    elif dataset_format == "bird-interact-format" and has_dataset:
+        raise ValueError(
+            "bird-interact-format requires dataset_directory "
+            "inside the session directory."
+        )
+
+
+def _load_client_dataset(
+    dataset_config_json,
+    config,
+    *,
+    session_dir: str,
+) -> dict:
+    """Loads the dataset of a session confined to `session_dir`.
+
+    The dataset comes from the client. File paths must stay inside
+    `session_dir` (read with dir_fd and O_NOFOLLOW), and a ${VAR} placeholder
+    can read only the variables from server_env_names(). This does not depend
+    on sys.argv[0].
     """
-    return load_dataset_from_json(
-        dataset_config_json, config, allowed_env_names=server_env_names()
-    )
+    if not isinstance(config, dict):
+        raise _InvalidDatasetError(
+            f"Run config must be a mapping, got {type(config).__name__}"
+        )
+    try:
+        return load_dataset_from_json(
+            dataset_config_json,
+            config,
+            allowed_env_names=server_env_names(),
+            session_dir=session_dir,
+            max_bytes=MAX_DATASET_FILE_BYTES,
+        )
+    except (ValueError, OSError) as e:
+        raise _InvalidDatasetError(str(e)) from e
 
 
 _SCRIPT_CONFIG_KEYS = ("set_up_script", "tear_down_script")
@@ -442,6 +545,115 @@ _SCRIPT_CONFIG_KEYS = ("set_up_script", "tear_down_script")
 
 class _ScriptCallerNotPermittedError(PermissionError):
     """Raised when a caller is not permitted to run setup/teardown scripts."""
+
+
+class _HostScorerNotPermittedError(PermissionError):
+    """Raised when a caller is not permitted to run host-executed scorers."""
+
+
+class _ServerConfigError(Exception):
+    """Raised when server-side configuration is invalid for an RPC."""
+
+
+def _uses_containerized_eval(
+    config,
+    *,
+    streaming_eval: bool = False,
+    caller_policy: Optional[callerauth.CallerPolicy] = None,
+) -> bool:
+    """Returns True when a batch Eval run dispatches cases to worker pods."""
+    if (
+        streaming_eval
+        or not isinstance(config, dict)
+        or config.get("orchestrator") not in ("geminicli", "agent")
+        or not containerization_requested(config)
+    ):
+        return False
+    try:
+        return is_containerization_allowed()
+    except ValueError as e:
+        if caller_policy is not None:
+            pod_scorers, _ = partition_scorers(config.get("scorers"))
+            if configured_host_scorers({"scorers": pod_scorers}):
+                logging.error(
+                    "EvalConfig: invalid %s configuration: %s",
+                    CONTAINERIZATION_ENABLED_ENV,
+                    e,
+                )
+                raise _ServerConfigError(str(e)) from e
+        return False
+
+
+def _check_host_scorers(
+    rpc_name: str,
+    config,
+    caller_policy: Optional[callerauth.CallerPolicy],
+    caller: Optional[str],
+    *,
+    containerized: bool = False,
+) -> None:
+    """Checks that `caller` may run host-executed scorers requested by `config`."""
+    if caller_policy is None or not isinstance(config, dict):
+        return
+    if containerized:
+        _, server_scorers = partition_scorers(config.get("scorers"))
+        host_scorers = configured_host_scorers({"scorers": server_scorers})
+    else:
+        host_scorers = configured_host_scorers(config)
+    if not host_scorers:
+        return
+
+    if all(
+        caller_policy.permits_host_scorer(caller, s) for s in host_scorers
+    ):
+        return
+
+    disallowed_scorers = [
+        s for s in host_scorers
+        if s not in caller_policy.allowed_host_scorers
+    ]
+    caller_ok = (
+        caller_policy.permits(caller)
+        and caller in caller_policy.host_scorer_allowed_callers
+    )
+
+    reasons = []
+    if disallowed_scorers:
+        reasons.append(
+            f"scorer(s) {', '.join(disallowed_scorers)} not in "
+            f"{callerauth.ALLOWED_HOST_SCORERS_SETTING}"
+        )
+    if not caller_ok:
+        missing_setting = (
+            callerauth.ALLOWED_CALLERS_SETTING
+            if caller is not None
+            and caller in caller_policy.host_scorer_allowed_callers
+            else callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING
+        )
+        reasons.append(f"caller {caller!r} not in {missing_setting}")
+    reason_text = " and ".join(reasons)
+    denied_scorers = disallowed_scorers if caller_ok else host_scorers
+    requested = ", ".join(denied_scorers)
+
+    if caller_policy.enforce:
+        logging.warning(
+            "Rejecting %s: host-executed scorer(s) %s denied (%s).",
+            rpc_name,
+            requested,
+            reason_text,
+        )
+        raise _HostScorerNotPermittedError(
+            "The server does not permit host-executed scorer(s) "
+            f"{requested} for this caller."
+        )
+    logging.warning(
+        "%s: host-executed scorer(s) %s denied (%s). %s=%s rejects this RPC.",
+        rpc_name,
+        requested,
+        reason_text,
+        callerauth.CALLER_CHECK_SETTING,
+        callerauth.ENFORCE,
+    )
 
 
 def _configured_scripts(config) -> list[tuple[str, object]]:
@@ -641,15 +853,40 @@ def _apply_eval_config(
     except (UnicodeDecodeError, yaml.YAMLError) as e:
         logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
+    if not isinstance(experiment_config, dict):
+        logging.warning(
+            "EvalConfig rejected non-mapping run config YAML: %s",
+            type(experiment_config).__name__,
+        )
+        raise _InvalidEvalConfigError(
+            "Run config YAML must be a mapping, got "
+            f"{type(experiment_config).__name__}"
+        )
     try:
         # A run config that is sent here may only set run settings.
         reject_server_owned_settings(experiment_config)
-        if isinstance(experiment_config, dict):
-            get_script_timeout(experiment_config)
+        get_script_timeout(experiment_config)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
     _check_script_caller("EvalConfig", experiment_config, caller_policy, caller)
+    existing_session = SESSIONMANAGER.get_session(session_id)
+    streaming_eval = (
+        bool(existing_session.get("streaming_eval", False))
+        if existing_session
+        else False
+    )
+    _check_host_scorers(
+        "EvalConfig",
+        experiment_config,
+        caller_policy,
+        caller,
+        containerized=_uses_containerized_eval(
+            experiment_config,
+            streaming_eval=streaming_eval,
+            caller_policy=caller_policy,
+        ),
+    )
     try:
         session_dir = _resolve_rpc_session_dir(session_id)
     except ValueError as e:
@@ -685,6 +922,11 @@ def _apply_eval_config(
         _validate_script_paths(experiment_config, session_dir)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected script path: {e}")
+        raise _InvalidEvalConfigError(str(e)) from e
+    try:
+        _validate_dataset_paths(experiment_config, session_dir)
+    except ValueError as e:
+        logging.warning(f"EvalConfig rejected dataset path: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
 
     # Confine top-level model configs for containerized runs before
@@ -996,8 +1238,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 self.caller_policy,
                 caller,
             )
-        except _ScriptCallerNotPermittedError as e:
+        except (_ScriptCallerNotPermittedError, _HostScorerNotPermittedError) as e:
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(e))
+        except _ServerConfigError as e:
+            await context.abort(grpc.StatusCode.INTERNAL, str(e))
         except _InvalidEvalConfigError as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         finally:
@@ -1011,7 +1255,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> AsyncGenerator[eval_request_pb2.EvalInputRequest, None]:
         session_id = rpc_id_var.get()
         session = SESSIONMANAGER.get_session(session_id)
-        if session is None or session.get("tombstone") or "config" not in session:
+        if (
+            session is None
+            or session.get("tombstone")
+            or session.get("config") is None
+        ):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION, "Session not configured"
             )
@@ -1020,8 +1268,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # dataset_config is optional: some orchestrators drive their work from
         # the run config itself, in which case load_dataset_from_json returns {}.
         dataset_config_json = experiment_config.get("dataset_config")
-        dataset = _load_client_dataset(
-            dataset_config_json, experiment_config)
+        try:
+            session_dir = _resolve_rpc_session_dir(session_id)
+            dataset = _load_client_dataset(
+                dataset_config_json,
+                experiment_config,
+                session_dir=session_dir,
+            )
+        except (_InvalidDatasetError, ValueError) as e:
+            logging.warning("ListEvalInputs rejected dataset: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
         for _, eval_inputs in dataset.items():
             for eval_input in eval_inputs:
                 eval_input_request = eval_input.to_proto()
@@ -1089,14 +1347,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else None
             )
             _check_script_caller("Eval", config, self.caller_policy, caller)
-            try:
-                resolved_scripts = _validate_script_paths(config, session_dir)
-            except ValueError as e:
-                logging.warning(f"Eval rejected script path: {e}")
-                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-                context.set_details(str(e))
-                return eval_response_pb2.EvalResponse(session_id=session_id)
-
             streaming_eval = session.get(
                 "streaming_eval", False) if session else False
             wants_container = (
@@ -1120,6 +1370,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
             else:
                 containerized = False
+            _check_host_scorers(
+                "Eval",
+                config,
+                self.caller_policy,
+                caller,
+                containerized=containerized,
+            )
+            try:
+                resolved_scripts = _validate_script_paths(config, session_dir)
+            except ValueError as e:
+                logging.warning(f"Eval rejected script path: {e}")
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details(str(e))
+                return eval_response_pb2.EvalResponse(session_id=session_id)
             if containerized:
                 try:
                     max_slot_wait_from_env()
@@ -1225,8 +1489,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             # results but no scores, so the summary does not show it. The
             # results of the other cases are stored, and the run still counts
             # as failed, as it does on the command line.
+            #
+            # An orchestrator can ask for the same for its own runs with
+            # `fails_rpc_when_incomplete`: MCP readability stores the endpoints
+            # that it could check and fails the run for those it could not.
+            # The comparison is by identity, so that a mock orchestrator in a
+            # test does not read as one that asked.
             incomplete_reason = getattr(evaluator, "incomplete_reason", None)
-            if containerized and incomplete_reason:
+            fails_when_incomplete = containerized or getattr(
+                evaluator, "fails_rpc_when_incomplete", False) is True
+            if fails_when_incomplete and incomplete_reason:
                 logging.error(
                     f"Eval: job {job_id} is incomplete. {incomplete_reason}")
                 context.set_code(grpc.StatusCode.INTERNAL)
@@ -1252,7 +1524,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 f"before it finished.")
             raise
 
-        except _ScriptCallerNotPermittedError as e:
+        except (_ScriptCallerNotPermittedError, _HostScorerNotPermittedError) as e:
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
@@ -1437,6 +1709,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_details("Session not configured")
             return
 
+        caller = (
+            callerauth.alts_identity(context.auth_context())
+            if self.caller_policy is not None
+            else None
+        )
+        try:
+            _check_host_scorers("Interact", config, self.caller_policy, caller)
+        except _HostScorerNotPermittedError as e:
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
+
         is_bidirectional = session.get(
             "bidirectional_stream", False) if session else False
 
@@ -1473,7 +1757,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         # Load dataset and instantiate the Orchestrator. dataset_config is
         # optional (datasetless orchestrators drive from the run config).
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = _load_client_dataset(dataset_config_json, config)
+        try:
+            dataset_dict = _load_client_dataset(
+                dataset_config_json, config, session_dir=session_dir
+            )
+        except (_InvalidDatasetError, ValueError) as e:
+            logging.warning("Interact rejected dataset: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
 
         dataset = []
         for _, item_list in dataset_dict.items():
@@ -1738,6 +2030,20 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_details("Session not configured")
             return
 
+        caller = (
+            callerauth.alts_identity(context.auth_context())
+            if self.caller_policy is not None
+            else None
+        )
+        try:
+            _check_host_scorers(
+                "AgentInteract", config, self.caller_policy, caller
+            )
+        except _HostScorerNotPermittedError as e:
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
+
         is_bidirectional = (
             session.get("bidirectional_stream", False) if session else False
         )
@@ -1776,7 +2082,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
 
         # Load dataset and instantiate orchestrator
         dataset_config_json = config.get("dataset_config")
-        dataset_dict = _load_client_dataset(dataset_config_json, config)
+        try:
+            dataset_dict = _load_client_dataset(
+                dataset_config_json, config, session_dir=session_dir
+            )
+        except (_InvalidDatasetError, ValueError) as e:
+            logging.warning("AgentInteract rejected dataset: %s", e)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return
 
         dataset = []
         for _, item_list in dataset_dict.items():
