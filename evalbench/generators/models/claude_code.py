@@ -1,4 +1,4 @@
-from .agent_cli import AgentCliGenerator, write_owner_only_file
+from .agent_cli import AgentCliGenerator, AgentSetupError, write_owner_only_file
 from . import mcp_client
 from .tool_naming import canonicalize_claude_tool_name
 import subprocess
@@ -48,6 +48,26 @@ def _chown_tree(root: str, uid: int, gid: int) -> None:
                 continue  # The entry went away during the walk.
 
 
+def _check_work_dir(work_dir: str, non_root: dict) -> None:
+    """Checks access as Claude's user, including ACLs and parent directories."""
+    # Resolving the final "/." requires search permission on work_dir itself.
+    try:
+        result = subprocess.run(
+            ["/usr/bin/test", "-w", os.path.join(work_dir, ".")],
+            env={}, stdin=subprocess.DEVNULL, **non_root,
+        )
+    except OSError as e:
+        raise AgentSetupError(
+            f"Cannot check work_dir {work_dir!r} as '{CLAUDE_USER}': {e}"
+        ) from e
+    if result.returncode != 0:
+        raise AgentSetupError(
+            f"Claude Code runs as '{CLAUDE_USER}' and cannot write to work_dir "
+            f"{work_dir!r} outside the sandbox home. Choose a directory that "
+            f"'{CLAUDE_USER}' can enter and write to."
+        )
+
+
 class CLICommand:
     def __init__(self, cli, prompt, env=None, resume=False, session_id=None, allowedTools=None, cwd=None):
         self.cli = cli
@@ -84,7 +104,6 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         os.makedirs(self.claude_config_dir, exist_ok=True)
 
         # Stop now if EvalBench is root and has no account for Claude Code.
-        self._warned_work_dirs: set[str] = set()
         non_root = self._non_root_account()
 
         self.env = querygenerator_config.get("env") or {}
@@ -747,35 +766,14 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             return {}
         _chown_tree(self.fake_home, account.pw_uid, account.pw_gid)
         home = os.path.realpath(self.fake_home)
-        extra_groups = os.getgrouplist(account.pw_name, account.pw_gid)
-        user_groups = set(extra_groups) | {account.pw_gid}
-        try:
-            work_info = os.stat(work_dir)
-            if work_info.st_uid == account.pw_uid:
-                work_dir_writable = bool(work_info.st_mode & stat.S_IWUSR)
-            elif work_info.st_gid in user_groups:
-                work_dir_writable = bool(work_info.st_mode & stat.S_IWGRP)
-            else:
-                work_dir_writable = bool(work_info.st_mode & stat.S_IWOTH)
-        except OSError:
-            work_dir_writable = False
-        if (
-            os.path.commonpath([os.path.realpath(work_dir), home]) != home
-            and not work_dir_writable
-            and work_dir not in self._warned_work_dirs
-        ):
-            self._warned_work_dirs.add(work_dir)
-            logging.warning(
-                f"Claude Code runs as '{CLAUDE_USER}'. The work directory "
-                f"{work_dir} is outside the sandbox home, so it keeps its "
-                f"owner. Claude Code can write there only if '{CLAUDE_USER}' "
-                "has write permission."
-            )
-        return {
+        non_root = {
             "user": account.pw_uid,
             "group": account.pw_gid,
-            "extra_groups": extra_groups,
+            "extra_groups": os.getgrouplist(account.pw_name, account.pw_gid),
         }
+        if os.path.commonpath([os.path.realpath(work_dir), home]) != home:
+            _check_work_dir(work_dir, non_root)
+        return non_root
 
     def generate_internal(self, cli_cmd, timeout_seconds=None):
         if not isinstance(cli_cmd, CLICommand):

@@ -9,7 +9,8 @@ import pytest
 # Add parent directory to path so we can import generators
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from generators.models.claude_code import ClaudeCodeGenerator, _chown_tree
+from generators.models.agent_cli import AgentSetupError
+from generators.models.claude_code import ClaudeCodeGenerator, _check_work_dir, _chown_tree
 
 
 @patch('generators.models.claude_code.os.makedirs')
@@ -185,7 +186,6 @@ def test_streaming_timeout_keeps_stderr_diagnostics():
     dropping it here loses the CLI's own reason for hanging."""
     generator = object.__new__(ClaudeCodeGenerator)
     generator.fake_home = os.getcwd()
-    generator._warned_work_dirs = set()
 
     result, _ = ClaudeCodeGenerator._execute_cli_streaming(
         generator,
@@ -382,7 +382,6 @@ def test_local_run_copies_gcloud_credentials_into_the_sandbox(
 def _bare_generator(fake_home: str) -> ClaudeCodeGenerator:
     generator = object.__new__(ClaudeCodeGenerator)
     generator.fake_home = fake_home
-    generator._warned_work_dirs = set()
     return generator
 
 
@@ -449,64 +448,63 @@ def test_claude_code_runs_as_the_non_root_account_when_evalbench_is_root(tmp_pat
     mock_chown.assert_called_with(str(tmp_path), 1001, 1001)
 
 
-def test_work_dir_outside_the_sandbox_home_keeps_its_owner(tmp_path, caplog):
-    generator = _bare_generator(str(tmp_path / "home"))
-    work_dir = tmp_path / "dataset_work_dir"
-    os.makedirs(generator.fake_home)
+@pytest.mark.parametrize("execute", ["_execute_cli_command", "_execute_cli_streaming"])
+def test_inaccessible_work_dir_stops_before_claude(tmp_path, execute):
+    home = tmp_path / "home"
+    home.mkdir()
+    generator = _bare_generator(str(home))
+    work_dir = tmp_path / "external work dir"
     work_dir.mkdir()
-    work_dir.chmod(0o755)
+    link = home / "link"
+    link.symlink_to(work_dir)
 
-    root, getpwnam, groups = _as_root(
-        _account(uid=os.getuid() + 1, gid=os.getgid() + 1))
-    with root, getpwnam, groups, \
-            patch('generators.models.claude_code._chown_tree') as mock_chown:
-        generator._non_root_kwargs(str(work_dir))
-        generator._non_root_kwargs(str(work_dir))
+    root, getpwnam, groups = _as_root(_account(), extra_groups=[1001, 1002])
+    with (root, getpwnam, groups,
+          patch('generators.models.claude_code._chown_tree') as chown,
+          patch('generators.models.claude_code.subprocess') as proc):
+        proc.run.return_value.returncode = 1
+        with pytest.raises(AgentSetupError, match="claudeuser.*work_dir") as exc:
+            getattr(generator, execute)(["claude"], cwd=str(link))
 
-    assert [call.args[0] for call in mock_chown.call_args_list] == [generator.fake_home] * 2
-    assert caplog.text.count("keeps its owner") == 1
+    assert str(link) in str(exc.value)
+    chown.assert_called_once_with(str(home), 1001, 1001)
+    proc.run.assert_called_once_with(
+        ["/usr/bin/test", "-w", str(link) + "/."], env={}, stdin=proc.DEVNULL,
+        user=1001, group=1001, extra_groups=[1001, 1002])
+    proc.Popen.assert_not_called()
 
 
-def test_work_dir_already_owned_by_claudeuser_does_not_warn(tmp_path, caplog):
-    generator = _bare_generator(str(tmp_path / "home"))
-    work_dir = tmp_path / "container_work_dir"
-    os.makedirs(generator.fake_home)
+@pytest.mark.parametrize("mode", [0o700, 0o775, 0o1777])
+def test_access_check_leaves_writable_work_dir_unchanged(tmp_path, mode):
+    work_dir = tmp_path / "external work dir"
     work_dir.mkdir()
-
-    root, getpwnam, groups = _as_root(
-        _account(uid=os.getuid(), gid=os.getgid()))
-    with root, getpwnam, groups, \
-            patch('generators.models.claude_code._chown_tree') as mock_chown:
-        generator._non_root_kwargs(str(work_dir))
-
-    mock_chown.assert_called_once_with(
-        generator.fake_home, os.getuid(), os.getgid())
-    assert "keeps its owner" not in caplog.text
+    work_dir.chmod(mode)
+    before = work_dir.stat()
+    _check_work_dir(str(work_dir), {})
+    assert work_dir.stat() == before
+    assert not list(work_dir.iterdir())
 
 
-def test_work_dir_writable_by_group_or_world_does_not_warn(tmp_path, caplog):
-    generator = _bare_generator(str(tmp_path / "home"))
-    os.makedirs(generator.fake_home)
-    group_dir = tmp_path / "group_shared"
-    world_dir = tmp_path / "world_shared"
-    group_dir.mkdir()
-    world_dir.mkdir()
-    group_dir.chmod(0o775)
-    world_dir.chmod(0o1777)
+@pytest.mark.skipif(os.getuid() == 0, reason="Root can ignore directory permissions")
+@pytest.mark.parametrize("mode, parent_mode", [(0o500, 0o700), (0o600, 0o700), (0o700, 0o600)])
+def test_access_check_requires_write_and_search(tmp_path, mode, parent_mode):
+    parent = tmp_path / "parent"
+    work_dir = parent / "work"
+    work_dir.mkdir(parents=True)
+    work_dir.chmod(mode)
+    parent.chmod(parent_mode)
+    try:
+        with pytest.raises(AgentSetupError, match="cannot write"):
+            _check_work_dir(str(work_dir), {})
+    finally:
+        parent.chmod(0o700)
 
-    account = _account(uid=os.getuid() + 1, gid=os.getgid() + 1)
-    root, getpwnam, groups = _as_root(
-        account, extra_groups=[os.getgid() + 1, os.getgid()])
-    with root, getpwnam, groups, \
-            patch('generators.models.claude_code._chown_tree'):
-        generator._non_root_kwargs(str(group_dir))
 
-    root, getpwnam, groups = _as_root(account, extra_groups=[os.getgid() + 1])
-    with root, getpwnam, groups, \
-            patch('generators.models.claude_code._chown_tree'):
-        generator._non_root_kwargs(str(world_dir))
-
-    assert "keeps its owner" not in caplog.text
+def test_failed_work_dir_probe_is_a_setup_error(tmp_path):
+    with patch('generators.models.claude_code.subprocess') as proc:
+        proc.run.side_effect = FileNotFoundError("test not installed")
+        with pytest.raises(AgentSetupError, match="Cannot check work_dir"):
+            _check_work_dir(str(tmp_path), {})
 
 
 def test_root_evalbench_sets_cloudsdk_config_in_api_key_mode(tmp_path, monkeypatch):

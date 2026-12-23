@@ -460,7 +460,6 @@ class TestGeneratorsTimeout(unittest.TestCase):
         )
         gen = ClaudeCodeGenerator.__new__(ClaudeCodeGenerator)
         gen.fake_home = "/tmp/fake_home"
-        gen._warned_work_dirs = set()
 
         result = gen._execute_cli_command(["claude"], timeout_seconds=5.0)
         self.assertEqual(result.returncode, 124)
