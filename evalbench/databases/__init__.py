@@ -1,5 +1,6 @@
 import logging
 from util.class_loader import load_custom_class
+from util.secretauth import SecretNotPermittedError
 from .postgres import PGDB
 from .mysql import MySQLDB
 from .sqlserver import SQLServerDB
@@ -40,6 +41,10 @@ def get_database(db_config, db_name) -> DB:
     connector_class = db_config.get("connector_class")
 
     if connector_class:
+        if db_config.get("secret_manager_path"):
+            raise SecretNotPermittedError(
+                "secret_manager_path is not permitted when connector_class is set."
+            )
         if db_type and db_type != "custom":
             logging.warning(
                 f"Using custom connector class '{connector_class}' "

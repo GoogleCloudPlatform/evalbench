@@ -27,6 +27,7 @@ from generators.models.mcp_tools import (
 )
 import generators.prompts as prompts
 from util.class_loader import CustomClassNotPermittedError
+from util.secretauth import SecretNotPermittedError
 
 
 class OneShotOrchestrator(Orchestrator):
@@ -139,6 +140,7 @@ class OneShotOrchestrator(Orchestrator):
                             CustomClassNotPermittedError,
                             McpToolsNotPermittedError,
                             McpToolsInvalidConfigError,
+                            SecretNotPermittedError,
                         ):
                             raise
                         except Exception as e:
@@ -187,7 +189,7 @@ class OneShotOrchestrator(Orchestrator):
             # Setup the core connection just once (for all query types in
             # database)
             core_db = databases.get_database(db_config, actual_db_name)
-        except CustomClassNotPermittedError:
+        except (CustomClassNotPermittedError, SecretNotPermittedError):
             raise
         except Exception as e:
             skip_database(sub_datasets[dialect]
@@ -220,6 +222,8 @@ class OneShotOrchestrator(Orchestrator):
                         min(self.sqlexec_runners, sub_dataset_len),
                     )
                     record_successful_setup(progress_reporting)
+                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                    raise
                 except Exception as e:
                     logging.error(
                         f"Skipping {query_type} queries as DB {database} "
@@ -255,6 +259,7 @@ class OneShotOrchestrator(Orchestrator):
                     CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    SecretNotPermittedError,
                 ):
                     raise
                 except Exception as e:

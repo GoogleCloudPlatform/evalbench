@@ -1,6 +1,7 @@
 import generators.models as models
 import generators.prompts as prompts
 import threading
+from util.secretauth import SecretNotPermittedError
 
 
 class SimulatedUser:
@@ -28,6 +29,8 @@ class SimulatedUser:
             self.model_generator = models.get_generator(
                 global_models, model_config_path, None
             )
+        except SecretNotPermittedError:
+            raise
         except Exception as e:
             raise RuntimeError(
                 f"Failed to load simulated user model from {model_config_path}: {e}"
