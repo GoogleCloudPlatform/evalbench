@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from queue import Queue
+from queue import Empty, Queue
 from copy import deepcopy
 import os
 from databases import DB, get_database
@@ -30,6 +30,36 @@ def managed_core_db(core_db: DB):
                     first_error = exc
         if completed and first_error is not None:
             raise first_error
+
+
+def close_db_queue(db_queue: Optional[Queue[DB]], *, raise_on_error: bool = False) -> None:
+    """Closes each queued connector once, optionally raising the first failure."""
+    if db_queue is None:
+        return
+    # DQL and DML can enqueue the same connector more than once.
+    seen = set()
+    first_error = None
+    while True:
+        try:
+            db = db_queue.get(block=False)
+        except Empty:
+            break
+        except Exception as exc:
+            logging.warning("Failed to drain the database queue")
+            if first_error is None:
+                first_error = exc
+            break
+        if id(db) in seen:
+            continue
+        seen.add(id(db))
+        try:
+            db.close_connections()
+        except Exception as exc:
+            logging.warning("Failed to close a queued database connection")
+            if first_error is None:
+                first_error = exc
+    if raise_on_error and first_error is not None:
+        raise first_error
 
 
 def build_db_queue(

@@ -21,6 +21,10 @@ from evaluator.progress_reporter import (
     skip_dialect,
 )
 import generators.models as models
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 import generators.prompts as prompts
 from util.class_loader import CustomClassNotPermittedError
 from util.secretauth import SecretNotPermittedError
@@ -134,6 +138,8 @@ class OneShotOrchestrator(Orchestrator):
                             )
                         except (
                             CustomClassNotPermittedError,
+                            McpToolsNotPermittedError,
+                            McpToolsInvalidConfigError,
                             SecretNotPermittedError,
                         ):
                             raise
@@ -249,7 +255,12 @@ class OneShotOrchestrator(Orchestrator):
                     total_scoring_results.extend(scoring_results)
                     total_multi_trial_scoring_results.extend(
                         multi_trial_scoring_results)
-                except SecretNotPermittedError:
+                except (
+                    CustomClassNotPermittedError,
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                    SecretNotPermittedError,
+                ):
                     raise
                 except Exception as e:
                     logging.error(

@@ -166,6 +166,7 @@ class AgentCliGenerator(QueryGenerator):
         servers are queried; others are skipped.
         """
         aggregated: list[mcp_types.Tool] = []
+        effective_timeout = None
         for server_name, server_config in (mcp_servers or {}).items():
             server_config = server_config or {}
             url = server_config.get("httpUrl") or server_config.get("url")
@@ -175,8 +176,11 @@ class AgentCliGenerator(QueryGenerator):
                     server_name,
                 )
                 continue
+            if effective_timeout is None:
+                effective_timeout = mcp_client._validate_timeout(timeout)
+            mcp_client._validate_http_url(url)
             tools = mcp_client.fetch_tools_http(
-                url, mcp_client.auth_headers(server_config), timeout
+                url, mcp_client.auth_headers(server_config), effective_timeout
             )
             logging.info("mcp: %s -> %d tools", server_name, len(tools))
             aggregated.extend(

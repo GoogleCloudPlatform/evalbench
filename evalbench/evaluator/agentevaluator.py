@@ -12,6 +12,10 @@ import threading
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from generators.models import get_generator
 from generators.models.agent_cli import AgentCliGenerator
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from generators.models.noop_agent import NoopAgentGenerator
 from generators.models.passthrough import NOOPGenerator
 from mp import mprunner
@@ -248,7 +252,11 @@ class AgentEvaluator:
                 self.agentrunner.futures[first_future:]):
             try:
                 item = future.result()
-            except SecretNotPermittedError:
+            except (
+                McpToolsNotPermittedError,
+                McpToolsInvalidConfigError,
+                SecretNotPermittedError,
+            ):
                 raise
             except Exception as e:
                 logging.exception(f"Agent eval case failed: {e}")
@@ -573,6 +581,8 @@ class AgentEvaluator:
                 scoring_results=staged_scenario_scores
             )
             score_work.run()
+        except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            raise
         except Exception as exc:
             # Keep the completed execution evidence, but do not publish the
             # partial scenario buffer or touch any other scenario's scores.
