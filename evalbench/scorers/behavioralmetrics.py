@@ -1,5 +1,4 @@
 from typing import Tuple, Any
-import logging
 from scorers import comparator
 from generators.models import get_generator
 from .prompt.behavioralmetrics import BEHAVIORAL_METRICS_PROMPT
@@ -62,31 +61,30 @@ class BehavioralMetrics(comparator.Comparator):
             conversation_history=formatted_history
         )
 
-        try:
-            response = self.model.generate(prompt)
-            response_text = getattr(
-                response, 'stdout', response) if response else ""
-            if isinstance(response_text, str):
-                hallucinations = 0
-                clarifications = 0
+        # A judge error or a malformed reply raises, so score.py records it in
+        # comparison_error. It must not look like a judged score.
+        response = self.model.generate(prompt)
+        response_text = getattr(
+            response, 'stdout', response) if response else ""
+        if not response_text:
+            raise RuntimeError(
+                "behavioral_metrics judge returned an empty response (see logs)")
+        if not isinstance(response_text, str):
+            raise RuntimeError("Failed to parse LLM evaluation response.")
 
-                hallucination_match = re.search(
-                    r'Hallucination Count:\s*(\d+)', response_text)
-                if hallucination_match:
-                    hallucinations = int(hallucination_match.group(1))
+        hallucination_match = re.search(
+            r'Hallucination Count:\s*(\d+)', response_text)
+        clarification_match = re.search(
+            r'Clarification Count:\s*(\d+)', response_text)
+        if not hallucination_match or not clarification_match:
+            raise RuntimeError(
+                "Missing hallucination or clarification count in response: "
+                f"{response_text[:200]}")
+        hallucinations = int(hallucination_match.group(1))
+        clarifications = int(clarification_match.group(1))
 
-                clarification_match = re.search(
-                    r'Clarification Count:\s*(\d+)', response_text)
-                if clarification_match:
-                    clarifications = int(clarification_match.group(1))
-
-                # Baseline score starts at 100 and drops per hallucination
-                # (e.g. 50pts) and clarification (e.g. 20pts)
-                penalty = (hallucinations * 50) + (clarifications * 20)
-                score = max(0.0, 100.0 - penalty)
-                return score, response_text
-
-            return 0.0, "Failed to parse LLM evaluation response."
-        except Exception as e:
-            logging.error(f'BehavioralMetrics generation failed: {e}')
-            return 0.0, f"Error calling model: {e}"
+        # Baseline score starts at 100 and drops per hallucination
+        # (e.g. 50pts) and clarification (e.g. 20pts)
+        penalty = (hallucinations * 50) + (clarifications * 20)
+        score = max(0.0, 100.0 - penalty)
+        return score, response_text
