@@ -27,6 +27,7 @@ from generators.models.mcp_tools import (
 )
 import generators.prompts as prompts
 from util.class_loader import CustomClassNotPermittedError
+from util.safepath import ConfinedFileTooLargeError, SessionPathConfinementError
 from util.secretauth import SecretNotPermittedError
 
 
@@ -141,6 +142,8 @@ class OneShotOrchestrator(Orchestrator):
                             McpToolsNotPermittedError,
                             McpToolsInvalidConfigError,
                             SecretNotPermittedError,
+                            SessionPathConfinementError,
+                            ConfinedFileTooLargeError,
                         ):
                             raise
                         except Exception as e:
@@ -222,7 +225,12 @@ class OneShotOrchestrator(Orchestrator):
                         min(self.sqlexec_runners, sub_dataset_len),
                     )
                     record_successful_setup(progress_reporting)
-                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                except (
+                    CustomClassNotPermittedError,
+                    SecretNotPermittedError,
+                    SessionPathConfinementError,
+                    ConfinedFileTooLargeError,
+                ):
                     raise
                 except Exception as e:
                     logging.error(

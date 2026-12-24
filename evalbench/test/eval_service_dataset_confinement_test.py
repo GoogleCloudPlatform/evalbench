@@ -715,13 +715,15 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
                 smoke_cfg_path
             )
             addresses = [r.address for r in smoke_req.resources]
-            self.assertEqual(
-                set(addresses), {
-                    ".ci/release/release_smoke.evalset.json",
-                    "datasets/bat/db_configs/sqlite.yaml",
-                    "datasets/model_configs/gemini_4_neon_model.yaml",
-                }
-            )
+            self.assertTrue({
+                ".ci/release/release_smoke.evalset.json",
+                "datasets/bat/db_configs/sqlite.yaml",
+                "datasets/model_configs/gemini_4_neon_model.yaml",
+            }.issubset(addresses))
+            smoke_run = yaml.safe_load(smoke_req.yaml_config)
+            setup_prefix = smoke_run["setup_directory"]
+            self.assertIn(f"{setup_prefix}/db_blog/sqlite/setup.sql", addresses)
+            self.assertIn(f"{setup_prefix}/db_blog/data/tbl_posts.csv", addresses)
             with patch.dict(
                 os.environ,
                 {

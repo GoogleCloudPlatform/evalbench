@@ -3,7 +3,11 @@ from queue import Empty, Queue
 from copy import deepcopy
 import os
 from databases import DB, get_database
-from util.config import load_db_data_from_csvs, load_setup_scripts
+from util.config import (
+    load_confined_db_setup,
+    load_db_data_from_csvs,
+    load_setup_scripts,
+)
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Optional
@@ -179,6 +183,11 @@ def _get_setup_values(
     setup_config, db_name: str, db_type: str,
     dialect: Optional[str] = None
 ):
+    if "session_dir" in setup_config:
+        return load_confined_db_setup(
+            setup_config["session_dir"], setup_config["setup_directory"],
+            db_name, db_type, dialect,
+        )
     current_directory = os.getcwd()
     setup_dir = os.path.join(
         current_directory, setup_config["setup_directory"], db_name

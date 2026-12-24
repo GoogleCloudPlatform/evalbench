@@ -792,6 +792,31 @@ def _resolve_rpc_session_dir(session_id: object) -> str:
     return os.path.normpath(os.path.join(SESSION_RESOURCES_PATH, valid_id))
 
 
+def _validate_setup_directory(
+    session_dir: str, raw_path, resolved_path,
+) -> Optional[str]:
+    if raw_path is None or raw_path == "":
+        return None
+    try:
+        if (
+            not isinstance(raw_path, str)
+            or ".." in pathlib.PurePath(raw_path).parts
+        ):
+            raise SessionPathConfinementError("Invalid setup_directory path.")
+        path = safe_session_path(session_dir, resolved_path, allow_directory=True)
+        try:
+            status = os.lstat(path)
+        except FileNotFoundError:
+            # The upload can create this directory after validation.
+            return path
+        if not stat.S_ISDIR(status.st_mode):
+            raise SessionPathConfinementError("setup_directory is not a directory.")
+        return path
+    except (SessionPathConfinementError, OSError) as e:
+        logging.warning("EvalConfig rejected setup_directory.")
+        raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE) from e
+
+
 def _parse_client_yaml(content: bytes | str):
     """Parses client YAML without logging snippets from the input."""
     try:
@@ -864,7 +889,11 @@ def _apply_eval_config(
         logging.warning("EvalConfig rejected an invalid YAML config path.")
         raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
 
+    raw_setup_path = experiment_config.get("setup_directory")
     update_google3_relative_paths(experiment_config, session_id, resource_map)
+    setup_path = _validate_setup_directory(
+        session_dir, raw_setup_path, experiment_config.get("setup_directory")
+    )
     try:
         _validate_script_paths(experiment_config, session_dir)
     except ValueError as e:
@@ -913,6 +942,9 @@ def _apply_eval_config(
         except ValueError as e:
             logging.warning("EvalConfig rejected resources: %s", e)
             raise _InvalidEvalConfigError(str(e)) from e
+        if safe_resource == setup_path:
+            logging.warning("EvalConfig rejected a file for setup_directory.")
+            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
         if not (
             resource.address.lower().endswith((".yaml", ".yml"))
             or resource.address in raw_referenced_yaml
@@ -975,6 +1007,8 @@ def _apply_eval_config(
     except ValueError as e:
         logging.warning("EvalConfig rejected resources: %s", e)
         raise _InvalidEvalConfigError(str(e)) from e
+    if prepared_session["setup_config"]:
+        prepared_session["setup_config"]["session_dir"] = session_dir
     session = SESSIONMANAGER.get_session(session_id)
     session.pop("model_config", None)
     session.update(prepared_session)

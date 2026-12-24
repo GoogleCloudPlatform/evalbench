@@ -27,6 +27,7 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
+from util.safepath import ConfinedFileTooLargeError, SessionPathConfinementError
 from util.secretauth import SecretNotPermittedError
 
 
@@ -182,7 +183,12 @@ class InteractOrchestrator(Orchestrator):
                         min(self.sqlexec_runners, sub_dataset_len),
                     )
                     record_successful_setup(progress_reporting)
-                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                except (
+                    CustomClassNotPermittedError,
+                    SecretNotPermittedError,
+                    SessionPathConfinementError,
+                    ConfinedFileTooLargeError,
+                ):
                     raise
                 except Exception as e:
                     logging.error(

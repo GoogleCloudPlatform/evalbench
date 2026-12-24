@@ -60,6 +60,10 @@ In server mode (both ALTS and `--localhost`), upload dataset files as `EvalConfi
 
 `evalbench/client/eval_client.py` uploads local dataset files from the run config automatically. Local CLI runs (`evalbench.py`) stay unchanged.
 
+### Database setup directory
+
+If the run config sets `setup_directory`, upload its SQL, JSON, and CSV files as `EvalConfig` resources. Preserve their database and dialect subdirectories. Use a `google3/` prefix for the resource addresses and for the directory path in the run config. `eval_client.py` uploads these files automatically. Local CLI runs stay unchanged.
+
 ### YAML config files
 
 Upload YAML files referenced by the run config, such as `model_config` and `database_configs`, as `EvalConfig` resources. This rule also applies to nested config fields, such as a scorer's `model_config`. Server-local paths fail with `INVALID_ARGUMENT`. The `eval_client.py` client uploads these files automatically. Local CLI runs stay unchanged.
