@@ -134,9 +134,9 @@ class StreamingOrchestrator(Orchestrator):
             McpToolsNotPermittedError,
             McpToolsInvalidConfigError,
             SecretNotPermittedError,
-            SessionPathConfinementError,
             ConfinedFileTooLargeError,
             SessionConfinementContextError,
+            SessionPathConfinementError,
         ):
             raise
         except Exception as e:

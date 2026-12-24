@@ -14,8 +14,12 @@ from typing import List, Optional
 from pyaml_env import parse_config
 import pandas as pd
 import yaml
-from .context import confined_session_dir_var
+from .context import (
+    confined_session_dir_var,
+    is_server_session_confinement_enabled,
+)
 from .safepath import (
+    SessionConfinementContextError,
     SessionPathConfinementError,
     open_confined_dir,
     read_confined_text,
@@ -103,6 +107,7 @@ def _make_env_safe_loader():
 
 
 def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
+    """Loads YAML from the bound session directory or from the local CLI."""
     session_dir = confined_session_dir_var.get()
     if session_dir is not None:
         try:
@@ -113,6 +118,10 @@ def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
             raise SessionPathConfinementError(
                 "Cannot load a valid YAML file inside the session directory."
             ) from e
+    if is_server_session_confinement_enabled():
+        raise SessionConfinementContextError(
+            "A session directory is required to load YAML in server mode."
+        )
     current_directory = os.getcwd()
     path = os.path.join(current_directory, yaml_file)
     should_expand = (

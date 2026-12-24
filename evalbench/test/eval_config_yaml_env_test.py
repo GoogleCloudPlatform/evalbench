@@ -17,7 +17,14 @@ for _path in (_EVALBENCH_DIR, _PROTO_DIR):
 
 from container import case_runner  # noqa: E402
 from container import spec as container_spec  # noqa: E402
+from evaluator import streamingorchestrator  # noqa: E402
 from util import config as config_mod  # noqa: E402
+from util import context as ctx_mod  # noqa: E402
+from util.safepath import (  # noqa: E402
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+)
 
 
 async def _start_server():
@@ -105,10 +112,42 @@ class TestLoadYamlConfigSafeLoader(unittest.TestCase):
         finally:
             os.unlink(path)
 
-    def test_session_bound_yaml_reads_stay_confined(self):
-        from util import context as ctx_mod
-        from util.safepath import SessionPathConfinementError
+    def test_server_yaml_reads_require_a_session_context(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as model:
+            model.write("generator: noop\n")
+            model.flush()
+            self.assertEqual(
+                config_mod.load_yaml_config(model.name), {"generator": "noop"}
+            )
+            ctx_mod.enable_server_session_confinement()
+            with self.assertRaises(SessionConfinementContextError):
+                config_mod.load_yaml_config(model.name)
 
+    def test_streaming_model_yaml_errors_propagate(self):
+        config = {"model_config": "model.yaml"}
+        item = unittest.mock.Mock(database="db1", query_type="dql")
+        item.dialects = ["sqlite"]
+        item.copy_for_dialect.return_value = item
+        for error in (
+            ConfinedFileTooLargeError,
+            SessionConfinementContextError,
+            SessionPathConfinementError,
+        ):
+            with (
+                self.subTest(error=error.__name__),
+                unittest.mock.patch.object(streamingorchestrator.databases, "get_database"),
+                unittest.mock.patch.object(streamingorchestrator.prompts, "get_generator"),
+                unittest.mock.patch.object(
+                    streamingorchestrator.models, "get_generator", side_effect=error
+                ),
+            ):
+                orch = streamingorchestrator.StreamingOrchestrator(
+                    config, {"sqlite": [{}]}, {}
+                )
+                with self.assertRaises(error):
+                    orch.evaluate_item(item)
+
+    def test_session_bound_yaml_reads_stay_confined(self):
         with tempfile.TemporaryDirectory() as root:
             session_dir = os.path.join(root, "session")
             os.mkdir(session_dir)
@@ -313,11 +352,15 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
                         )
                     self.assertEqual(
                         err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
-                    uploaded_path = os.path.join(
-                        self._session_root, session_id, "google3", "sim.txt"
-                    )
-                    with self.assertRaises(yaml.YAMLError):
-                        config_mod.load_yaml_config(uploaded_path)
+                    session_dir = os.path.join(self._session_root, session_id)
+                    uploaded_path = os.path.join(session_dir, "google3", "sim.txt")
+                    token = ctx_mod.confined_session_dir_var.set(session_dir)
+                    try:
+                        with self.assertRaises(SessionPathConfinementError) as load_err:
+                            config_mod.load_yaml_config(uploaded_path)
+                        self.assertIsInstance(load_err.exception.__cause__, yaml.YAMLError)
+                    finally:
+                        ctx_mod.confined_session_dir_var.reset(token)
                 finally:
                     get_SessionManager().delete_session(session_id)
                     get_SessionManager().prune_resource_files(session_id)
