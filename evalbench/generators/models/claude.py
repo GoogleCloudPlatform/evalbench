@@ -32,7 +32,6 @@ class ClaudeGenerator(QueryGenerator):
                     }
                 ],
                 max_tokens=self.max_tokens,
-                temperature=0,
             )
 
             r = response.content[0].text if response.content else ""
