@@ -228,7 +228,7 @@ updated by `.ci/release.cloudbuild.yaml`).
 
 ## Cloud Build pipelines (`.ci/*.cloudbuild.yaml`)
 
-Six Cloud Build pipelines gate and ship EvalBench:
+Six Cloud Build triggers (plus `.ci/smoke_gate.cloudbuild.yaml`, submitted as a child build by the release pipeline) gate and ship EvalBench:
 
 | Pipeline | Role | What breaks it |
 |---|---|---|
@@ -248,14 +248,16 @@ Six Cloud Build pipelines gate and ship EvalBench:
 - **Two-PR migration for trigger config paths (#629).** Never rename or move a
   `.ci/*.cloudbuild.yaml` trigger target in one PR. Add the new file first,
   repoint the Cloud Build trigger, and delete the old file in a follow-up PR.
-- **Isolate release helpers, state, and `HOME` from the smoke gate (`.ci/release.cloudbuild.yaml`, #737).**
-  The smoke-gate step runs the untrusted candidate image, and Cloud Build shares
-  `/workspace` and the default `HOME` across steps. Keep all other release
-  steps mounting the `release-state` volume at `/release` (never mount it in the
-  smoke gate), copy `.ci/release` to `/release/ci` during `resolve-release`,
-  load `lib.sh` from `/release/ci` (which sets `HOME` inside `/release`), store
-  `image_repo.txt` / `image_digest.txt` / `release_tag.txt` in `/release`, and
-  never read `/workspace` again after `resolve-release`.
+- **Isolate the smoke gate and release state (`.ci/release.cloudbuild.yaml`, #737, #827).**
+  The parent `smoke-gate` step runs `cloud-sdk` and submits the pinned candidate
+  digest to `.ci/smoke_gate.cloudbuild.yaml` in a separate Cloud Build under
+  `evalbench-smoke` with `--no-source`, so the candidate image cannot access
+  release credentials or the parent `/workspace` and `/release` volumes. Parent
+  steps (including `smoke-gate`) mount the `release-state` volume at `/release`,
+  copy `.ci/release` and `.ci/smoke_gate.cloudbuild.yaml` there during
+  `resolve-release`, load `lib.sh` from `/release/ci` (which sets `HOME` inside
+  `/release`), store `image_repo.txt` / `image_digest.txt` / `release_tag.txt`
+  in `/release`, and never read `/workspace` again after `resolve-release`.
 - **Check how manifest changes reach GKE.** The weekly release uses
   `kubectl set image`, not `kubectl apply`. If a PR changes the Deployment
   manifest, ask how the team will roll out those changes separately.

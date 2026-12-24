@@ -10,7 +10,7 @@ import uuid
 
 import databases
 from dataset.evalinput import EvalInputRequest, breakdown_datasets
-from evaluator.db_manager import build_db_queue
+from evaluator.db_manager import build_db_queue, managed_core_db
 from evaluator.evaluator import Evaluator
 from evaluator.orchestrator import Orchestrator
 from evaluator.progress_reporter import (
@@ -21,8 +21,13 @@ from evaluator.progress_reporter import (
     skip_dialect,
 )
 import generators.models as models
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 import generators.prompts as prompts
 from util.class_loader import CustomClassNotPermittedError
+from util.secretauth import SecretNotPermittedError
 
 
 class OneShotOrchestrator(Orchestrator):
@@ -131,7 +136,12 @@ class OneShotOrchestrator(Orchestrator):
                                 "A runner thread timed out and failed to complete within"
                                 f" {timeout_seconds} seconds."
                             )
-                        except CustomClassNotPermittedError:
+                        except (
+                            CustomClassNotPermittedError,
+                            McpToolsNotPermittedError,
+                            McpToolsInvalidConfigError,
+                            SecretNotPermittedError,
+                        ):
                             raise
                         except Exception as e:
 
@@ -179,7 +189,7 @@ class OneShotOrchestrator(Orchestrator):
             # Setup the core connection just once (for all query types in
             # database)
             core_db = databases.get_database(db_config, actual_db_name)
-        except CustomClassNotPermittedError:
+        except (CustomClassNotPermittedError, SecretNotPermittedError):
             raise
         except Exception as e:
             skip_database(sub_datasets[dialect]
@@ -190,69 +200,73 @@ class OneShotOrchestrator(Orchestrator):
             )
             return [], [], []
 
-        prompt_generator = prompts.get_generator(core_db, self.config)
-        model_generator = models.get_generator(
-            global_models, self.config["model_config"], core_db
-        )
+        with managed_core_db(core_db):
+            prompt_generator = prompts.get_generator(core_db, self.config)
+            model_generator = models.get_generator(
+                global_models, self.config["model_config"], core_db
+            )
 
-        for query_type in ["dql", "dml", "ddl"]:
-            if query_type not in sub_datasets[dialect][database]:
-                continue
-            sub_dataset = sub_datasets[dialect][database][query_type]
-            sub_dataset_len = len(sub_dataset)
-            db_queue = None
-            try:
-                db_queue = build_db_queue(
-                    core_db,
-                    actual_db_name,
-                    db_config,
-                    self.setup_config,
-                    query_type,
-                    min(self.sqlexec_runners, sub_dataset_len),
-                )
-                record_successful_setup(progress_reporting)
-            except Exception as e:
-                logging.error(
-                    f"Skipping {query_type} queries as DB {database} "
-                    + f"(dataset: {self.get_display_dataset_config()}) "
-                    + f"could not be setup properly in {dialect} due to {e}."
-                )
-                skip_database(
-                    sub_datasets[dialect][database], progress_reporting, query_type
-                )
-                continue
-
-            evaluator = Evaluator(self.config)
-            try:
-                eval_outputs, scoring_results, multi_trial_scoring_results = (
-                    evaluator.evaluate(
-                        sub_dataset,
-                        db_queue,
-                        prompt_generator,
-                        model_generator,
-                        self.job_id,
-                        self.run_time,
-                        progress_reporting,
-                        global_models,
+            for query_type in ["dql", "dml", "ddl"]:
+                if query_type not in sub_datasets[dialect][database]:
+                    continue
+                sub_dataset = sub_datasets[dialect][database][query_type]
+                sub_dataset_len = len(sub_dataset)
+                db_queue = None
+                try:
+                    db_queue = build_db_queue(
+                        core_db,
+                        actual_db_name,
+                        db_config,
+                        self.setup_config,
+                        query_type,
+                        min(self.sqlexec_runners, sub_dataset_len),
                     )
-                )
-                total_eval_outputs.extend(eval_outputs)
-                total_scoring_results.extend(scoring_results)
-                total_multi_trial_scoring_results.extend(
-                    multi_trial_scoring_results)
-            except Exception as e:
-                logging.error(
-                    f"Failed to evaluate {sub_dataset_len} {query_type} queries "
-                    + f"on DB {database} on {dialect}. Due to {e}"
-                )
+                    record_successful_setup(progress_reporting)
+                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                    raise
+                except Exception as e:
+                    logging.error(
+                        f"Skipping {query_type} queries as DB {database} "
+                        + f"(dataset: {self.get_display_dataset_config()}) "
+                        + f"could not be setup properly in {dialect} due to {e}."
+                    )
+                    skip_database(
+                        sub_datasets[dialect][database],
+                        progress_reporting,
+                        query_type,
+                    )
+                    continue
 
-        # Cleanup all the tmp creations that were built from the core
-        # connection
-        if core_db:
-            if hasattr(core_db, "clean_tmp_creations"):
-                core_db.clean_tmp_creations()
-            if hasattr(core_db, "close_connections"):
-                core_db.close_connections()
+                evaluator = Evaluator(self.config)
+                try:
+                    eval_outputs, scoring_results, multi_trial_scoring_results = (
+                        evaluator.evaluate(
+                            sub_dataset,
+                            db_queue,
+                            prompt_generator,
+                            model_generator,
+                            self.job_id,
+                            self.run_time,
+                            progress_reporting,
+                            global_models,
+                        )
+                    )
+                    total_eval_outputs.extend(eval_outputs)
+                    total_scoring_results.extend(scoring_results)
+                    total_multi_trial_scoring_results.extend(
+                        multi_trial_scoring_results)
+                except (
+                    CustomClassNotPermittedError,
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                    SecretNotPermittedError,
+                ):
+                    raise
+                except Exception as e:
+                    logging.error(
+                        f"Failed to evaluate {sub_dataset_len} {query_type} queries "
+                        + f"on DB {database} on {dialect}. Due to {e}"
+                    )
 
         return (
             total_eval_outputs,

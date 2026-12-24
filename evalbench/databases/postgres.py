@@ -10,6 +10,7 @@ from util.auth import get_adc_user_email
 from .util import (
     rows_to_dicts,
     get_db_secret,
+    is_cloud_sql_connection_name,
     with_cache_execute,
     DatabaseSchema,
 )
@@ -59,10 +60,10 @@ class PGDB(DB):
     def __init__(self, db_config):
         super().__init__(db_config)
 
-        # Auto-deduce use_cloud_sql: format is PROJECT:REGION:INSTANCE (2 colons)
+        # Auto-deduce use_cloud_sql: format is PROJECT:REGION:INSTANCE
         self.use_cloud_sql = db_config.get("use_cloud_sql")
         if self.use_cloud_sql is None:
-            self.use_cloud_sql = (self.db_path.count(":") == 2)
+            self.use_cloud_sql = is_cloud_sql_connection_name(self.db_path)
 
         # Normalize password for drivers that dislike None
         if self.password is None:
