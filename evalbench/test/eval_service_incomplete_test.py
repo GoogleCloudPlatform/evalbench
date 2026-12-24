@@ -112,6 +112,7 @@ class TestStreamingCancellation(_EvalRpcFixture, unittest.IsolatedAsyncioTestCas
 
     async def test_cancellation_drains_workers_before_off_loop_cleanup(self):
         self._set_up_session()
+        self.config["set_up_script"] = self._script("setup.sh", "exit 0\n")
         eval_service.SESSIONMANAGER.acquire_execution_lock.return_value = {
             "streaming_eval": True
         }
@@ -152,6 +153,7 @@ class TestStreamingCancellation(_EvalRpcFixture, unittest.IsolatedAsyncioTestCas
         finally:
             rpc_id_var.reset(token)
         self.assertEqual(order, ["worker stopped", "cleanup"])
+        self.assertTrue(self._ran("teardown_ran"))
 
 
 class TestIncompleteEvalRpc(_EvalRpcFixture, unittest.IsolatedAsyncioTestCase):

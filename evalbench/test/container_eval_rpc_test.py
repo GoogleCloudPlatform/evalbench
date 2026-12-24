@@ -395,9 +395,18 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(cluster.submitted), ["a", "b"])
         self.assertEqual(self.reported, [])
 
-    async def test_a_deadline_of_the_caller_stops_its_case_too(self):
+    async def test_a_deadline_of_the_caller_stops_its_case_and_runs_teardown(self):
+        from util import get_SessionManager
+
         cluster = self._cluster(hold_cases=True)
-        await self._configure()
+        marker = os.path.join(self.tmp, "teardown_ran")
+        await self._configure({
+            **self.config,
+            "set_up_script": self._write_session_script(
+                self.session_id, "setup.sh", os.path.join(self.tmp, "setup_ran")),
+            "tear_down_script": self._write_session_script(
+                self.session_id, "teardown.sh", marker),
+        })
         call = self.stub.Eval(
             _requests(["a", "b"]), metadata=self.metadata, timeout=2.0)
         await self._until(lambda: cluster.submitted, "the first case runs")
@@ -411,6 +420,10 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cluster.cancelled, ["a"])
         self.assertEqual(cluster.abandoned, ["a"])
         self.assertEqual(cluster.submitted, ["a"])
+        await self._until(
+            lambda: not get_SessionManager().get_session(self.session_id)["active"],
+            "the session lock was released")
+        self.assertTrue(os.path.isfile(marker))
 
     async def test_cancelling_an_rpc_leaves_the_others_of_its_session(self):
         from util import get_SessionManager
