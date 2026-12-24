@@ -47,7 +47,11 @@ class ClaudeGeneratorTest(unittest.TestCase):
     def _generate(self, content):
         self.server.content = content
         url = f"http://127.0.0.1:{self.server.server_port}/v1"
-        env = {"ANTHROPIC_VERTEX_BASE_URL": url, "NO_PROXY": "127.0.0.1"}
+        env = {
+            "ANTHROPIC_VERTEX_BASE_URL": url,
+            "NO_PROXY": "127.0.0.1",
+            "no_proxy": "127.0.0.1",
+        }
         with patch.dict(os.environ, env):
             generator = ClaudeGenerator({
                 "gcp_project_id": "test-project",
@@ -68,6 +72,26 @@ class ClaudeGeneratorTest(unittest.TestCase):
             body["messages"],
             [{"role": "user", "content": "Write SQL: count users"}])
         self.assertFalse({"temperature", "top_p", "top_k"} & body.keys())
+
+    def test_reads_the_text_after_a_thinking_block(self):
+        sql = self._generate([
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": "SELECT 1;"},
+        ])
+
+        self.assertEqual(sql, "SELECT 1;")
+
+    def test_reply_without_text_is_an_error(self):
+        """Scorers skip `None`, but would score an empty string."""
+        thinking = {"type": "thinking", "thinking": "", "signature": "sig"}
+        blank = {"type": "text", "text": " "}
+        for content in ([], [thinking], [blank], [thinking, blank]):
+            with self.subTest(content=content):
+                with self.assertLogs(level="ERROR") as logs:
+                    sql = self._generate(content)
+
+                self.assertIsNone(sql)
+                self.assertIn("no text in the reply", logs.output[0])
 
 
 if __name__ == "__main__":

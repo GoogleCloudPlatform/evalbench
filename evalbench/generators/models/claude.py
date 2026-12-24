@@ -34,8 +34,12 @@ class ClaudeGenerator(QueryGenerator):
                 max_tokens=self.max_tokens,
             )
 
-            r = response.content[0].text if response.content else ""
-            return r
+            # Models that think by default can put a thinking block first.
+            for block in response.content:
+                if block.type == "text" and block.text.strip():
+                    return block.text
+            raise ValueError(
+                f"no text in the reply (stop_reason: {response.stop_reason})")
 
         except Exception as e:
             logging.error(f"Error generating response from Claude: {e}")
