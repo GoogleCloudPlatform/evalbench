@@ -2,7 +2,7 @@
 ExecutableGenerationScore
 
 This scorer tests whether the generated query is executable. It scores 100 if the generated query
-runs without error (i.e. generated_error is empty) and 0 if an error is present.
+runs without error (i.e. generated_error is empty) and 0 if an error is present or no query was generated.
 """
 
 from typing import Tuple
@@ -46,5 +46,7 @@ class ExecutableGenerationScore(comparator.Comparator):
         """
         if generated_error:
             return 0.0, f"Generated query was not executable: {generated_error}"
-        else:
-            return 100.0, "Generated query was executable."
+        # An empty query is never executed, so it has no generated_error.
+        if not str(generated_query or "").strip():
+            return 0.0, "No query was generated."
+        return 100.0, "Generated query was executable."
