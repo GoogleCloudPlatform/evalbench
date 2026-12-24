@@ -46,7 +46,9 @@ from container.backend import (  # noqa: E402
 from container.spec import EvalCaseSpec  # noqa: E402
 from util import class_loader  # noqa: E402
 from util import netguard  # noqa: E402
+from util import secretauth  # noqa: E402
 from util.config import disable_yaml_env_expansion  # noqa: E402
+from util.dataform_workspace import enforce_dynamic_dataform_repositories  # noqa: E402
 from util.safepath import contained_path  # noqa: E402
 
 
@@ -129,9 +131,11 @@ def run_case(case_dir: str) -> dict:
     from generators.models import gcp_data_engineering_agent
 
     # Case configs come from the eval server client; block model_env='local'
-    # unless the container environment explicitly opts in.
+    # unless the container environment explicitly opts in, and enforce the
+    # Secret Manager allowlist policy.
     gcp_data_engineering_agent.restrict_local_model_env()
     netguard.restrict_mcp_tools()
+    secretauth.restrict_secret_access()
 
     spec = EvalCaseSpec.load_from_dir(case_dir)
     if not spec.allow_yaml_env:
@@ -351,6 +355,8 @@ def main(argv: list[str]) -> int:
     # The case config comes from a client, as on the eval server.
     class_loader.restrict_custom_classes()
     netguard.restrict_mcp_tools()
+    secretauth.restrict_secret_access()
+    enforce_dynamic_dataform_repositories()
 
     case_id = os.environ.get("EVALBENCH_CASE_ID", "unknown")
     try:

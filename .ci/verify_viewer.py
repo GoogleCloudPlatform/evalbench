@@ -21,6 +21,7 @@ import tempfile
 import traceback
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 VIEWER_DIR = Path(__file__).resolve().parents[1] / "viewer"
 # Holds no evals.csv, which is what keeps precompute offline: without one the
@@ -52,15 +53,14 @@ def fixture_runs():
 
 FIXTURE_RUN_IDS, FIXTURE_PRODUCTS = fixture_runs()
 
-# The run on_load is asked to select. Every write in on_load is guarded on a
-# query param, so without one it leaves the page the plain render already covered.
+# Both job link formats must open the same run without listing the results mount.
 FIXTURE_JOB_ID = FIXTURE_RUN_IDS[0]
 
 # Run ids and product names reach the page only through the precomputed cache,
-# so drawing one proves the cache was read. The counts beside them come from the
-# directory listing and still render when the cache loads nothing.
+# so drawing one proves the cache was read. Status does not need a directory
+# listing until someone asks for the total.
 TAB_DATA_MARKERS = {
-    "Status": [f"Total Evaluation Jobs: {len(FIXTURE_RUN_IDS)}", *FIXTURE_PRODUCTS],
+    "Status": FIXTURE_PRODUCTS,
     "List": [f"Found {len(FIXTURE_RUN_IDS)} evaluation runs", *FIXTURE_RUN_IDS],
 }
 
@@ -121,6 +121,11 @@ def verify(results_dir):
     from mesop.runtime import runtime
 
     failures = []
+    # Precompute imports the summarizer, but a new web worker must not need it.
+    eager_imports = {"ai_comparer", "summarizer"}.intersection(sys.modules)
+    if eager_imports:
+        failures.append(f"viewer startup imported AI modules: {sorted(eager_imports)}")
+
     rt = runtime()
     app = Flask(__name__)
 
@@ -160,9 +165,36 @@ def verify(results_dir):
         tab = me.state(viewer_app.State).selected_main_tab
         check_drawn(label, TAB_DATA_MARKERS.get(tab, []))
 
+    def render_button(text, path=ROOT_PAGE):
+        """Render the page and return the handler attached to the named button."""
+        rt.context().reset_current_node()
+        with patch.object(me, "button", wraps=me.button) as buttons:
+            rt.run_path(path)
+        for call in buttons.call_args_list:
+            if call.args and call.args[0] == text:
+                return call.kwargs["on_click"]
+        raise AssertionError(f"No button named {text!r}")
+
     def render_page(path, label):
-        rt.run_path(path)
+        # Precompute warmed the listing in this process, unlike a new web worker.
+        index = viewer_app.run_index
+        index.invalidate()
+        with (
+            patch.object(index, "list_run_directories") as listing,
+            patch.object(index, "refresh_run_count") as refresh,
+        ):
+            viewer_app.on_load(me.LoadEvent(path=path))
+            count_jobs = render_button("Show total jobs", path)
+        listing.assert_not_called()
+        refresh.assert_not_called()
         check_data(label)
+
+        # A click must show the count even if the worker does not cache it.
+        with patch.object(index, "CACHE_TTL_SECONDS", 0):
+            count_jobs(None)
+            rt.context().reset_current_node()
+            rt.run_path(path)
+            check_drawn(label, [f"Total Evaluation Jobs: {len(FIXTURE_RUN_IDS)}"])
 
     def render_tab(tab, label):
         state = me.state(viewer_app.State)
@@ -190,37 +222,209 @@ def verify(results_dir):
             failures.append(
                 f"{label} has {page.count('</script>')} script blocks, not 3")
 
-    def fire_on_load(label):
+    def change_tab(value):
+        rt.context().reset_current_node()
+        with patch.object(me, "button_toggle", wraps=me.button_toggle) as toggles:
+            rt.run_path(ROOT_PAGE)
+        for call in toggles.call_args_list:
+            if any(button.value == value for button in call.kwargs["buttons"]):
+                event = me.ButtonToggleChangeEvent(key="", values=[value])
+                call.kwargs["on_change"](event)
+                return
+        raise AssertionError(f"No tab named {value!r}")
+
+    def check_count_across_tabs(label):
+        index = viewer_app.run_index
+        refresh = render_button("Refresh")
+        refresh(None)
+        total = f"Total Evaluation Jobs: {len(FIXTURE_RUN_IDS)}"
+        render_button(total)
+
+        # An agent switch can land on a worker with an older listing. A main
+        # tab switch can land on a worker that has not listed runs yet.
+        with patch.object(index, "cached_run_count", return_value=1) as cached:
+            change_tab("Claude")
+            render_button(total)
+            change_tab("List")
+            cached.return_value = None
+            change_tab("Status")
+            render_button(total)
+
+    def fire_on_load(param, label):
         # Mesop's order: query params, then on_load, then the render that sees it.
-        rt.context().set_query_param("job_id", FIXTURE_JOB_ID)
-        viewer_app.on_load(me.LoadEvent(path=ROOT_PAGE))
+        rt.context().set_query_param(param, FIXTURE_JOB_ID)
+        with patch.object(viewer_app.run_index, "list_run_directories") as listing:
+            viewer_app.on_load(me.LoadEvent(path=ROOT_PAGE))
+            rt.run_path(ROOT_PAGE)
+        listing.assert_not_called()
         selected = me.state(viewer_app.State).selected_directory
         if selected != FIXTURE_JOB_ID:
             failures.append(f"{label} selected {selected!r}, not {FIXTURE_JOB_ID!r}")
-        rt.run_path(ROOT_PAGE)
         # A selected run swaps the tabs out for its detail view, so the tab
         # markers no longer apply and the run's own name is what proves it drew.
         check_drawn(label, [FIXTURE_JOB_ID])
 
     def fire_on_load_compare(label):
         # A compare link opens the tab. It must not start the AI comparison.
-        calls = []
-        original = viewer_app.compare_evals
-        viewer_app.compare_evals = lambda *ids: calls.append(ids) or "unexpected"
-        try:
+        with patch("ai_comparer.compare_evals", return_value="comparison") as compare:
             rt.context().set_query_param("tab", "compare")
             rt.context().set_query_param("eval1", FIXTURE_RUN_IDS[0])
             rt.context().set_query_param("eval2", FIXTURE_RUN_IDS[1])
             viewer_app.on_load(me.LoadEvent(path=ROOT_PAGE))
-        finally:
-            viewer_app.compare_evals = original
-        if calls:
-            failures.append(f"{label} started the AI comparison for {calls}")
-        tab = me.state(viewer_app.State).selected_main_tab
-        if tab != "Compare":
-            failures.append(f"{label} selected the tab {tab!r}, not 'Compare'")
+            tab = me.state(viewer_app.State).selected_main_tab
+            if tab != "Compare":
+                failures.append(f"{label} selected the tab {tab!r}, not 'Compare'")
+            run_comparison = render_button("Run AI comparison")
+            check_drawn(label, ["Run AI comparison"])
+            compare.assert_not_called()
+
+            # Consume the generator as Mesop does when the user clicks the button.
+            list(run_comparison(None))
+            compare.assert_called_once_with(*FIXTURE_RUN_IDS[:2])
+
+    def check_list_job_ids(label):
+        # Numeric-looking directory names must stay distinct even with a blank ID.
+        from io import StringIO
+
+        data = StringIO(
+            "job_id,run_time,product,requester,latency,exact_match,llmrater,trajectory,"
+            "turn_count,executable,tokens\n"
+            + "".join(f"{job_id},2026-01-05,example,user,10,1,2,3,4,5,6\n"
+                      for job_id in ("000723", "", "723"))
+        )
+        ids = [row["id"] for row in viewer_app._read_list_summaries(data)]
+        if ids != ["000723", "723"]:
+            failures.append(f"{label} changed the job IDs to {ids!r}")
+
+    def check_list_ai_scores(label):
+        # Tracked rows distinguish a real 0 from pending, while legacy 0 stays N/A.
+        from io import StringIO
+
+        base = "2026-01-05,example,user,10,1,2,3,4,5,6"
+        mixed = StringIO(
+            "job_id,run_time,product,requester,latency,exact_match,llmrater,trajectory,"
+            "turn_count,executable,tokens,ai_score,ai_summary,ai_attempts\n"
+            f"pending,{base},,,0\n"
+            f"exhausted,{base},,,3\n"
+            f"new-zero,{base},0,,1\n"
+            f"new-scored,{base},84,,1\n"
+            f"legacy-zero,{base},0,,\n"
+            f"legacy-error,{base},0,Error: General Score: 50,\n"
+            f"legacy-scored,{base},75,,\n"
+            f"legacy-fallback,{base},0,General Score: 62,\n"
+        )
+        got = {row["id"]: row["ai_score"] for row in viewer_app._read_list_summaries(mixed)}
+        expected = {
+            "pending": "N/A",
+            "exhausted": "N/A",
+            "new-zero": "0%",
+            "new-scored": "84%",
+            "legacy-zero": "N/A",
+            "legacy-error": "N/A",
+            "legacy-scored": "75%",
+            "legacy-fallback": "62%",
+        }
+        if got != expected:
+            failures.append(f"{label} produced {got!r}, expected {expected!r}")
+
+        legacy_only = StringIO(
+            "job_id,run_time,product,requester,latency,exact_match,llmrater,trajectory,"
+            "turn_count,executable,tokens,ai_score,ai_summary\n"
+            f"old-zero,{base},0,\n"
+            f"old-scored,{base},91,\n"
+        )
+        got_legacy = {
+            row["id"]: row["ai_score"]
+            for row in viewer_app._read_list_summaries(legacy_only)
+        }
+        if got_legacy != {"old-zero": "N/A", "old-scored": "91%"}:
+            failures.append(f"{label} changed legacy CSV scores to {got_legacy!r}")
+
+    def check_list_refresh(label):
+        from unittest.mock import patch
+
+        state = me.state(viewer_app.State)
+        state.selected_main_tab = "List"
+        ctx = rt.context()
+
+        def render():
+            ctx.reset_current_node()
+            with patch.object(me, "button", wraps=me.button) as buttons:
+                rt.run_path(ROOT_PAGE)
+            ctx.set_previous_node_from_current_node()
+            return next(call.kwargs["on_click"] for call in buttons.call_args_list
+                        if call.args and call.args[0] == "Refresh")
+
+        os.utime(trends_cache, None)
+        with patch.object(viewer_app.pd, "read_csv", side_effect=OSError("offline")):
+            refresh = render()
+            check_drawn(label, ["Cache: Read failed", "No previous results are available."])
+
+        refresh(None)
+        refresh = render()
+        check_data(label)
+        original = state.eval_summaries
+        with patch.object(viewer_app.pd, "read_csv", side_effect=OSError("offline")):
+            refresh(None)
+            refresh = render()
+            check_drawn(label, ["Cache: Read failed", "Showing the previous results.",
+                                *FIXTURE_RUN_IDS])
+            if state.eval_summaries != original:
+                failures.append(f"{label} replaced the previous list after a failed read")
+
+        # Refresh must retry even if a rewrite preserved file size and timestamp.
+        stat = trends_cache.stat()
+        product = FIXTURE_PRODUCTS[0]
+        updated = "X" + product[1:]
+        data = trends_cache.read_bytes().replace(product.encode(), updated.encode())
+        trends_cache.write_bytes(data)
+        os.utime(trends_cache, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        refresh(None)
+        render()
+        check_drawn(label, [updated])
+        if b"Read failed" in ctx.current_node().SerializeToString():
+            failures.append(f"{label} kept the warning after a successful retry")
+
+        # A badge aging past ten minutes does not invalidate the List data.
+        with (
+            patch("time.time", return_value=stat.st_mtime + 601),
+            patch.object(viewer_app.pd, "read_csv") as read_csv,
+        ):
+            render()
+            check_drawn(label, ["Cache: Stale", updated])
+            read_csv.assert_not_called()
+
+    def check_tab_change(label):
+        from mesop.component_helpers import diff_component
+
+        ctx = rt.context()
+        state = me.state(viewer_app.State)
+        state.selected_main_tab = "List"
         rt.run_path(ROOT_PAGE)
-        check_drawn(label, ["Run AI comparison"])
+        product = FIXTURE_PRODUCTS[-1]
+        updated = "Y" + product[1:]
+        data = trends_cache.read_bytes().replace(product.encode(), updated.encode())
+        trends_cache.write_bytes(data)
+        os.utime(trends_cache, (946684800, 946684800))
+        # Mesop traces the current page with the new file before the click.
+        ctx.reset_current_node()
+        rt.run_path(ROOT_PAGE)
+        ctx.set_previous_node_from_current_node()
+        ctx.reset_current_node()
+        state.selected_main_tab = "Status"
+        rt.run_path(ROOT_PAGE)
+        response = ctx.current_node()
+        if ctx.previous_node() is not None:
+            response = diff_component(ctx.previous_node(), response)
+        if b"2000-01-01 00:00 UTC" not in response.SerializeToString():
+            failures.append(f"{label} omitted the changed cache timestamp")
+        check_drawn(label, [updated])
+
+        ctx.set_previous_node_from_current_node()
+        ctx.reset_current_node()
+        state.selected_main_tab = "List"
+        rt.run_path(ROOT_PAGE)
+        check_drawn(label, [updated])
 
     def report():
         print(f"\n{len(failures)} check(s) failed:")
@@ -255,13 +459,20 @@ def verify(results_dir):
     for path in sorted(registered):
         attempt(f"rendering {path}", partial(render_page, path))
 
-    attempt("on_load", fire_on_load)
+    attempt("keeping the job count on tab changes", check_count_across_tabs)
+    for param in ("job_id", "jobid"):
+        attempt(f"on_load with {param}", partial(fire_on_load, param))
     attempt("on_load with a compare link", fire_on_load_compare)
 
     for tab in EXPECTED_TABS:
         attempt(f"rendering tab {tab!r}", partial(render_tab, tab))
 
     attempt("the chart page", check_chart_script)
+    attempt("reading numeric List job IDs", check_list_job_ids)
+    attempt("formatting List AI scores", check_list_ai_scores)
+    # Last, since these checks modify the temporary fixture.
+    attempt("switching tabs after a cache update", check_tab_change)
+    attempt("refreshing the List tab", check_list_refresh)
 
     print(f"Checked {len(registered)} page(s) {sorted(registered)}, "
           f"on_load, and {len(EXPECTED_TABS)} tab(s) "

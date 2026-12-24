@@ -4,6 +4,10 @@ import os
 from typing import Any
 
 from dataset.evaloutput import EvalOutput
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from scorers import agentsteps
 from scorers import analyticsscorer
 from scorers import behavioralmetrics
@@ -34,6 +38,7 @@ from scorers import trajectorymatcher
 from scorers import turncount
 from scorers.dataset_quality.scorer import DatasetQualityScorer
 from scorers.remote_scorer import RemoteScorerProxy
+from util.callerauth import HOST_EXECUTED_SCORERS
 from util.context import rpc_id_var
 
 
@@ -106,6 +111,20 @@ def _build_instances(
     if scorer_cls == DatasetQualityScorer and not config.get("product_name"):
         config["product_name"] = experiment_config.get("product_name")
 
+    if issubclass(scorer_cls, dataformcloudscorer.DataformCloudBaseScorer):
+        if eval_output_item:
+            job_id = eval_output_item.get("job_id")
+            if job_id:
+                config["job_id"] = job_id
+        if (
+            not config.get("repository_id")
+            and not config.get("dataform_repository")
+            and experiment_config.get("dataform_repository")
+        ):
+            config["dataform_repository"] = experiment_config[
+                "dataform_repository"
+            ]
+
     if scorer_cls == binaryrubricscorer.BinaryRubricScorer:
         import json
         context_str = (
@@ -141,6 +160,58 @@ def _build_instances(
     return [scorer_cls(config, **kwargs)]
 
 
+def resolve_scorer_type(
+    scorer_name: str,
+    scorer_config: Any,
+) -> tuple[str | None, dict]:
+    """Resolves a configured scorer entry to `(default_scorer_type, cfg)`.
+
+    Returns `(None, {})` for invalid entries, delegated scorers (which run on
+    the client via `RemoteScorerProxy`), and unknown scorer types.
+    """
+    if scorer_config is None or isinstance(scorer_config, bool):
+        cfg = {}
+    elif isinstance(scorer_config, dict):
+        cfg = scorer_config
+    else:
+        return None, {}
+
+    if cfg.get("delegated", False):
+        return None, {}
+
+    if scorer_name in DEFAULT_SCORERS:
+        return scorer_name, cfg
+
+    target_type = cfg.get("type")
+    inner_cfg = cfg
+    if not target_type:
+        for default_type in DEFAULT_SCORERS:
+            nested = cfg.get(default_type)
+            if isinstance(nested, dict):
+                target_type = default_type
+                inner_cfg = nested
+                break
+
+    if isinstance(target_type, str) and target_type in DEFAULT_SCORERS:
+        return target_type, inner_cfg
+    return None, {}
+
+
+def configured_host_scorers(config: Any) -> list[str]:
+    """Returns sorted host-executed scorer types requested by `config`."""
+    if not isinstance(config, dict):
+        return []
+    scorers = config.get("scorers")
+    if not isinstance(scorers, dict):
+        return []
+    found: set[str] = set()
+    for scorer_name, scorer_cfg in scorers.items():
+        scorer_type, _ = resolve_scorer_type(scorer_name, scorer_cfg)
+        if scorer_type in HOST_EXECUTED_SCORERS:
+            found.add(scorer_type)
+    return sorted(found)
+
+
 def get_scorer_instance(
     scorer_name: str,
     scorer_config: dict,
@@ -166,46 +237,27 @@ def get_scorer_instance(
             )
         ]
 
-    # Direct match in global DEFAULT_SCORERS map
+    target_type, cfg = resolve_scorer_type(scorer_name, scorer_config)
+    if target_type is None:
+        return []
+
+    base_instances = _build_instances(
+        DEFAULT_SCORERS[target_type],
+        cfg,
+        experiment_config,
+        eval_output_item,
+        global_models,
+    )
     if scorer_name in DEFAULT_SCORERS:
-        return _build_instances(
-            DEFAULT_SCORERS[scorer_name],
-            scorer_config,
-            experiment_config,
-            eval_output_item,
-            global_models,
+        return base_instances
+
+    custom_name = scorer_config.get("scorer_name") or scorer_name
+    return [
+        namedscorer.NamedScorer(
+            name=custom_name, base_scorer=base, target_type=target_type
         )
-
-    # Named Scorer: check `type` attribute or nested type dictionary
-    target_type = scorer_config.get("type")
-    cfg = scorer_config
-    if not target_type:
-        for default_type in DEFAULT_SCORERS:
-            if (
-                default_type in scorer_config
-                and isinstance(scorer_config[default_type], dict)
-            ):
-                target_type = default_type
-                cfg = scorer_config[default_type]
-                break
-
-    if target_type and target_type in DEFAULT_SCORERS:
-        base_instances = _build_instances(
-            DEFAULT_SCORERS[target_type],
-            cfg,
-            experiment_config,
-            eval_output_item,
-            global_models,
-        )
-        custom_name = scorer_config.get("scorer_name") or scorer_name
-        return [
-            namedscorer.NamedScorer(
-                name=custom_name, base_scorer=base, target_type=target_type
-            )
-            for base in base_instances
-        ]
-
-    return []
+        for base in base_instances
+    ]
 
 
 def construction_error_metric_name(scorer_name: str, config: dict) -> str:
@@ -320,6 +372,8 @@ def compare(
                         else:
                             score, logs = result
                             rows = [(comp.name, score, logs, None)]
+                except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                    raise
                 except Exception as exc:
                     # Preserve the existing comparison-error convention.
                     rows = [(comp.name, 0, None, exc)]
@@ -343,6 +397,8 @@ def compare(
                         "job_id": eval_output_item["job_id"],
                     })
                     staged.append(record)
+            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                raise
             except Exception as exc:
                 logging.exception("Scorer %s could not serialize result", comp.name)
                 staged = [_scorer_error_row(eval_output_item, comp.name, exc)]

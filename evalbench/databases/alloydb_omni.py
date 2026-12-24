@@ -1,6 +1,7 @@
 
 from .db import DB
 from .postgres import PGDB
+from util.secretauth import SecretNotPermittedError
 import sqlalchemy
 import pg8000
 from sqlalchemy.pool import NullPool
@@ -12,6 +13,10 @@ class AlloyDBOmni(PGDB):
         Initializes the AlloyDB connection, overriding the PGDB's
         default Google Cloud SQL connection mechanism.
         """
+        if db_config.get("secret_manager_path") and not db_config.get("password"):
+            raise SecretNotPermittedError(
+                "secret_manager_path is not permitted for db_type 'alloydb_omni'."
+            )
         super().__init__(db_config)
         self.nl_config = db_config['nl_config']
         self.host = db_config.get("host", "localhost")

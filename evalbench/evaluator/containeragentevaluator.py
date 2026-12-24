@@ -54,6 +54,10 @@ from container.spec import (
 )
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from util.config import get_eval_case_timeout, load_yaml_config
 from util.context import (
     confined_session_dir_var,
@@ -565,15 +569,19 @@ class ContainerAgentEvaluator:
             index = active_indices[0]
             try:
                 scored[index] = score_one(rows_by_case[index])
+            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                raise
             except Exception as e:
                 record_error(index, e)
             return scored, errors
 
         max_workers = min(len(active_indices), _SERVER_SCORING_MAX_WORKERS)
-        with concurrent.futures.ThreadPoolExecutor(
+        pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="evalbench-container-score",
-        ) as pool:
+        )
+        abort_fast = False
+        try:
             futures = {
                 pool.submit(
                     contextvars.copy_context().run,
@@ -586,8 +594,18 @@ class ContainerAgentEvaluator:
                 index = futures[future]
                 try:
                     scored[index] = future.result()
+                except (
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                ):
+                    abort_fast = True
+                    for pending in futures:
+                        pending.cancel()
+                    raise
                 except Exception as e:
                     record_error(index, e)
+        finally:
+            pool.shutdown(wait=not abort_fast, cancel_futures=abort_fast)
         return scored, errors
 
     @staticmethod

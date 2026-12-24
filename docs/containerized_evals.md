@@ -131,7 +131,7 @@ All other containerization settings — including `worker_pools`, `max_concurren
 | Failed Job retention | Kept for `900s` (`ttl_seconds_after_finished`) | Successful Jobs are deleted immediately |
 | Image-pull / unschedulable grace | `300s` / `600s` | Allows cold-start pulls and scale-from-zero node provisioning |
 
-Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` from the server environment when set.
+By default, case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `EVALBENCH_CUSTOM_CLASS_MODULES` when the server sets them. They also inherit the [Secret Manager policy](eval_server.md#limit-secret-manager-access): `EVALBENCH_SECRET_CHECK`, `EVALBENCH_ALLOWED_DB_SECRETS`, and `EVALBENCH_ALLOWED_MODEL_SECRETS`.
 
 ### Server and local CLI environment variables
 
@@ -162,7 +162,7 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
   kubectl -n <namespace> set env deployment/<eval-server-deployment> \
     EVALBENCH_CONTAINERIZATION_ENABLED=false
   ```
-  To re-enable containerization, remove the variable with `EVALBENCH_CONTAINERIZATION_ENABLED-`. Leave this variable out of the Deployment manifest so future deploys do not overwrite an active rollback. Updating an environment variable restarts the singleton eval server pod (`replicas: 1`, `strategy: Recreate`) and terminates in-flight runs and case Jobs. Fallback runs record `containerization: false` and `containerization_disabled_by_env: true` in reported configs. `EvalConfig` and orchestrator validation still reject unsupported configs. Unrecognized values log an `ERROR` at server startup and fail containerized `Eval` RPCs with gRPC `INTERNAL` before `set_up_script` runs, while in-process RPCs continue to work.
+  To re-enable containerization, remove the variable with `EVALBENCH_CONTAINERIZATION_ENABLED-`. Leave this variable out of the Deployment manifest so future deploys do not overwrite an active rollback. Updating an environment variable restarts the singleton eval server pod (`replicas: 1`, `strategy: Recreate`) and terminates in-flight runs and case Jobs. Fallback runs record `containerization: false` and `containerization_disabled_by_env: true` in reported configs. On an `EVALBENCH_CALLER_CHECK=enforce` cluster, disabling `EVALBENCH_CONTAINERIZATION_ENABLED` blocks `dataform_compile`, `dataform_run`, `dbt_compile`, and `dbt_run` unless they are opted in via `EVALBENCH_ALLOWED_HOST_SCORERS` and `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS`. `EvalConfig` and orchestrator validation still reject unsupported configs. Unrecognized values log an `ERROR` at server startup and fail containerized `Eval` RPCs with gRPC `INTERNAL` before `set_up_script` runs, while in-process RPCs continue to work.
 - **Unshippable local inputs:** Uploaded session directories, binary files, and files over 256 KiB fail up front with an error. In server mode, out-of-session paths, symlinks, hard links, and non-regular files (such as FIFOs) are also rejected. `resolved_work_dir` is re-rooted to `/tmp/evalbench-work/<case_id>` without copying host files (a non-empty work dir logs a warning).
 
 ## Troubleshooting

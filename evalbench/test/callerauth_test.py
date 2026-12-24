@@ -54,8 +54,11 @@ class TestCallerPolicy(unittest.TestCase):
         self.assertFalse(policy.enforce)
         self.assertEqual(policy.allowed_callers, frozenset())
         self.assertEqual(policy.script_allowed_callers, frozenset())
+        self.assertEqual(policy.allowed_host_scorers, frozenset())
+        self.assertEqual(policy.host_scorer_allowed_callers, frozenset())
         self.assertFalse(policy.permits(_CALLER))
         self.assertFalse(policy.permits_scripts(_CALLER))
+        self.assertFalse(policy.permits_host_scorer(_CALLER, "python_scorer"))
 
     def test_reads_the_mode_and_the_callers(self):
         policy = CallerPolicy.from_env({
@@ -138,6 +141,40 @@ class TestCallerPolicy(unittest.TestCase):
         policy = CallerPolicy.from_env(
             {callerauth.CALLER_CHECK_SETTING: "log"})
         self.assertFalse(policy.enforce)
+
+    def test_host_scorer_policy_parsing_and_permits(self):
+        policy = CallerPolicy.from_env({
+            callerauth.CALLER_CHECK_SETTING: "enforce",
+            callerauth.ALLOWED_CALLERS_SETTING: f"{_CALLER}, {_OTHER}",
+            callerauth.ALLOWED_HOST_SCORERS_SETTING: (
+                " python_scorer ,, dataform_compile "
+            ),
+            callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING: (
+                f" {_CALLER} , {_STRANGER} "
+            ),
+        })
+        self.assertEqual(
+            policy.allowed_host_scorers,
+            frozenset({"python_scorer", "dataform_compile"}),
+        )
+        self.assertTrue(policy.permits_host_scorer(_CALLER, "python_scorer"))
+        self.assertTrue(
+            policy.permits_host_scorer(_CALLER, "dataform_compile")
+        )
+        self.assertFalse(policy.permits_host_scorer(_CALLER, "dbt_run"))
+        self.assertFalse(policy.permits_host_scorer(_OTHER, "python_scorer"))
+        self.assertFalse(policy.permits_host_scorer(_STRANGER, "python_scorer"))
+        self.assertFalse(policy.permits_host_scorer(None, "python_scorer"))
+
+    def test_rejects_unknown_host_scorer_names(self):
+        with self.assertRaisesRegex(
+            ValueError, callerauth.ALLOWED_HOST_SCORERS_SETTING
+        ):
+            CallerPolicy.from_env({
+                callerauth.ALLOWED_HOST_SCORERS_SETTING: (
+                    "python_scorer, exact_match"
+                ),
+            })
 
 
 if __name__ == "__main__":

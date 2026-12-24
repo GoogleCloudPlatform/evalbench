@@ -17,7 +17,11 @@ from typing import Any, Tuple
 
 from generators.models import get_generator
 from generators.models.agent_cli import AgentCliGenerator
-from generators.models.mcp_client import McpToolsError
+from generators.models.mcp_client import (
+    McpToolsError,
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from generators.models.skills_catalog import SkillCatalogError, resolve_skills
 from scorers.comparator import Comparator
 from scorers.dataset_quality.composition import CompositionScorer
@@ -130,6 +134,8 @@ class DatasetQualityScorer(Comparator):
         setup = load_yaml_config(self.model_config_path).get("setup") or {}
         try:
             tools = self._fetch_tools(setup)
+        except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            raise
         except McpToolsError as e:
             # Every sub-scorer reads the tool catalog, so nothing is left to grade.
             logging.error("dataset_quality: capability discovery failed: %s", e)
@@ -325,6 +331,8 @@ class DatasetQualityScorer(Comparator):
                 tools = AgentCliGenerator.fetch_mcp_tools(
                     mcp_servers, self.tools_timeout
                 )
+            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                raise
             except McpToolsError:
                 if attempt == _TOOL_FETCH_ATTEMPTS:
                     raise
