@@ -27,6 +27,8 @@ from reporting import get_reporters
 import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import (
+    MAX_YAML_RESOURCE_BYTES as _MAX_YAML_RESOURCE_BYTES,
+    iter_yaml_config_fields,
     allow_yaml_env_var,
     update_google3_relative_paths,
     set_session_configs,
@@ -67,7 +69,6 @@ from container.pool_router import SlotWaitTimedOut
 from container.spec import (
     MAX_SHIPPED_RESOURCE_BYTES,
     MODEL_CONFIG_KEYS,
-    SESSION_ROOTS,
     partition_scorers,
 )
 from scorers.score import configured_host_scorers
@@ -404,32 +405,22 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
                 "The session belongs to a different caller.")
 
 
-_YAML_CONFIG_KEYS = frozenset({
-    "model_config",
-    "simulated_user_model_config",
-    "vuser_model_config",
-    "tools_generator_config",
-    "database_configs",
-    "endpoints_config",
-    "exceptions_config",
-})
-
-
 def _referenced_yaml_paths(config) -> set[str]:
-    """Collects resource paths referenced by keys loaded as YAML configs."""
+    """Returns non-empty YAML paths after it checks each field's shape."""
     paths: set[str] = set()
-    if isinstance(config, dict):
-        for key, value in config.items():
-            if key in _YAML_CONFIG_KEYS:
-                if isinstance(value, str):
-                    paths.add(value)
-                elif isinstance(value, list):
-                    paths.update(item for item in value if isinstance(item, str))
-            else:
-                paths.update(_referenced_yaml_paths(value))
-    elif isinstance(config, list):
-        for item in config:
-            paths.update(_referenced_yaml_paths(item))
+    for mapping, key in iter_yaml_config_fields(config):
+        value = mapping[key]
+        if value is None or value == "":
+            continue
+        if key == "database_configs":
+            values = value
+            if not isinstance(values, list):
+                raise ValueError("database_configs must be a list of paths.")
+        else:
+            values = [value]
+        if any(not isinstance(path, str) or not path.strip() for path in values):
+            raise ValueError(f"{key} must contain non-empty file paths.")
+        paths.update(values)
     return paths
 
 
@@ -777,9 +768,6 @@ _EVAL_CONFIG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 
 
-# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py without importing
-# eval_server (whose top-level logging setup mutates the absl handler).
-_MAX_YAML_RESOURCE_BYTES = 32 * 1024 * 1024
 _SESSION_PATH_CONFINEMENT_MESSAGE = (
     "Configured path must stay inside the session directory."
 )
@@ -804,41 +792,15 @@ def _resolve_rpc_session_dir(session_id: object) -> str:
     return os.path.normpath(os.path.join(SESSION_RESOURCES_PATH, valid_id))
 
 
-def _is_session_scoped_path(path: str) -> bool:
-    """Returns True if `path` targets a session resource root or `google3/`."""
-    if not path:
-        return False
-    if _has_invalid_fs_chars(path):
-        return True
-    if path.startswith("google3/") or path.startswith(SESSION_ROOTS):
-        return True
-    norm_root = os.path.normpath(os.path.abspath(SESSION_RESOURCES_PATH))
-    roots = [norm_root]
-    for sroot in SESSION_ROOTS:
-        trimmed = os.path.normpath(sroot)
-        if trimmed not in roots:
-            roots.append(trimmed)
-    for root in roots:
-        if path == root or path.startswith(root + os.sep):
-            return True
-        stripped = root.lstrip("/")
-        if stripped and (
-            path == "//" + stripped or path.startswith("//" + stripped + "/")
-        ):
-            return True
-    # Resolve relative paths against cwd too (matching util.config.load_yaml_config)
-    # so `../tmp_sessions/<victim>/...` cannot bypass session confinement.
-    abs_path = os.path.abspath(path)
-    real_path = os.path.realpath(path)
-    for root in roots:
-        for resolved_root in (root, os.path.realpath(root)):
-            for candidate in (abs_path, real_path):
-                try:
-                    if os.path.commonpath([resolved_root, candidate]) == resolved_root:
-                        return True
-                except ValueError:
-                    continue
-    return False
+def _parse_client_yaml(content: bytes | str):
+    """Parses client YAML without logging snippets from the input."""
+    try:
+        if isinstance(content, bytes):
+            content = content.decode("utf-8")
+        return yaml.safe_load(content)
+    except (UnicodeDecodeError, yaml.YAMLError, RecursionError) as e:
+        logging.warning("EvalConfig rejected invalid YAML.")
+        raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
 
 
 def _apply_eval_config(
@@ -849,11 +811,7 @@ def _apply_eval_config(
 ) -> None:
     """Validates, rewrites, and writes EvalConfig resources off the event loop."""
     resource_map = {r.address: r.address for r in request.resources}
-    try:
-        experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError) as e:
-        logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
-        raise _InvalidEvalConfigError(str(e)) from e
+    experiment_config = _parse_client_yaml(request.yaml_config)
     if not isinstance(experiment_config, dict):
         logging.warning(
             "EvalConfig rejected non-mapping run config YAML: %s",
@@ -894,29 +852,17 @@ def _apply_eval_config(
         logging.warning("EvalConfig rejected invalid session_id %r.", session_id)
         raise _InvalidEvalConfigError("Missing or invalid session_id") from e
 
-    # Inspect raw referenced paths before rewriting or normpath so `..`
-    # segments (e.g. `google3/../../<own_sid>/x`) and NUL bytes cannot hide.
-    raw_referenced_yaml = _referenced_yaml_paths(experiment_config)
-    raw_top_level_models = (
-        {
-            key: experiment_config[key]
-            for key in MODEL_CONFIG_KEYS
-            if key in experiment_config
-        }
-        if isinstance(experiment_config, dict)
-        else {}
-    )
-    for raw_path in raw_referenced_yaml:
-        if _has_invalid_fs_chars(raw_path):
-            logging.warning(
-                "EvalConfig rejected config path with invalid characters."
-            )
-            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
-        if raw_path.startswith("google3/") and ".." in pathlib.PurePath(raw_path).parts:
-            logging.warning(
-                "EvalConfig rejected config path with traversal: %r", raw_path
-            )
-            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+    try:
+        raw_referenced_yaml = _referenced_yaml_paths(experiment_config)
+    except ValueError as e:
+        logging.warning("EvalConfig rejected the shape of a YAML path field.")
+        raise _InvalidEvalConfigError(str(e)) from e
+    if any(
+        _has_invalid_fs_chars(path) or ".." in pathlib.PurePath(path).parts
+        for path in raw_referenced_yaml
+    ):
+        logging.warning("EvalConfig rejected an invalid YAML config path.")
+        raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
 
     update_google3_relative_paths(experiment_config, session_id, resource_map)
     try:
@@ -930,164 +876,108 @@ def _apply_eval_config(
         logging.warning(f"EvalConfig rejected dataset path: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
 
-    # Confine top-level model configs for containerized runs before
-    # set_session_configs or write_resource_files touch disk.
-    is_containerized = isinstance(
-        experiment_config, dict
-    ) and containerization_requested(experiment_config)
-    container_model_canonical_paths: set[str] = set()
-    if is_containerized:
-        for key, raw_val in raw_top_level_models.items():
-            if not isinstance(raw_val, str) or (
-                key == "simulated_user_model_config" and not raw_val
-            ):
-                continue
-            post_val = experiment_config.get(key)
-            if (
-                _has_invalid_fs_chars(raw_val)
-                or ".." in pathlib.PurePath(raw_val).parts
-            ):
-                logging.warning(
-                    "EvalConfig rejected containerized %s path: %r",
-                    key,
-                    raw_val,
-                )
-                raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
-            try:
-                canonical_model = safe_session_path(session_dir, post_val)
-            except SessionPathConfinementError as e:
-                logging.warning(
-                    "EvalConfig rejected containerized %s path %r: %s",
-                    key,
-                    post_val,
-                    e,
-                )
-                raise _InvalidEvalConfigError(
-                    _SESSION_PATH_CONFINEMENT_MESSAGE
-                ) from e
-            container_model_canonical_paths.add(canonical_model)
-
     post_referenced_yaml = _referenced_yaml_paths(experiment_config)
-    for ref_path in post_referenced_yaml:
-        if _has_invalid_fs_chars(ref_path):
-            logging.warning(
-                "EvalConfig rejected config path with invalid characters."
-            )
+    try:
+        canonical_by_path = {
+            path: safe_session_path(session_dir, path)
+            for path in post_referenced_yaml
+        }
+    except SessionPathConfinementError as e:
+        logging.warning("EvalConfig rejected a YAML config path.")
+        raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE) from e
+
+    container_model_paths = set()
+    if containerization_requested(experiment_config):
+        if experiment_config.get("model_config") == "":
+            logging.warning("EvalConfig rejected an empty model config path.")
             raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
-    # Used only to match uploaded non-.yaml resource names, never for
-    # confinement checks or joining bare relative paths to `session_dir`.
-    # Do not call realpath on unvalidated paths here (avoids symlink oracles).
-    norm_post_referenced_yaml = {
-        os.path.normpath(path) for path in post_referenced_yaml
-    }
-    validated_yaml_paths: set[str] = set()
+        container_model_paths = {
+            canonical_by_path[path]
+            for key in MODEL_CONFIG_KEYS
+            if (path := experiment_config.get(key)) in canonical_by_path
+        }
+
+    def max_yaml_bytes(path):
+        if path in container_model_paths:
+            return MAX_SHIPPED_RESOURCE_BYTES
+        return _MAX_YAML_RESOURCE_BYTES
+
+    referenced_paths = set(canonical_by_path.values())
+    yaml_by_resource = {}
     for resource in request.resources:
         if _has_invalid_fs_chars(resource.address):
-            logging.warning(
-                "EvalConfig rejected resource address with invalid characters."
-            )
+            logging.warning("EvalConfig rejected an invalid resource address.")
             raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
         try:
             safe_resource = safe_resource_path(session_id, resource.address)
         except ValueError as e:
             logging.warning("EvalConfig rejected resources: %s", e)
             raise _InvalidEvalConfigError(str(e)) from e
-        resource_path = os.path.normpath(
-            os.path.join(session_dir, resource.address)
-        )
-        if (
+        if not (
             resource.address.lower().endswith((".yaml", ".yml"))
             or resource.address in raw_referenced_yaml
-            or resource_path in norm_post_referenced_yaml
-            or safe_resource in norm_post_referenced_yaml
+            or safe_resource in referenced_paths
         ):
-            if (
-                is_containerized
-                and safe_resource in container_model_canonical_paths
-                and len(resource.content) > MAX_SHIPPED_RESOURCE_BYTES
-            ):
-                logging.warning(
-                    "EvalConfig rejected oversized YAML resource %r "
-                    "(%d bytes).",
-                    resource.address,
-                    len(resource.content),
-                )
-                raise _InvalidEvalConfigError(
-                    f"YAML resource exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes."
-                )
-            try:
-                yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
-            except (UnicodeDecodeError, yaml.YAMLError) as e:
-                logging.warning(
-                    f"EvalConfig rejected invalid YAML resource "
-                    f"{resource.address!r}: {e}")
-                raise _InvalidEvalConfigError(str(e)) from e
-            validated_yaml_paths.add(safe_resource)
-            update_google3_relative_paths(
-                yaml_config, session_id, resource_map)
-            resource.content = yaml.dump(yaml_config).encode("utf-8")
-    for ref_path in post_referenced_yaml:
-        if not _is_session_scoped_path(ref_path):
             continue
-        try:
-            canonical = safe_session_path(session_dir, ref_path)
-        except SessionPathConfinementError as e:
-            logging.warning(
-                "EvalConfig rejected confined YAML resource %r: %s",
-                ref_path,
-                e,
-            )
-            raise _InvalidEvalConfigError(
-                _SESSION_PATH_CONFINEMENT_MESSAGE
-            ) from e
-        if canonical in validated_yaml_paths:
-            continue
-        max_bytes = (
-            MAX_SHIPPED_RESOURCE_BYTES
-            if (is_containerized and canonical in container_model_canonical_paths)
-            else _MAX_YAML_RESOURCE_BYTES
-        )
-        try:
-            content = read_confined_text(
-                session_dir, ref_path, max_bytes=max_bytes
-            )
-            yaml.safe_load(content)
-        except FileNotFoundError:
-            continue
-        except (SessionPathConfinementError, IsADirectoryError) as e:
-            logging.warning(
-                "EvalConfig rejected confined YAML resource %r: %s",
-                ref_path,
-                e,
-            )
-            raise _InvalidEvalConfigError(
-                _SESSION_PATH_CONFINEMENT_MESSAGE
-            ) from e
-        except ConfinedFileTooLargeError as e:
-            logging.warning(
-                "EvalConfig rejected oversized YAML resource %r: %s",
-                ref_path,
-                e,
-            )
+        max_bytes = max_yaml_bytes(safe_resource)
+        if len(resource.content) > max_bytes:
+            logging.warning("EvalConfig rejected an oversized YAML resource.")
             raise _InvalidEvalConfigError(
                 f"YAML resource exceeds {max_bytes} bytes."
-            ) from e
-        except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logging.warning(
-                f"EvalConfig rejected invalid YAML resource "
-                f"{ref_path!r}: {e}")
-            raise _InvalidEvalConfigError(str(e)) from e
-    session = SESSIONMANAGER.get_session(session_id)
+            )
+        yaml_config = _parse_client_yaml(resource.content)
+        update_google3_relative_paths(yaml_config, session_id, resource_map)
+        content = yaml.safe_dump(yaml_config).encode("utf-8")
+        if len(content) > max_bytes:
+            logging.warning("EvalConfig rejected an oversized YAML resource.")
+            raise _InvalidEvalConfigError(
+                f"YAML resource exceeds {max_bytes} bytes."
+            )
+        yaml_by_resource[safe_resource] = yaml_config
+        resource.content = content
+
+    # Prepare the new config from the same YAML that passed validation.
+    # Do not write uploads or replace the live config if preparation fails.
+    yaml_configs = {}
+    for path, canonical in canonical_by_path.items():
+        if canonical not in yaml_by_resource:
+            max_bytes = max_yaml_bytes(canonical)
+            try:
+                content = read_confined_text(
+                    session_dir, path, max_bytes=max_bytes
+                )
+            except ConfinedFileTooLargeError as e:
+                logging.warning("EvalConfig rejected an oversized YAML file.")
+                raise _InvalidEvalConfigError(
+                    f"YAML resource exceeds {max_bytes} bytes."
+                ) from e
+            except (SessionPathConfinementError, OSError) as e:
+                logging.warning("EvalConfig could not read a YAML config file.")
+                raise _InvalidEvalConfigError(
+                    _SESSION_PATH_CONFINEMENT_MESSAGE
+                ) from e
+            except UnicodeDecodeError as e:
+                logging.warning("EvalConfig rejected invalid UTF-8 in YAML.")
+                raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
+            yaml_by_resource[canonical] = _parse_client_yaml(content)
+        yaml_configs[path] = yaml_by_resource[canonical]
+
+    prepared_session = {}
+    try:
+        set_session_configs(
+            prepared_session, experiment_config, yaml_configs=yaml_configs
+        )
+    except (AttributeError, TypeError, ValueError) as e:
+        logging.warning("EvalConfig rejected the YAML config contents.")
+        raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
     try:
         SESSIONMANAGER.write_resource_files(session_id, request.resources)
     except ValueError as e:
-        logging.warning(f"EvalConfig rejected resources: {e}")
+        logging.warning("EvalConfig rejected resources: %s", e)
         raise _InvalidEvalConfigError(str(e)) from e
-    try:
-        set_session_configs(session, experiment_config, expand_env=False)
-    except (UnicodeDecodeError, yaml.YAMLError) as e:
-        logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
-        raise _InvalidEvalConfigError(str(e)) from e
+    session = SESSIONMANAGER.get_session(session_id)
+    session.pop("model_config", None)
+    session.update(prepared_session)
 
 
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):

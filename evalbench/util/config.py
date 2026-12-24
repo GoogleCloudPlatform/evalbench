@@ -13,6 +13,8 @@ from typing import List, Optional
 from pyaml_env import parse_config
 import pandas as pd
 import yaml
+from .context import confined_session_dir_var
+from .safepath import SessionPathConfinementError, read_confined_text
 from .sessionmgr import SESSION_RESOURCES_PATH
 from google.protobuf import text_format
 
@@ -20,6 +22,37 @@ logging.getLogger().setLevel(logging.INFO)
 
 allow_yaml_env_var = contextvars.ContextVar("allow_yaml_env", default=True)
 _yaml_env_expansion_disabled = False
+
+# Matches the gRPC request limit. Container model configs have a lower limit.
+MAX_YAML_RESOURCE_BYTES = 32 * 1024 * 1024
+YAML_CONFIG_KEYS = frozenset({
+    "model_config",
+    "simulated_user_model_config",
+    "vuser_model_config",
+    "tools_generator_config",
+    "database_configs",
+    "endpoints_config",
+    "exceptions_config",
+})
+
+
+def iter_yaml_config_fields(config):
+    """Yields the mapping and key for each YAML path field in a run config."""
+    seen = set()
+    pending = [config]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in YAML_CONFIG_KEYS:
+                    yield node, key
+                else:
+                    pending.append(value)
+        else:
+            pending.extend(node)
 
 
 def disable_yaml_env_expansion() -> None:
@@ -61,6 +94,16 @@ def _make_env_safe_loader():
 
 
 def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
+    session_dir = confined_session_dir_var.get()
+    if session_dir is not None:
+        try:
+            return yaml.safe_load(read_confined_text(
+                session_dir, yaml_file, max_bytes=MAX_YAML_RESOURCE_BYTES
+            ))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as e:
+            raise SessionPathConfinementError(
+                "Cannot load a valid YAML file inside the session directory."
+            ) from e
     current_directory = os.getcwd()
     path = os.path.join(current_directory, yaml_file)
     should_expand = (
@@ -295,44 +338,22 @@ def with_containerization_override(
 def update_google3_relative_paths(
     experiment_config: dict, session_id: str, resource_map: dict
 ):
-    if isinstance(experiment_config, dict):
-        for key, value in experiment_config.items():
-            if isinstance(value, dict):
-                update_google3_relative_paths(value, session_id, resource_map)
-            elif isinstance(value, list):
-                values = []
-                for sub_value in value:
-                    if isinstance(sub_value,
-                                  str) and sub_value.startswith("google3/"):
-                        values.append(get_google3_relative_path(
-                            sub_value, session_id))
-                    elif isinstance(sub_value, str) and sub_value in resource_map:
-                        values.append(
-                            os.path.join(
-                                SESSION_RESOURCES_PATH,
-                                session_id,
-                                resource_map[sub_value],
-                            )
-                        )
-                    elif isinstance(sub_value, dict):
-                        for k, v in sub_value.items():
-                            if isinstance(v, str) and v.startswith("google3/"):
-                                sub_value[k] = get_google3_relative_path(
-                                    v, session_id
-                                )
-                        values.append(sub_value)
-                    else:
-                        values.append(sub_value)
-                experiment_config[key] = values
+    pending = [experiment_config]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        items = node.items() if isinstance(node, dict) else enumerate(node)
+        for key, value in items:
+            if isinstance(value, (dict, list)):
+                pending.append(value)
             elif isinstance(value, str) and value.startswith("google3/"):
-                experiment_config[key] = get_google3_relative_path(
-                    experiment_config[key], session_id
-                )
+                node[key] = get_google3_relative_path(value, session_id)
             elif isinstance(value, str) and value in resource_map:
-                experiment_config[key] = os.path.join(
-                    SESSION_RESOURCES_PATH,
-                    session_id,
-                    resource_map[value],
+                node[key] = get_google3_relative_path(
+                    resource_map[value], session_id
                 )
 
 
@@ -345,7 +366,8 @@ def get_google3_relative_path(value, session_id):
 
 
 def set_session_configs(
-    session, experiment_config: dict, expand_env: Optional[bool] = None
+    session, experiment_config: dict, expand_env: Optional[bool] = None,
+    *, yaml_configs: Optional[dict] = None,
 ):
     session["config"] = experiment_config
     # Always set dataset_config so callers can subscript it unconditionally. Some
@@ -366,13 +388,17 @@ def set_session_configs(
         and len(experiment_config["database_configs"])
     ):
         session["db_configs"] = breakdown_db_configs_by_dialect(
-            experiment_config["database_configs"], expand_env=expand_env
+            experiment_config["database_configs"], expand_env=expand_env,
+            yaml_configs=yaml_configs,
         )
     else:
         session["db_configs"] = []
     if "model_config" in experiment_config and experiment_config["model_config"]:
-        session["model_config"] = load_yaml_config(
-            experiment_config["model_config"], expand_env=expand_env)
+        model_path = experiment_config["model_config"]
+        session["model_config"] = (
+            yaml_configs[model_path] if yaml_configs is not None
+            else load_yaml_config(model_path, expand_env=expand_env)
+        )
     session["setup_config"] = {}
     if "setup_directory" in experiment_config and experiment_config["setup_directory"]:
         session["setup_config"]["setup_directory"] = experiment_config[
@@ -388,11 +414,15 @@ def generate_key(length=12):
 
 
 def breakdown_db_configs_by_dialect(
-    db_configs: list[dict], expand_env: Optional[bool] = None
+    db_configs: list[dict], expand_env: Optional[bool] = None,
+    *, yaml_configs: Optional[dict] = None,
 ):
     db_configs_by_dialect = {}
     for db_config_yaml in db_configs:
-        db_config = load_yaml_config(db_config_yaml, expand_env=expand_env)
+        db_config = (
+            yaml_configs[db_config_yaml] if yaml_configs is not None
+            else load_yaml_config(db_config_yaml, expand_env=expand_env)
+        )
         if not db_config:
             continue
         dialect = db_config.get("dialect")

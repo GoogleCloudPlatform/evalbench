@@ -36,6 +36,7 @@ CSV or BigQuery writes itself.
 
 import collections
 import concurrent.futures
+import contextvars
 import datetime
 import json
 import logging
@@ -361,7 +362,9 @@ class McpReadabilityOrchestrator(Orchestrator):
         outcomes: list = [None] * len(endpoints)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(self._check_endpoint, ep): (i, ep)
+                pool.submit(
+                    contextvars.copy_context().run, self._check_endpoint, ep
+                ): (i, ep)
                 for i, ep in enumerate(endpoints)
             }
             for future in concurrent.futures.as_completed(futures):

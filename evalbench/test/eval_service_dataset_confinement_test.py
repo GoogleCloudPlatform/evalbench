@@ -716,7 +716,11 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             )
             addresses = [r.address for r in smoke_req.resources]
             self.assertEqual(
-                addresses, [".ci/release/release_smoke.evalset.json"]
+                set(addresses), {
+                    ".ci/release/release_smoke.evalset.json",
+                    "datasets/bat/db_configs/sqlite.yaml",
+                    "datasets/model_configs/gemini_4_neon_model.yaml",
+                }
             )
             with patch.dict(
                 os.environ,

@@ -10,6 +10,7 @@ sub-scores up into a single weighted global score + letter grade.
 """
 
 import concurrent.futures
+import contextvars
 import json
 import logging
 import time
@@ -269,7 +270,10 @@ class DatasetQualityScorer(Comparator):
         )
         contributions = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(s.run, context): s for s in self.scorers}
+            futures = {
+                pool.submit(contextvars.copy_context().run, s.run, context): s
+                for s in self.scorers
+            }
             for done, future in enumerate(
                 concurrent.futures.as_completed(futures), start=1
             ):
