@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
 from absl import logging
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 import contextlib
 import contextvars
 import functools
@@ -21,6 +21,7 @@ import queue
 from dataset.dataset import load_json
 from dataset import evalinput
 from evaluator import get_orchestrator, get_streaming_orchestrator
+from evaluator.streamingorchestrator import StreamingOrchestrator
 
 import reporting.report as report
 from reporting import get_reporters
@@ -53,7 +54,7 @@ from util.sessionmgr import (
     safe_script_path,
     validate_session_id,
 )
-from util.eval_executor import get_container_eval_executor, get_eval_executor
+from util.eval_executor import EvalExecutor, get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
     CONTAINERIZATION_ENABLED_ENV,
@@ -162,7 +163,9 @@ class SetUpScriptError(Exception):
             "setup_execution.log of the session directory.")
 
 
-def _run_if_active(cancelled, session, fn, *args):
+def _run_if_active(
+    cancelled: threading.Event, session: dict, fn: Callable[..., Any], *args: Any
+) -> Any:
     # Shielding keeps queued futures alive too. Do not start new work for a
     # caller that left while the executor was full.
     if cancelled.is_set() or session.get("tombstone"):
@@ -176,9 +179,9 @@ async def _run_script_off_loop(
     label: str,
     timeout_seconds: float,
     *,
-    executor,
-    cancelled,
-    session,
+    executor: EvalExecutor,
+    cancelled: threading.Event,
+    session: dict,
 ) -> int:
     """Runs the setup script on the evaluation thread pool.
 
@@ -764,15 +767,15 @@ async def _run_tear_down_script_off_loop(
     session_dir: Optional[str],
     timeout_seconds: float,
     *,
-    executor,
-    session,
+    executor: EvalExecutor,
+    session: dict,
 ) -> None:
     """Runs tear_down_script on the chosen evaluation thread pool."""
     # A run without the script has no work for the pool.
     if not config or not config.get("tear_down_script"):
         return
 
-    def teardown():
+    def teardown() -> None:
         # Check after the executor queue: the active-session cap can expire
         # while we wait, and the same path could belong to another session.
         if not session.get("tombstone"):
@@ -785,13 +788,22 @@ async def _run_tear_down_script_off_loop(
 _CANCEL_GRACE_SECONDS = 5
 
 
-async def _finish_stream(tasks, evaluator, executor):
+async def _finish_stream(
+    tasks: list[asyncio.Future[None]],
+    evaluator: StreamingOrchestrator,
+    executor: EvalExecutor,
+) -> list[BaseException | None]:
     results = await asyncio.gather(*tasks, return_exceptions=True)
     await executor.run(evaluator.cleanup)
     return results
 
 
-async def _finish_eval(setup, worker, completed, teardown):
+async def _finish_eval(
+    setup: Optional[asyncio.Task[int]],
+    worker: Optional[asyncio.Future[Any]],
+    completed: bool,
+    teardown: Callable[[], Awaitable[None]],
+) -> None:
     """Drain submitted work before running the session's teardown script."""
     if setup is not None:
         try:
@@ -812,7 +824,9 @@ async def _finish_eval(setup, worker, completed, teardown):
         logging.warning("Eval teardown failed: %s", type(error).__name__)
 
 
-async def _wait_for_cleanup(cleanup, rpc_cancelled, completed):
+async def _wait_for_cleanup(
+    cleanup: asyncio.Task[None], rpc_cancelled: threading.Event, completed: bool
+) -> None:
     """Wait normally, but bound the RPC's wait after caller cancellation."""
     try:
         if not rpc_cancelled.is_set():
@@ -1165,7 +1179,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> None:
         super().__init__()
         self.caller_policy = caller_policy
-        self._pending_cleanups: set[asyncio.Task] = set()
+        self._pending_cleanups: set[asyncio.Task[None]] = set()
         logging.info("EvalBench v1.0.0")
         # Validate server script timeout setting at startup so bad values fail fast.
         server_script_timeout_seconds()
@@ -1556,6 +1570,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         config,
                         has_summary=bool(config.get("summary_in_response")),
                     ),
+                    lambda: not rpc_cancelled.is_set() and not session.get("tombstone", False),
                 )
 
                 summary = await asyncio.shield(worker)
@@ -1727,11 +1742,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else:
                     SESSIONMANAGER.release_execution_lock(session_id, expected=session)
 
-    def _defer_unlock(self, cleanup, session_id, session):
+    def _defer_unlock(
+        self, cleanup: asyncio.Task[None], session_id: str, session: dict
+    ) -> None:
         """Keep the session busy until the last worker and teardown finish."""
         self._pending_cleanups.add(cleanup)
 
-        def done(task):
+        def done(task: asyncio.Task[None]) -> None:
             self._pending_cleanups.discard(task)
             SESSIONMANAGER.release_execution_lock(session_id, expected=session)
             if not task.cancelled() and task.exception() is not None:
@@ -2573,8 +2590,13 @@ def _process_results(
     db_configs,
     expected_trials=None,
     fail_on_reporting_errors=True,
+    can_start: Optional[Callable[[], bool]] = None,
 ):
     try:
+        # Check after the executor queue, inside the try so cancellation
+        # still removes the temporary files from evaluator.process().
+        if can_start is not None and not can_start():
+            raise asyncio.CancelledError()
         config_df = config_to_df(
             job_id,
             run_time,
