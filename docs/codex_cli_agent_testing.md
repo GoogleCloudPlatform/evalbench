@@ -289,6 +289,8 @@ The example marks `list_instances` with `annotations.readOnlyHint: true`. Codex 
 
 Check the tool status and returned data. `trajectory_matcher` can give full credit for a denied call if the tool name matches. If Codex requires approval, EvalBench reports `status: "error"` and `error_code: "approval_required"`.
 
+Use strings for environment variable names and values. For example, write `PORT: "8080"` so YAML does not parse the port as an integer. EvalBench rejects non-string entries and unsupported `json_flag` values before creating Jobs.
+
 The worker owns `HOME`, `CODEX_HOME`, and `.codex/auth.json`. Do not override them in a scenario. If the server disables containerization, in-process runs use the server identity, not the case identity.
 
 ## Authentication
@@ -420,7 +422,7 @@ Codex CLI sandboxes file/network access by default and prompts for approval befo
 | `"workspace-write"` | Allow writes only inside the working tree | `--sandbox workspace-write -c approval_policy=<approval_mode>` |
 | `"read-only"` | No writes anywhere | `--sandbox read-only -c approval_policy=<approval_mode>` |
 
-`approval_mode` (default `"never"`) sets the `approval_policy` config override for `codex exec` whenever `sandbox_mode` is not `danger-full-access`. Use `"never"` for unattended runs; any prompt-driven mode will hang the evaluator.
+`approval_mode` (default `"never"`) sets the `approval_policy` config override for `codex exec` whenever `sandbox_mode` is not `danger-full-access`. Use `"never"` for unattended runs. If a tool needs interactive approval, `codex exec` can cancel the call because it cannot prompt.
 
 ```yaml
 # Default (most permissive — recommended for CI)
@@ -587,6 +589,8 @@ json_flag: "--experimental-json"
 ```
 
 ### `Error: command not found: codex` / `npm: command not found`
+
+If the CLI cannot start (exit 126 or 127 with no output on stdout), EvalBench records an infrastructure error. The trial does not count as a pass or a failure.
 
 - For pinned versions (`@openai/codex@...`): make sure `node` and `npm` are on `PATH`. `npm exec --yes` will download Codex on first use.
 - For `codex_cli_version: "codex"`: install globally with `npm install -g @openai/codex`.

@@ -120,10 +120,22 @@ def _reject_forbidden_sm_env(env) -> None:
             )
 
 
+def _validated_json_flag(config: dict) -> str:
+    flag = config.get("json_flag", "--json")
+    if not isinstance(flag, str) or flag not in _ALLOWED_JSON_FLAGS:
+        raise ValueError(
+            f"Invalid Codex json_flag: must be one of {sorted(_ALLOWED_JSON_FLAGS)}."
+        )
+    return flag
+
+
 def validate_container_env(env) -> None:
     """Checks client-supplied environment settings before dispatch."""
     if not isinstance(env, dict):
         raise InvalidContainerModelError("Codex env must be a mapping.")
+    for name, value in env.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise InvalidContainerModelError("Codex env names and values must be strings.")
     _reject_forbidden_sm_env(env)
 
 
@@ -163,6 +175,7 @@ def validate_container_model(config: dict, *, agent: bool = True) -> None:
     if not isinstance(setup, dict):
         raise InvalidContainerModelError("Codex setup must be a mapping.")
     try:
+        _validated_json_flag(config)
         _validate_setup_config(setup.get("config"))
     except ValueError as exc:
         raise InvalidContainerModelError(str(exc)) from exc
@@ -244,13 +257,7 @@ class CodexCliGenerator(AgentCliGenerator):
         self.profile = querygenerator_config.get("profile")
         # Codex emits NDJSON events when invoked with --json. Older versions
         # only support --experimental-json; this flag controls which is used.
-        raw_json_flag = querygenerator_config.get("json_flag", "--json")
-        if raw_json_flag not in _ALLOWED_JSON_FLAGS:
-            raise ValueError(
-                f"Invalid Codex json_flag {raw_json_flag!r}: must be one of "
-                f"{sorted(_ALLOWED_JSON_FLAGS)}."
-            )
-        self.json_flag = raw_json_flag
+        self.json_flag = _validated_json_flag(querygenerator_config)
 
         self.pricing = self._normalize_pricing(querygenerator_config.get("pricing"))
 
@@ -1007,6 +1014,10 @@ class CodexCliGenerator(AgentCliGenerator):
             return subprocess.CompletedProcess(
                 command, 127, "", f"Error: Command not found: {command[0]}"
             ), {}
+        except OSError as e:
+            return subprocess.CompletedProcess(
+                command, 126, "", f"Error: Could not start {command[0]}: {e.strerror}"
+            ), {}
         except Exception as e:
             return subprocess.CompletedProcess(
                 command, 1, "", f"An unexpected error occurred: {e}"
@@ -1322,7 +1333,11 @@ class CodexCliGenerator(AgentCliGenerator):
                         error = payload.get("error")
                         if isinstance(error, dict):
                             error = error.get("message")
-                        if isinstance(error, str) and "mcp tool call requires approval" in error.lower():
+                        message = error.lower() if isinstance(error, str) else ""
+                        if (
+                            "mcp tool call requires approval" in message
+                            or "interactive approval is unavailable in exec mode" in message
+                        ):
                             call["error_code"] = "approval_required"
 
             elif kind == "command_execution":
@@ -1497,7 +1512,11 @@ class CodexCliGenerator(AgentCliGenerator):
         return self.codex_cli_version
 
     def model_api_error(self, result: subprocess.CompletedProcess) -> Optional[str]:
-        """Returns the `turn.failed` message if it is a quota or server error."""
+        """Identifies CLI startup, quota, and server errors that leave a trial unscored."""
+        # A missing or non-executable CLI produces no turn. An empty trajectory
+        # would otherwise match a scenario that expects no tool calls.
+        if result.returncode in (126, 127) and not result.stdout:
+            return "Could not start Codex CLI. Check codex_cli_version and PATH."
         try:
             turn_error = json.loads(result.stdout or "{}").get("turn_error") or ""
         except (json.JSONDecodeError, AttributeError):

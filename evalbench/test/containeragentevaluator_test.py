@@ -313,6 +313,21 @@ class TestGeneratorValidation(_EvaluatorTestBase):
                     evaluator._build_specs([scenario], "job-1", _now())
         self.assertEqual(backend.submissions, [])
 
+    def test_codex_requires_string_env_names_and_values(self):
+        for env in ({1: "value"}, {"PORT": 8080}, {"DEBUG": False}, {"VALUE": None}):
+            with self.subTest(env=env):
+                self._write_codex_model(env=env)
+                with self.assertRaisesRegex(ValueError, "strings"):
+                    self._evaluator()
+
+    def test_codex_rechecks_json_flag_during_packaging(self):
+        self._write_codex_model(json_flag="--experimental-json")
+        evaluator, backend = self._evaluator()
+        self._write_codex_model(json_flag=["--json"])
+        with self.assertRaisesRegex(ValueError, "json_flag"):
+            evaluator.evaluate(self._dataset(["a"]), "job-1", _now())
+        self.assertEqual(backend.submissions, [])
+
     def test_codex_rejects_malformed_run_env(self):
         self._write_codex_model()
         with self.assertRaisesRegex(ValueError, "mapping"):

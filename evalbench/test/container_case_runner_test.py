@@ -361,6 +361,38 @@ class TestCaseRunnerSubprocess(unittest.TestCase):
         auth_path = os.path.join(home, ".codex", "auth.json")
         self.assertEqual(os.stat(auth_path).st_mode & 0o777, 0o600)
 
+    def test_missing_codex_executable_leaves_empty_trajectory_unscored(self):
+        from container import case_runner
+        from reporting.analyzer import analyze_result
+        from work.agentscorework import AgentScoreWork
+
+        model = self._write_yaml("codex.yaml", {
+            "generator": "codex_cli",
+            "openai_api_key_secret": "projects/sample/secrets/codex/versions/1",
+        })
+        config = dict(self.config, model_config=model, scorers={"trajectory_matcher": {}})
+        scenario = {"id": "missing-cli", "starting_prompt": "Hello", "expected_trajectory": []}
+        case_dir = self._case_dir(scenario, config=config)
+        # Use the default binary name with an empty search directory.
+        with (
+            contextlib.chdir(self.tmp),
+            mock.patch.dict(os.environ, {"HOME": self.tmp, "PATH": self.tmp}, clear=True),
+            mock.patch("generators.models.codex_cli._fetch_secret_manager",
+                       return_value="worker-only-value"),
+        ):
+            payload = case_runner.run_case(case_dir)
+        row, = payload["agent_results"]
+        self.assertEqual(row["returncode"], 127)
+        # Restore the expected trajectory for scoring, as the dispatcher does.
+        row["scenario"] = scenario
+        scores = []
+        AgentScoreWork(config, row, scores).run()
+        _, summary = analyze_result(scores, config)
+        metric = summary.set_index("metric_name").loc["trajectory_matcher"]
+        self.assertEqual(metric["total_results_count"], 0)
+        self.assertEqual(metric["correct_results_count"], 0)
+        self.assertIn("Agent infrastructure error (exit 127)", row["generated_error"])
+
     def test_codex_worker_rejects_unlisted_model_secret_before_lookup(self):
         from container import case_runner
         from util.secretauth import SecretNotPermittedError

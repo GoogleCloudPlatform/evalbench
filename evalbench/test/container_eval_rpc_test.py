@@ -325,6 +325,17 @@ class TestContainerizedEvalRpc(unittest.IsolatedAsyncioTestCase):
         await self._check_codex_rejection(
             {}, grpc.StatusCode.INVALID_ARGUMENT, "openai_api_key_secret")
 
+    async def test_invalid_codex_json_flag_stops_before_dispatch(self):
+        await self._check_codex_rejection(
+            {"openai_api_key_secret": "projects/sample/secrets/codex/versions/1",
+             "json_flag": "--invalid"},
+            grpc.StatusCode.INVALID_ARGUMENT, "json_flag")
+
+    async def test_numeric_codex_env_value_stops_before_dispatch(self):
+        await self._check_codex_rejection(
+            {"openai_api_key_secret": "projects/sample/secrets/codex/versions/1"},
+            grpc.StatusCode.INVALID_ARGUMENT, "strings", env={"PORT": 8080})
+
     async def test_unlisted_codex_secret_stops_before_dispatch(self):
         from util import secretauth
 
