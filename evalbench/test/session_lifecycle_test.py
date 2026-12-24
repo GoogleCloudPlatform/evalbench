@@ -214,6 +214,19 @@ class TestActiveSessionReaping(unittest.TestCase):
         self.assertFalse(os.path.exists(cfg_dir))
         self.assertEqual(mgr.sessions, {})
 
+    def test_deferred_unlock_does_not_release_a_reused_session_id(self):
+        mgr = self._new_manager()
+        sid, _ = self._make_expired_session(mgr)
+        original = mgr.acquire_execution_lock(sid)
+        original["lock_ts"] = time.time() - mgr.max_active_ttl - 1
+        self.assertEqual(mgr.reap_expired(), [sid])
+        mgr.create_session(sid)
+        replacement = mgr.acquire_execution_lock(sid)
+        mgr.release_execution_lock(sid, expected=original)
+        self.assertTrue(replacement["active"])
+        mgr.release_execution_lock(sid, expected=replacement)
+        self.assertFalse(replacement["active"])
+
     def test_reap_expired_blocks_lock_acquisition_during_prune(self):
         mgr = self._new_manager()
         sid, session_dir = self._make_expired_session(mgr)

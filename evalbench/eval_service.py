@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
 from absl import logging
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 import contextlib
 import contextvars
 import functools
@@ -21,6 +21,7 @@ import queue
 from dataset.dataset import load_json
 from dataset import evalinput
 from evaluator import get_orchestrator, get_streaming_orchestrator
+from evaluator.streamingorchestrator import StreamingOrchestrator
 
 import reporting.report as report
 from reporting import get_reporters
@@ -54,7 +55,7 @@ from util.sessionmgr import (
     safe_script_path,
     validate_session_id,
 )
-from util.eval_executor import get_container_eval_executor, get_eval_executor
+from util.eval_executor import EvalExecutor, get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
     CONTAINERIZATION_ENABLED_ENV,
@@ -163,14 +164,27 @@ class SetUpScriptError(Exception):
             "setup_execution.log of the session directory.")
 
 
+def _run_if_active(
+    cancelled: threading.Event, session: dict, fn: Callable[..., Any], *args: Any
+) -> Any:
+    # Shielding keeps queued futures alive too. Do not start new work for a
+    # caller that left while the executor was full.
+    if cancelled.is_set() or session.get("tombstone"):
+        raise asyncio.CancelledError()
+    return fn(*args)
+
+
 async def _run_script_off_loop(
     script_path: str,
     session_dir: str,
     label: str,
     timeout_seconds: float,
-    executor=None,
+    *,
+    executor: EvalExecutor,
+    cancelled: threading.Event,
+    session: dict,
 ) -> int:
-    """Runs a set-up or tear-down script on the evaluation thread pool.
+    """Runs the setup script on the evaluation thread pool.
 
     run_script blocks until the script exits. A direct call from an RPC
     handler stops the event loop, and every other RPC of the server waits.
@@ -178,12 +192,12 @@ async def _run_script_off_loop(
     If the RPC is cancelled, the script continues in its thread. The timeout
     is the limit of that time.
     """
-    pool = get_eval_executor() if executor is None else executor
     ctx = contextvars.copy_context()
-    return await pool.run(ctx.run, functools.partial(
+    script = functools.partial(
         run_script, script_path, session_dir, label,
         timeout_seconds=timeout_seconds,
-        allowed_env_names=server_script_env_names()))
+        allowed_env_names=server_script_env_names())
+    return await executor.run(ctx.run, _run_if_active, cancelled, session, script)
 
 
 class ReportingError(RuntimeError):
@@ -753,17 +767,82 @@ async def _run_tear_down_script_off_loop(
     config: Optional[dict],
     session_dir: Optional[str],
     timeout_seconds: float,
-    executor=None,
+    *,
+    executor: EvalExecutor,
+    session: dict,
 ) -> None:
     """Runs tear_down_script on the chosen evaluation thread pool."""
     # A run without the script has no work for the pool.
     if not config or not config.get("tear_down_script"):
         return
-    pool = get_eval_executor() if executor is None else executor
-    ctx = contextvars.copy_context()
-    await pool.run(ctx.run, functools.partial(
-        _run_tear_down_script, config, session_dir,
-        timeout_seconds=timeout_seconds))
+
+    def teardown() -> None:
+        # Check after the executor queue: the active-session cap can expire
+        # while we wait, and the same path could belong to another session.
+        if not session.get("tombstone"):
+            _run_tear_down_script(config, session_dir, timeout_seconds)
+
+    await executor.run(contextvars.copy_context().run, teardown)
+
+
+# Bound the cancelled handler's wait, not the lifetime of a worker or script.
+_CANCEL_GRACE_SECONDS = 5
+
+
+async def _finish_stream(
+    tasks: list[asyncio.Future[None]],
+    evaluator: StreamingOrchestrator,
+    executor: EvalExecutor,
+) -> list[BaseException | None]:
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    await executor.run(evaluator.cleanup)
+    return results
+
+
+async def _finish_eval(
+    setup: Optional[asyncio.Task[int]],
+    worker: Optional[asyncio.Future[Any]],
+    completed: bool,
+    teardown: Callable[[], Awaitable[None]],
+) -> None:
+    """Drain submitted work before running the session's teardown script."""
+    if setup is not None:
+        try:
+            if await setup != 0:
+                return
+        except (Exception, asyncio.CancelledError):
+            # Setup never succeeded. Do not delete pre-existing resources.
+            return
+    if worker is not None:
+        # Eval propagates worker failures. If the caller left first, retrieve
+        # the result here so a late exception cannot replace cancellation.
+        await asyncio.gather(worker, return_exceptions=True)
+    if not completed and setup is None:
+        return
+    try:
+        await teardown()
+    except (Exception, asyncio.CancelledError) as error:
+        logging.warning("Eval teardown failed: %s", type(error).__name__)
+
+
+async def _wait_for_cleanup(
+    cleanup: asyncio.Task[None], rpc_cancelled: threading.Event, completed: bool
+) -> None:
+    """Wait normally, but bound the RPC's wait after caller cancellation."""
+    try:
+        if not rpc_cancelled.is_set():
+            await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        rpc_cancelled.set()
+        # Propagate cancellation unless another error is already in flight.
+        if completed:
+            raise
+    finally:
+        if not cleanup.done():
+            # Unlike wait_for, wait never cancels the task on timeout. A
+            # second cancellation must not replace the first one either.
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({cleanup}, timeout=_CANCEL_GRACE_SECONDS)
 
 
 class _InvalidEvalConfigError(ValueError):
@@ -1143,6 +1222,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> None:
         super().__init__()
         self.caller_policy = caller_policy
+        self._pending_cleanups: set[asyncio.Task[None]] = set()
         logging.info("EvalBench v1.0.0")
         # Validate server script timeout setting at startup so bad values fail fast.
         server_script_timeout_seconds()
@@ -1353,10 +1433,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details("Missing or invalid session_id")
             return eval_response_pb2.EvalResponse()
-        config = None
-        set_up_ran = False
-        executor = None
-        script_timeout = DEFAULT_SCRIPT_TIMEOUT_SECONDS
+        cleanup = None
         try:
             session = SESSIONMANAGER.acquire_execution_lock(session_id)
         except SessionActiveError:
@@ -1454,105 +1531,115 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else get_eval_executor()
             )
 
-            set_up_script = resolved_scripts.get("set_up_script")
-            if set_up_script:
-                if os.path.isfile(set_up_script):
+            setup = worker = None
+            completed = False
+            try:
+                set_up_script = resolved_scripts.get("set_up_script")
+                if set_up_script:
+                    if os.path.isfile(set_up_script):
+                        logging.info(
+                            f"Eval: Executing set_up_script '{set_up_script}'")
+                        setup = asyncio.create_task(_run_script_off_loop(
+                            set_up_script, session_dir, "setup", script_timeout,
+                            executor=executor, cancelled=rpc_cancelled, session=session))
+                        return_code = await asyncio.shield(setup)
+                        if return_code != 0:
+                            raise SetUpScriptError(
+                                set_up_script, return_code, script_timeout)
+                    else:
+                        logging.error(
+                            f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
+
+                if streaming_eval:
+                    evaluator = get_streaming_orchestrator(
+                        config, db_configs, setup_config, report_progress=True
+                    )
                     logging.info(
-                        f"Eval: Executing set_up_script '{set_up_script}'")
-                    set_up_ran = True
-                    return_code = await _run_script_off_loop(
-                        set_up_script, session_dir, "setup", script_timeout,
-                        executor=executor)
-                    if return_code != 0:
-                        raise SetUpScriptError(
-                            set_up_script, return_code, script_timeout)
-                else:
-                    logging.error(
-                        f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
-
-            if streaming_eval:
-                evaluator = get_streaming_orchestrator(
-                    config, db_configs, setup_config, report_progress=True
-                )
-                logging.info(
-                    "Streaming eval mode: evaluating items as they arrive..."
-                )
-                tasks = []
-                try:
-                    async for request in request_iterator:
-                        eval_input = evalinput.EvalInputRequest.init_from_proto(
-                            request
-                        )
-                        ctx = contextvars.copy_context()
-
-                        task = executor.run(
-                            ctx.run, evaluator.evaluate_item, eval_input
-                        )
-                        tasks.append(task)
-                except asyncio.CancelledError:
-                    # The caller left while we were still reading requests.
-                    rpc_cancelled.set()
-                    raise
-                finally:
-                    # Cancelling an executor future does not stop its thread.
-                    # Signal the workers, then wait before closing their DBs.
-                    workers = asyncio.gather(*tasks, return_exceptions=True)
+                        "Streaming eval mode: evaluating items as they arrive..."
+                    )
+                    tasks = []
                     try:
-                        results = await asyncio.shield(workers)
-                    except asyncio.CancelledError:
-                        rpc_cancelled.set()
-                        await workers
-                        raise
+                        async for request in request_iterator:
+                            eval_input = evalinput.EvalInputRequest.init_from_proto(
+                                request
+                            )
+                            ctx = contextvars.copy_context()
+
+                            task = executor.run(
+                                ctx.run, _run_if_active, rpc_cancelled, session,
+                                evaluator.evaluate_item, eval_input
+                            )
+                            tasks.append(task)
                     finally:
-                        await executor.run(evaluator.cleanup)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-            else:
-                dataset = await get_dataset_from_request(request_iterator)
-                evaluator = get_orchestrator(
-                    config, db_configs, setup_config, report_progress=True
-                )
-                logging.info(
-                    "Batch eval mode: evaluating all items together...")
+                        # Even a failed request stream must drain the submitted items
+                        # before evaluator cleanup closes their databases.
+                        worker = asyncio.create_task(
+                            _finish_stream(tasks, evaluator, executor))
+                    results = await asyncio.shield(worker)
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+                else:
+                    dataset = await get_dataset_from_request(request_iterator)
+                    evaluator = get_orchestrator(
+                        config, db_configs, setup_config, report_progress=True
+                    )
+                    logging.info(
+                        "Batch eval mode: evaluating all items together...")
+                    ctx = contextvars.copy_context()
+                    worker = executor.run(
+                        ctx.run, _run_if_active, rpc_cancelled, session,
+                        evaluator.evaluate, dataset)
+                    await asyncio.shield(worker)
+
+                job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = evaluator.process()
+
+                # Offload blocking results processing and reporter setup to a thread pool
+                logging.info("Offloading results processing to thread pool...")
                 ctx = contextvars.copy_context()
-                await executor.run(ctx.run, evaluator.evaluate, dataset)
+                worker = executor.run(
+                    ctx.run,
+                    _process_results,
+                    None,
+                    job_id,
+                    run_time,
+                    results_tf,
+                    scores_tf,
+                    multi_trial_scores_tf,
+                    with_containerization_override(config, evaluator),
+                    with_agent_version(model_config, evaluator),
+                    db_configs,
+                    getattr(evaluator, "expected_trials", None),
+                    _should_fail_on_reporting_errors(
+                        config,
+                        has_summary=bool(config.get("summary_in_response")),
+                    ),
+                    lambda: not rpc_cancelled.is_set() and not session.get("tombstone", False),
+                )
 
-            job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = evaluator.process()
+                summary = await asyncio.shield(worker)
 
-            # Offload blocking results processing and reporter setup to a thread pool
-            logging.info("Offloading results processing to thread pool...")
-            ctx = contextvars.copy_context()
-            summary = await executor.run(
-                ctx.run,
-                _process_results,
-                None,
-                job_id,
-                run_time,
-                results_tf,
-                scores_tf,
-                multi_trial_scores_tf,
-                with_containerization_override(config, evaluator),
-                with_agent_version(model_config, evaluator),
-                db_configs,
-                getattr(evaluator, "expected_trials", None),
-                _should_fail_on_reporting_errors(
-                    config,
-                    has_summary=bool(config.get("summary_in_response")),
-                ),
-            )
+                logging.info(
+                    f"Finished Job ID {job_id} Thread count:{threading.active_count()}"
+                )
 
-            logging.info(
-                f"Finished Job ID {job_id} Thread count:{threading.active_count()}"
-            )
+                if config.get("summary_in_response"):
+                    response = json.dumps({"job_id": job_id, "summary": summary})
+                else:
+                    response = f"{job_id}"
 
-            if config.get("summary_in_response"):
-                response = json.dumps({"job_id": job_id, "summary": summary})
-            else:
-                response = f"{job_id}"
-
-            await _run_tear_down_script_off_loop(
-                config, session_dir, script_timeout, executor=executor)
+                completed = True
+            except asyncio.CancelledError:
+                # Signal case containers before waiting for the evaluation thread.
+                rpc_cancelled.set()
+                raise
+            finally:
+                teardown = functools.partial(
+                    _run_tear_down_script_off_loop, config, session_dir,
+                    script_timeout, executor=executor, session=session)
+                cleanup = asyncio.create_task(
+                    _finish_eval(setup, worker, completed, teardown))
+                await _wait_for_cleanup(cleanup, rpc_cancelled, completed)
 
             # A containerized case that produced no result has a row in the
             # results but no scores, so the summary does not show it. The
@@ -1578,16 +1665,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             return eval_response_pb2.EvalResponse(response=response, session_id=session_id)
 
         except asyncio.CancelledError:
-            # grpc.aio cancels this coroutine when the caller cancels the RPC,
-            # its deadline passes, its connection goes away, or the server
-            # shuts down. The evaluation thread cannot be interrupted, but
-            # its case containers can: stop them, so that they do not spend
-            # tokens on results nobody will collect.
-            #
-            # A done callback is not enough for this. With grpcio 1.80,
-            # `context.cancelled()` is False in it when the caller cancels,
-            # its deadline passes or its connection goes away.
-            rpc_cancelled.set()
             logging.warning(
                 f"Eval RPC for session {rpc_id_var.get()} was cancelled "
                 f"before it finished.")
@@ -1611,18 +1688,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except secretauth.SecretNotPermittedError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning(f"Eval rejected a secret request: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except gcp_data_engineering_agent.LocalModelEnvNotPermittedError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning(f"Eval rejected DEA local model_env: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
@@ -1632,53 +1703,35 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             gcp_data_engineering_agent.InvalidDeaConfigError,
             gcp_data_engineering_agent.InvalidDeaConfigTypeError,
         ) as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning(f"Eval rejected invalid DEA config: {e}")
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except mcp_tools.McpToolsNotPermittedError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning("Eval rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except mcp_tools.McpToolsInvalidConfigError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning("Eval rejected invalid MCP tools config: %s", e)
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except (SessionPathConfinementError, ConfinedFileTooLargeError) as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning("Eval rejected confined path or resource: %s", e)
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except SessionConfinementContextError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.error("Eval missing confined session context: %s", e)
             context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
         except SlotWaitTimedOut as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             details = str(e) or "Timed out waiting for a worker-pool slot."
             logging.warning(
                 "Eval RPC for session %s timed out waiting for capacity: %s",
@@ -1728,7 +1781,25 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             try:
                 confined_session_dir_var.reset(token)
             finally:
-                SESSIONMANAGER.release_execution_lock(session_id)
+                if cleanup is not None and not cleanup.done():
+                    self._defer_unlock(cleanup, session_id, session)
+                else:
+                    SESSIONMANAGER.release_execution_lock(session_id, expected=session)
+
+    def _defer_unlock(
+        self, cleanup: asyncio.Task[None], session_id: str, session: dict
+    ) -> None:
+        """Keep the session busy until the last worker and teardown finish."""
+        self._pending_cleanups.add(cleanup)
+
+        def done(task: asyncio.Task[None]) -> None:
+            self._pending_cleanups.discard(task)
+            SESSIONMANAGER.release_execution_lock(session_id, expected=session)
+            if not task.cancelled() and task.exception() is not None:
+                logging.warning("Deferred Eval cleanup failed for session %s", session_id)
+
+        cleanup.add_done_callback(done)
+        logging.info("Deferred Eval cleanup for session %s", session_id)
 
     async def Interact(
         self,
@@ -2563,8 +2634,13 @@ def _process_results(
     db_configs,
     expected_trials=None,
     fail_on_reporting_errors=True,
+    can_start: Optional[Callable[[], bool]] = None,
 ):
     try:
+        # Check after the executor queue, inside the try so cancellation
+        # still removes the temporary files from evaluator.process().
+        if can_start is not None and not can_start():
+            raise asyncio.CancelledError()
         config_df = config_to_df(
             job_id,
             run_time,

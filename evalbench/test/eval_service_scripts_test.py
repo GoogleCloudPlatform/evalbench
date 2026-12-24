@@ -3,6 +3,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -69,6 +70,233 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
         rpc_id_var.set(_SESSION_ID)
         return await eval_service.EvalServicer().Eval(
             _no_requests(), self.context)
+
+    def _configure_scripts(self):
+        self.config["set_up_script"] = self._script("setup.sh", "exit 0\n")
+        self.config["tear_down_script"] = self._script("teardown.sh", "exit 0\n")
+
+    async def test_teardown_once_on_success_and_mapped_errors(self):
+        self._configure_scripts()
+        status = grpc.StatusCode
+        dea = eval_service.gcp_data_engineering_agent
+        for error, code in (
+            (None, None),
+            (eval_service.EmptyEvalResultError, status.FAILED_PRECONDITION),
+            (eval_service.ReportingConfigError, status.INVALID_ARGUMENT),
+            (eval_service.ReportingError, status.INTERNAL),
+            (eval_service.class_loader.CustomClassNotPermittedError, status.PERMISSION_DENIED),
+            (eval_service.secretauth.SecretNotPermittedError, status.PERMISSION_DENIED),
+            (dea.LocalModelEnvNotPermittedError, status.PERMISSION_DENIED),
+            (dea.InvalidDeaConfigError, status.INVALID_ARGUMENT),
+            (dea.InvalidDeaConfigTypeError, status.INVALID_ARGUMENT),
+            (eval_service.mcp_tools.McpToolsNotPermittedError, status.PERMISSION_DENIED),
+            (eval_service.mcp_tools.McpToolsInvalidConfigError, status.INVALID_ARGUMENT),
+            (eval_service.SessionPathConfinementError, status.INVALID_ARGUMENT),
+            (eval_service.ConfinedFileTooLargeError, status.INVALID_ARGUMENT),
+            (eval_service.SessionConfinementContextError, status.INTERNAL),
+            (eval_service.SlotWaitTimedOut, status.RESOURCE_EXHAUSTED),
+        ):
+            with self.subTest(error=error), patch.object(
+                eval_service, "_run_tear_down_script_off_loop"
+            ) as teardown:
+                self.context.reset_mock()
+                self.orchestrator.evaluate.side_effect = error("problem") if error else None
+                response = await self._eval()
+                if code is None:
+                    self.assertEqual(response.response, "job1")
+                    self.context.set_code.assert_not_called()
+                else:
+                    self.context.set_code.assert_called_once_with(code)
+                    self.context.set_details.assert_called_once_with("problem")
+                teardown.assert_awaited_once()
+
+    async def test_teardown_only_runs_on_success_without_setup(self):
+        self.config["tear_down_script"] = self._script("teardown.sh", "exit 0\n")
+        with patch.object(eval_service, "_run_tear_down_script_off_loop") as teardown:
+            self.orchestrator.evaluate.side_effect = RuntimeError("failed")
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                await self._eval()
+            teardown.assert_not_awaited()
+            self.orchestrator.evaluate.side_effect = None
+            await self._eval()
+            teardown.assert_awaited_once()
+
+    async def test_teardown_exception_preserves_original_outcome(self):
+        self._configure_scripts()
+        original = RuntimeError("evaluation failed")
+        with patch.object(eval_service, "_run_tear_down_script_off_loop",
+                          side_effect=OSError("cleanup failed")) as teardown:
+            self.orchestrator.evaluate.side_effect = original
+            with self.assertRaises(RuntimeError) as raised:
+                await self._eval()
+            self.assertIs(raised.exception, original)
+            teardown.assert_awaited_once()
+            teardown.reset_mock()
+            self.orchestrator.evaluate.side_effect = None
+            self.assertEqual((await self._eval()).response, "job1")
+            teardown.assert_awaited_once()
+
+    async def test_cancel_defers_teardown_and_unlock_until_worker_finishes(self):
+        self._configure_scripts()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = threading.Event()
+        unlocked = asyncio.Event()
+        order = []
+
+        def evaluate(dataset):
+            loop.call_soon_threadsafe(started.set)
+            resume.wait(timeout=10)
+            order.append("stopped")
+            raise RuntimeError("late worker failure")
+
+        def release(*args, **kwargs):
+            order.append("unlocked")
+            unlocked.set()
+
+        self.orchestrator.evaluate.side_effect = evaluate
+        with (
+            patch.object(eval_service, "_CANCEL_GRACE_SECONDS", 0),
+            patch.object(eval_service.SESSIONMANAGER, "release_execution_lock", side_effect=release),
+            patch.object(eval_service, "_run_tear_down_script_off_loop",
+                         side_effect=lambda *a, **kw: order.append("teardown")),
+        ):
+            rpc = asyncio.create_task(self._eval())
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                rpc.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(rpc, 2)
+                self.assertEqual(order, [])
+            finally:
+                resume.set()
+            await asyncio.wait_for(unlocked.wait(), 5)
+            self.assertEqual(order, ["stopped", "teardown", "unlocked"])
+
+    async def test_cancel_during_reporting_waits_before_teardown(self):
+        self._configure_scripts()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = threading.Event()
+        order = []
+
+        def report(*args):
+            loop.call_soon_threadsafe(started.set)
+            resume.wait(timeout=10)
+            order.append("reported")
+
+        with (
+            patch.object(eval_service, "_process_results", side_effect=report),
+            patch.object(eval_service, "_run_tear_down_script_off_loop",
+                         side_effect=lambda *a, **kw: order.append("teardown")),
+        ):
+            rpc = asyncio.create_task(self._eval())
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                rpc.cancel()
+                await asyncio.sleep(0)
+            finally:
+                resume.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await rpc
+            self.assertEqual(order, ["reported", "teardown"])
+
+    async def test_cancel_while_setup_is_queued_starts_neither_script(self):
+        from util.eval_executor import EvalExecutor
+
+        self._configure_scripts()
+        pool = EvalExecutor("queued-setup", max_workers=1)
+        self.addCleanup(pool.shutdown)
+        resume = threading.Event()
+        held = pool.run(resume.wait, 10)
+        queued = asyncio.Event()
+        submit = pool.run
+
+        def enqueue(*args):
+            future = submit(*args)
+            queued.set()
+            return future
+
+        with (
+            patch.object(eval_service, "get_eval_executor", return_value=pool),
+            patch.object(pool, "run", side_effect=enqueue),
+            patch.object(eval_service, "run_script") as script,
+        ):
+            rpc = asyncio.create_task(self._eval())
+            try:
+                await asyncio.wait_for(queued.wait(), 5)
+                rpc.cancel()
+                await asyncio.sleep(0)
+            finally:
+                resume.set()
+            await held
+            with self.assertRaises(asyncio.CancelledError):
+                await rpc
+            script.assert_not_called()
+            self.get_orchestrator.assert_not_called()
+
+    async def test_expired_session_does_not_run_a_replacement_script(self):
+        self._configure_scripts()
+        session = eval_service.SESSIONMANAGER.acquire_execution_lock.return_value
+        self.orchestrator.evaluate.side_effect = lambda _: session.update(tombstone=True)
+        with patch.object(eval_service, "_run_tear_down_script") as teardown:
+            await self._eval()
+            teardown.assert_not_called()
+
+    async def test_cancel_during_setup_waits_for_setup_result(self):
+        self._configure_scripts()
+        for return_code in (0, 1, eval_service.TIMEOUT_RETURN_CODE):
+            started = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def setup(*args, **kwargs):
+                started.set()
+                await resume.wait()
+                return return_code
+
+            with (
+                self.subTest(return_code=return_code),
+                patch.object(eval_service, "_run_script_off_loop", side_effect=setup),
+                patch.object(eval_service, "_run_tear_down_script_off_loop") as teardown,
+            ):
+                rpc = asyncio.create_task(self._eval())
+                await asyncio.wait_for(started.wait(), 5)
+                rpc.cancel()
+                resume.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await rpc
+                self.get_orchestrator.assert_not_called()
+                self.assertEqual(teardown.await_count, int(return_code == 0))
+
+    async def test_repeated_cancel_during_teardown_preserves_lock_and_cancellation(self):
+        self._configure_scripts()
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        unlocked = asyncio.Event()
+
+        async def teardown(*args, **kwargs):
+            started.set()
+            await resume.wait()
+            raise OSError("cleanup failed")
+
+        with (
+            patch.object(eval_service, "_run_tear_down_script_off_loop", side_effect=teardown) as run,
+            patch.object(eval_service.SESSIONMANAGER, "release_execution_lock",
+                         side_effect=lambda *a, **kw: unlocked.set()) as release,
+        ):
+            rpc = asyncio.create_task(self._eval())
+            await asyncio.wait_for(started.wait(), 5)
+            rpc.cancel("first")
+            await asyncio.sleep(0)
+            rpc.cancel("second")
+            self.assertFalse(unlocked.is_set())
+            resume.set()
+            with self.assertRaises(asyncio.CancelledError) as raised:
+                await rpc
+            self.assertEqual(raised.exception.args, ("first",))
+            await asyncio.wait_for(unlocked.wait(), 5)
+            run.assert_awaited_once()
+            release.assert_called_once()
 
     async def test_event_loop_stays_responsive_while_scripts_run(self):
         self.config["set_up_script"] = self._script(
