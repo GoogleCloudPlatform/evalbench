@@ -1331,6 +1331,7 @@ def _bare_generator():
     generator.env = {}
     generator._scoped_mcp_servers = {}
     generator._scoped_token_cache = {}
+    generator._mcp_config_stat = None
     generator._mcp_config_lock = threading.Lock()
     return generator
 
@@ -1559,6 +1560,132 @@ def test_refresh_scoped_mcp_tokens_re_mints_after_expiry_atomically(sandbox, mon
     assert (
         updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
         == "Bearer fresh_token"
+    )
+
+
+def test_refresh_scoped_mcp_tokens_reapplies_cached_token_after_file_revert(
+    sandbox, monkeypatch
+):
+    """If mcp_config.json on disk is reverted (e.g. by TrialSnapshot.restore
+    between trials) while the in-memory token cache is still fresh, the cached
+    token is written back without invoking gcloud."""
+    now = [100.0]
+    monkeypatch.setattr(
+        "generators.models.agy_cli.time.monotonic", lambda: now[0]
+    )
+
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    mcp_servers = {
+        "colab-mcp": {
+            "httpUrl": "https://colaboratory.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": scopes},
+        }
+    }
+
+    with patch.object(
+        AgyCliGenerator,
+        "_fetch_gcloud_access_token",
+        side_effect=["initial_token", "refreshed_token"],
+    ) as mock_fetch:
+        generator = AgyCliGenerator({"setup": {"mcp_servers": mcp_servers}})
+        assert mock_fetch.call_count == 1
+
+        # Save initial mcp_config.json (as TrialSnapshot.save() does).
+        with open(generator.mcp_config_path, "r") as f:
+            initial_snapshot = f.read()
+        assert json.loads(initial_snapshot)["mcpServers"]["colab-mcp"][
+            "headers"
+        ]["Authorization"] == "Bearer initial_token"
+
+        # Pass the 50-minute refresh threshold -> mints refreshed_token.
+        now[0] = 100.0 + agy_cli._SCOPED_TOKEN_REFRESH_INTERVAL_S + 1.0
+        generator._refresh_scoped_mcp_tokens()
+        assert mock_fetch.call_count == 2
+        with open(generator.mcp_config_path, "r") as f:
+            assert (
+                json.load(f)["mcpServers"]["colab-mcp"]["headers"][
+                    "Authorization"
+                ]
+                == "Bearer refreshed_token"
+            )
+
+        # Simulate TrialSnapshot.restore() replacing mcp_config.json with the
+        # expired initial snapshot while the refreshed token is still cached.
+        now[0] += 600.0
+        os.unlink(generator.mcp_config_path)
+        with open(generator.mcp_config_path, "w") as f:
+            f.write(initial_snapshot)
+
+        with patch(
+            "generators.models.agy_cli.os.replace", wraps=os.replace
+        ) as mock_replace:
+            generator._refresh_scoped_mcp_tokens()
+
+            # Cached token was re-applied without calling gcloud again.
+            assert mock_fetch.call_count == 2
+            mock_replace.assert_called_once()
+
+            # Subsequent call with unchanged file is a no-op.
+            generator._refresh_scoped_mcp_tokens()
+            assert mock_fetch.call_count == 2
+            mock_replace.assert_called_once()
+
+    with open(generator.mcp_config_path, "r") as f:
+        updated_cfg = json.load(f)
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
+        == "Bearer refreshed_token"
+    )
+
+
+def test_refresh_scoped_mcp_tokens_reapplies_cached_token_when_header_dropped(
+    sandbox, monkeypatch
+):
+    """If the initial token fetch failed during __init__, succeeded on a later
+    turn, and TrialSnapshot.restore() strips Authorization back out, the cached
+    token is restored without calling gcloud again."""
+    now = [100.0]
+    monkeypatch.setattr(
+        "generators.models.agy_cli.time.monotonic", lambda: now[0]
+    )
+
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    mcp_servers = {
+        "colab-mcp": {
+            "httpUrl": "https://colaboratory.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": scopes},
+        }
+    }
+
+    with patch.object(
+        AgyCliGenerator,
+        "_fetch_gcloud_access_token",
+        side_effect=["", "recovered_token"],
+    ) as mock_fetch:
+        generator = AgyCliGenerator({"setup": {"mcp_servers": mcp_servers}})
+        with open(generator.mcp_config_path, "r") as f:
+            initial_snapshot = f.read()
+        assert "headers" not in json.loads(initial_snapshot)["mcpServers"]["colab-mcp"]
+
+        # First turn fetches and caches recovered_token.
+        generator._refresh_scoped_mcp_tokens()
+        assert mock_fetch.call_count == 2
+
+        # Snapshot restore removes Authorization header while cache is fresh.
+        os.unlink(generator.mcp_config_path)
+        with open(generator.mcp_config_path, "w") as f:
+            f.write(initial_snapshot)
+
+        generator._refresh_scoped_mcp_tokens()
+        assert mock_fetch.call_count == 2
+
+    with open(generator.mcp_config_path, "r") as f:
+        updated_cfg = json.load(f)
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
+        == "Bearer recovered_token"
     )
 
 

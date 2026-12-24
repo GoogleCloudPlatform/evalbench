@@ -126,6 +126,7 @@ class AgyCliGenerator(AgentCliGenerator):
 
         self._scoped_mcp_servers: dict[str, list[str]] = {}
         self._scoped_token_cache: dict[tuple[str, ...], tuple[str, float]] = {}
+        self._mcp_config_stat: Optional[tuple[int, int, int, int]] = None
         self._mcp_config_lock = threading.Lock()
         self.setup_config = querygenerator_config.get("setup", {})
         if self.setup_config:
@@ -821,6 +822,7 @@ class AgyCliGenerator(AgentCliGenerator):
 
         with open(self.mcp_config_path, "w") as f:
             json.dump(current_config, f, indent=2)
+        self._mcp_config_stat = self._current_mcp_config_stat()
 
     def _translate_mcp_config(self, server_name: str, config: dict) -> dict:
         """Normalizes a cross-harness MCP server config into agy's schema.
@@ -931,6 +933,16 @@ class AgyCliGenerator(AgentCliGenerator):
             )
             return ""
 
+    @staticmethod
+    def _mcp_config_stat_key(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _current_mcp_config_stat(self) -> Optional[tuple[int, int, int, int]]:
+        try:
+            return self._mcp_config_stat_key(os.stat(self.mcp_config_path))
+        except OSError:
+            return None
+
     def _write_mcp_config_atomically(self, cfg: dict) -> None:
         config_dir = os.path.dirname(self.mcp_config_path) or "."
         tmp_path = None
@@ -944,7 +956,9 @@ class AgyCliGenerator(AgentCliGenerator):
             ) as f:
                 tmp_path = f.name
                 json.dump(cfg, f, indent=2)
+            written_stat = self._mcp_config_stat_key(os.stat(tmp_path))
             os.replace(tmp_path, self.mcp_config_path)
+            self._mcp_config_stat = written_stat
         except OSError as e:
             logging.warning(
                 "Failed to refresh scoped MCP token in %s: %s",
@@ -963,12 +977,17 @@ class AgyCliGenerator(AgentCliGenerator):
             return
         with self._mcp_config_lock:
             now = time.monotonic()
-            needs_refresh = any(
+            current_stat = self._current_mcp_config_stat()
+            file_changed = (
+                self._mcp_config_stat is None
+                or current_stat != self._mcp_config_stat
+            )
+            cache_stale = any(
                 (cached := self._scoped_token_cache.get(tuple(scopes))) is None
                 or now - cached[1] >= _SCOPED_TOKEN_REFRESH_INTERVAL_S
                 for scopes in self._scoped_mcp_servers.values()
             )
-            if not needs_refresh:
+            if not file_changed and not cache_stale:
                 return
 
             try:
