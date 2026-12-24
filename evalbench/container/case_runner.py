@@ -48,6 +48,7 @@ from util import class_loader  # noqa: E402
 from util import netguard  # noqa: E402
 from util import secretauth  # noqa: E402
 from util.config import disable_yaml_env_expansion  # noqa: E402
+from util.dataform_workspace import enforce_dynamic_dataform_repositories  # noqa: E402
 from util.safepath import contained_path  # noqa: E402
 
 
@@ -128,6 +129,7 @@ def run_case(case_dir: str) -> dict:
     from dataset.evalgeminicliinput import EvalGeminiCliRequest
     from evaluator.agentevaluator import AgentEvaluator
     from generators.models import gcp_data_engineering_agent
+    from generators.models.codex_cli import CodexCliGenerator
 
     # Case configs come from the eval server client; block model_env='local'
     # unless the container environment explicitly opts in, and enforce the
@@ -145,6 +147,11 @@ def run_case(case_dir: str) -> dict:
         spec.case_id, spec.job_id, os.environ.get("EVALBENCH_WORKER_POOL", "?"))
 
     evaluator = AgentEvaluator(config)
+    # An isolated worker cannot fall back to an interactive Codex login.
+    # Report a setup failure instead of scoring an unauthenticated turn.
+    if isinstance(evaluator.generator, CodexCliGenerator):
+        if not evaluator.generator.env.get("OPENAI_API_KEY", "").strip():
+            raise RuntimeError("Codex could not load the API key from Secret Manager.")
 
     # The generator owns the sandbox home; env files live beside it.
     fake_home = getattr(evaluator.generator, "fake_home", None)
@@ -355,6 +362,7 @@ def main(argv: list[str]) -> int:
     class_loader.restrict_custom_classes()
     netguard.restrict_mcp_tools()
     secretauth.restrict_secret_access()
+    enforce_dynamic_dataform_repositories()
 
     case_id = os.environ.get("EVALBENCH_CASE_ID", "unknown")
     try:
