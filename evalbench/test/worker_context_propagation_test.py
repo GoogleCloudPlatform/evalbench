@@ -5,13 +5,19 @@ import datetime
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from evaluator.dataagentevaluator import DataAgentEvaluator
 from evaluator.dataagentorchestrator import DataAgentOrchestrator
+from evaluator import oneshotorchestrator
 from evaluator.interactorchestrator import InteractOrchestrator
 from evaluator.oneshotorchestrator import OneShotOrchestrator
 from util.context import rpc_id_var
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+)
 
 
 _SESSION_ID = "worker_context_session_012345678"
@@ -74,6 +80,39 @@ class WorkerContextPropagationTest(unittest.TestCase):
                 worker_tid, worker_session_id = observed[0]
                 self.assertNotEqual(worker_tid, caller_tid)
                 self.assertEqual(worker_session_id, _SESSION_ID)
+
+    def test_oneshot_propagates_yaml_errors_and_stops_progress_reporter(self):
+        item = Mock(id=1, dialects=["sqlite"], database="db1", query_type="dql")
+        item.copy.return_value = item
+        item.copy_for_dialect.return_value = item
+        for error in (
+            ConfinedFileTooLargeError,
+            SessionConfinementContextError,
+            SessionPathConfinementError,
+        ):
+            reporter = Mock()
+            with (
+                self.subTest(error=error.__name__),
+                patch.object(oneshotorchestrator.databases, "get_database"),
+                patch.object(oneshotorchestrator.prompts, "get_generator"),
+                patch.object(oneshotorchestrator.models, "get_generator", side_effect=error),
+                patch.object(
+                    oneshotorchestrator,
+                    "setup_progress_reporting",
+                    return_value=(reporter.thread, reporter.state, reporter.finished, None, None),
+                ),
+                patch.object(oneshotorchestrator, "cleanup_progress_reporting", reporter.cleanup),
+            ):
+                orch = OneShotOrchestrator(
+                    {"model_config": "model.yaml"}, {"sqlite": [{}]}, {}, report_progress=True
+                )
+                with self.assertRaises(error):
+                    orch.evaluate([item])
+            self.assertEqual(reporter.mock_calls, [
+                call.finished.set(),
+                call.thread.join(),
+                call.cleanup(reporter.state, None, None),
+            ])
 
     def test_data_agent_evaluator_propagates_rpc_id_var_to_worker_threads(self):
         observed = []
