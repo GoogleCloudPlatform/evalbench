@@ -12,6 +12,8 @@ import os
 import shutil
 import stat
 import sys
+from util.context import rpc_id_var
+from util.sessionmgr import validate_session_id
 
 
 def open_confined_dir_fd(
@@ -126,6 +128,18 @@ class AgentCliGenerator(QueryGenerator):
             and os.path.basename(sys.argv[0]) == "eval_server.py"
         )
 
+    @staticmethod
+    def _server_session_id() -> str:
+        """Returns the validated RPC session ID in server mode.
+
+        Server mode ignores any session_id inside client-uploaded model configs
+        and rejects unset or "default" RPC context values.
+        """
+        session_id = rpc_id_var.get(None)
+        if session_id == "default":
+            raise ValueError("Invalid session_id: 'default'")
+        return validate_session_id(session_id)
+
     def _setup_gcloud_credentials(self, env: dict, real_home: str, fake_home: str):
         """Makes gcloud credentials available to the sandboxed CLI.
 
@@ -174,6 +188,7 @@ class AgentCliGenerator(QueryGenerator):
         servers are queried; others are skipped.
         """
         aggregated: list[mcp_types.Tool] = []
+        effective_timeout = None
         for server_name, server_config in (mcp_servers or {}).items():
             server_config = server_config or {}
             url = server_config.get("httpUrl") or server_config.get("url")
@@ -183,8 +198,11 @@ class AgentCliGenerator(QueryGenerator):
                     server_name,
                 )
                 continue
+            if effective_timeout is None:
+                effective_timeout = mcp_client._validate_timeout(timeout)
+            mcp_client._validate_http_url(url)
             tools = mcp_client.fetch_tools_http(
-                url, mcp_client.auth_headers(server_config), timeout
+                url, mcp_client.auth_headers(server_config), effective_timeout
             )
             logging.info("mcp: %s -> %d tools", server_name, len(tools))
             aggregated.extend(

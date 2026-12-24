@@ -13,6 +13,27 @@ from dataset.dataengineeringagentinput import EvalDeaRequest
 from itertools import chain
 import os
 import re
+import stat
+
+from util.safepath import (
+    SessionPathConfinementError,
+    read_confined_text,
+    safe_session_path,
+)
+
+# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py (32 MiB).
+MAX_DATASET_FILE_BYTES = 32 * 1024 * 1024
+
+_RECOGNIZED_DATASET_FORMATS = frozenset({
+    "evalbench-standard-format",
+    "bird-standard-format",
+    "bird-interact-format",
+    "cortado-format",
+    "dea-format",
+    "gemini-cli-format",
+    "agent-format",
+    "dataset-quality-format",
+})
 
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([^}]+)\}")
@@ -80,8 +101,82 @@ def _expand_env_placeholders(
     return expanded
 
 
-def load_schema(dataset_dir: str, selected_database: str):
+def _read_dataset_text(
+    path: object,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+) -> str:
+    """Reads dataset file text, confining reads to `session_dir` when set."""
+    if session_dir is not None:
+        limit = MAX_DATASET_FILE_BYTES if max_bytes is None else max_bytes
+        return read_confined_text(session_dir, path, max_bytes=limit)
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(
+            f"Dataset path must be a path string, got {type(path).__name__}"
+        )
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _safe_dataset_dir(session_dir: str, dataset_dir: object) -> str:
+    """Validates `dataset_dir` stays strictly inside `session_dir`."""
+    resolved = safe_session_path(
+        session_dir, dataset_dir, allow_directory=True
+    )
+    try:
+        st = os.lstat(resolved)
+    except FileNotFoundError:
+        return resolved
+    except OSError as e:
+        raise SessionPathConfinementError(
+            f"dataset_directory failed confinement check: {dataset_dir!r}"
+        ) from e
+    if not stat.S_ISDIR(st.st_mode):
+        raise SessionPathConfinementError(
+            f"dataset_directory must be a directory: {dataset_dir!r}"
+        )
+    return resolved
+
+
+def _validate_selected_database(selected_database: object) -> str:
+    """Validates `selected_database` is a single safe path component."""
+    if (
+        not isinstance(selected_database, str)
+        or not selected_database
+        or selected_database in (".", "..")
+        or "\x00" in selected_database
+        or "/" in selected_database
+        or "\\" in selected_database
+        or (os.sep and os.sep in selected_database)
+        or (os.altsep and os.altsep in selected_database)
+    ):
+        raise ValueError(f"Invalid selected_database: {selected_database!r}")
+    return selected_database
+
+
+def load_schema(
+    dataset_dir: str,
+    selected_database: str,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     schema = ""
+    if session_dir is not None:
+        selected_database = _validate_selected_database(selected_database)
+        resolved_dir = _safe_dataset_dir(session_dir, dataset_dir)
+        schema_path = os.path.join(
+            resolved_dir,
+            selected_database,
+            f"{selected_database}_schema.txt",
+        )
+        try:
+            return _read_dataset_text(
+                schema_path, session_dir=session_dir, max_bytes=max_bytes
+            )
+        except FileNotFoundError:
+            return ""
     schema_path = f"{dataset_dir}/{selected_database}/{selected_database}_schema.txt"
     if os.path.exists(schema_path):
         with open(schema_path, "r", encoding="utf-8") as f:
@@ -90,195 +185,314 @@ def load_schema(dataset_dir: str, selected_database: str):
 
 
 def load_knowledge(
-    dataset_dir: str, selected_database: str, knowledge_ambiguity: list = []
+    dataset_dir: str,
+    selected_database: str,
+    knowledge_ambiguity: list = [],
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
 ):
     exclude_ids = []
     external_kg_list = []
-    external_kg_path = f"{dataset_dir}/{selected_database}/{selected_database}_kb.jsonl"
     for knowledge_amb_i in knowledge_ambiguity:
         exclude_ids.append(knowledge_amb_i["deleted_knowledge"])
 
-    if os.path.exists(external_kg_path):
-        with open(external_kg_path, "r", encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                obj = json.loads(line)
-                if obj.get("id") not in exclude_ids:
-                    external_kg_list.append(json.dumps(obj))
+    if session_dir is not None:
+        selected_database = _validate_selected_database(selected_database)
+        resolved_dir = _safe_dataset_dir(session_dir, dataset_dir)
+        external_kg_path = os.path.join(
+            resolved_dir,
+            selected_database,
+            f"{selected_database}_kb.jsonl",
+        )
+        try:
+            content = _read_dataset_text(
+                external_kg_path, session_dir=session_dir, max_bytes=max_bytes
+            )
+        except FileNotFoundError:
+            content = ""
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if obj.get("id") not in exclude_ids:
+                external_kg_list.append(json.dumps(obj))
+    else:
+        external_kg_path = f"{dataset_dir}/{selected_database}/{selected_database}_kb.jsonl"
+        if os.path.exists(external_kg_path):
+            with open(external_kg_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line)
+                    if obj.get("id") not in exclude_ids:
+                        external_kg_list.append(json.dumps(obj))
 
     external_kg = "\n".join(external_kg_list)
     return external_kg
 
 
-def load_bird_interact_dataset(json_file_path, config):
+def load_bird_interact_dataset(
+    json_file_path,
+    config,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     input_items: dict[str, list[EvalInteractInputRequest]] = {
         "dql": [],
         "dml": [],
         "ddl": [],
     }
-    dataset_dir = config["dataset_directory"]
+    dataset_dir = config.get("dataset_directory")
+    if session_dir is not None:
+        dataset_dir = _safe_dataset_dir(session_dir, dataset_dir)
+    elif not dataset_dir:
+        raise ValueError("bird-interact-format requires 'dataset_directory'")
     max_turn = config.get("max_turn", 6)
     num_evals_to_run = config.get("num_evals_to_run", 0)
 
-    with open(json_file_path, "r") as f:
-        for line in f:
-            item = json.loads(line)
-            category = item["category"]
-            if category == "Query":
-                item["query_type"] = "dql"
-            elif category == "Management":
-                item["query_type"] = "ddl"
-            else:
-                logging.error("Unknown category: %s", category)
+    content = _read_dataset_text(
+        json_file_path, session_dir=session_dir, max_bytes=max_bytes
+    )
+    for line in content.splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        category = item["category"]
+        if category == "Query":
+            item["query_type"] = "dql"
+        elif category == "Management":
+            item["query_type"] = "ddl"
+        else:
+            logging.error("Unknown category: %s", category)
 
-            selected_database = item["selected_database"]
-            item["turn"] = 0
-            item["schema"] = load_schema(dataset_dir, selected_database)
-            item["knowledge"] = load_knowledge(
-                dataset_dir, selected_database, item["knowledge_ambiguity"]
-            )
-            min_turn = len(item["user_query_ambiguity"]["critical_ambiguity"]) + len(
-                item["knowledge_ambiguity"]
-            )
-            item["min_turn"] = min_turn
-            item["max_turn"] = max_turn
+        selected_database = item.get("selected_database")
+        item["turn"] = 0
+        item["schema"] = load_schema(
+            dataset_dir,
+            selected_database,
+            session_dir=session_dir,
+            max_bytes=max_bytes,
+        )
+        item["knowledge"] = load_knowledge(
+            dataset_dir,
+            selected_database,
+            item["knowledge_ambiguity"],
+            session_dir=session_dir,
+            max_bytes=max_bytes,
+        )
+        min_turn = len(item["user_query_ambiguity"]["critical_ambiguity"]) + len(
+            item["knowledge_ambiguity"]
+        )
+        item["min_turn"] = min_turn
+        item["max_turn"] = max_turn
 
-            eval_input = EvalInteractInputRequest(
-                id=item["instance_id"],
-                amb_user_query=item["amb_user_query"],
-                query_type=item["query_type"],
-                eval_query="",
-                database=item["selected_database"],
-                dialects=["postgres"],
-                tags=item["difficulty_tier"],
-                payload=item,
-            )
-            input_items[eval_input.query_type].append(eval_input)
-            if (
-                num_evals_to_run > 0
-                and len(input_items[eval_input.query_type]) == num_evals_to_run
-            ):
-                break
+        eval_input = EvalInteractInputRequest(
+            id=item["instance_id"],
+            amb_user_query=item["amb_user_query"],
+            query_type=item["query_type"],
+            eval_query="",
+            database=item["selected_database"],
+            dialects=["postgres"],
+            tags=item["difficulty_tier"],
+            payload=item,
+        )
+        input_items[eval_input.query_type].append(eval_input)
+        if (
+            num_evals_to_run > 0
+            and len(input_items[eval_input.query_type]) == num_evals_to_run
+        ):
+            break
 
     return input_items
 
 
-def load_dea_json(json_file_path, config):
+def load_dea_json(
+    json_file_path,
+    config,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     all_items: dict[str, list[EvalDeaRequest]] = {
         "dea-format": [],
     }
-    with open(json_file_path, "r") as json_file:
-        content = json_file.read()
-        data = json.loads(content)
+    content = _read_dataset_text(
+        json_file_path, session_dir=session_dir, max_bytes=max_bytes
+    )
+    data = json.loads(content)
 
-        # Filter scenarios
-        scenarios = data.get("scenarios", [])
-        filtered_scenarios = _filter_scenarios(scenarios, config)
-        if scenarios and not filtered_scenarios:
-            return all_items
+    # Filter scenarios
+    scenarios = data.get("scenarios", [])
+    filtered_scenarios = _filter_scenarios(scenarios, config)
+    if scenarios and not filtered_scenarios:
+        return all_items
 
-        if "scenarios" in data:
-            data["scenarios"] = filtered_scenarios
+    if "scenarios" in data:
+        data["scenarios"] = filtered_scenarios
 
-        eval_input = EvalDeaRequest(
-            raw_dict=data
-        )
-        all_items["dea-format"].append(eval_input)
+    eval_input = EvalDeaRequest(
+        raw_dict=data
+    )
+    all_items["dea-format"].append(eval_input)
 
     return all_items
+
+
+def _normalize_scenario_filters(config: dict) -> tuple[set[str], list[str]]:
+    """Normalizes optional `scenarios` and `scenario_pattern` filters from config."""
+    raw_scenarios = config.get("scenarios")
+    allowed: set[str] = set()
+    if raw_scenarios is not None and not isinstance(raw_scenarios, bool):
+        if isinstance(raw_scenarios, str):
+            allowed = {s.strip() for s in raw_scenarios.split(",") if s.strip()}
+        elif isinstance(raw_scenarios, (list, tuple, set)):
+            allowed = {
+                str(s).strip()
+                for s in raw_scenarios
+                if s is not None and not isinstance(s, bool) and str(s).strip()
+            }
+        else:
+            token = str(raw_scenarios).strip()
+            if token:
+                allowed = {token}
+
+    raw_pattern = config.get("scenario_pattern")
+    patterns: list[str] = []
+    if raw_pattern is not None and not isinstance(raw_pattern, bool):
+        if isinstance(raw_pattern, str):
+            pat = raw_pattern.strip()
+            if pat:
+                patterns = [pat]
+        elif isinstance(raw_pattern, (list, tuple, set)):
+            patterns = [
+                str(p).strip()
+                for p in raw_pattern
+                if p is not None and not isinstance(p, bool) and str(p).strip()
+            ]
+        else:
+            pat = str(raw_pattern).strip()
+            if pat:
+                patterns = [pat]
+
+    return allowed, patterns
+
+
+def _matches_scenario_filters(
+    raw_id: Any, allowed: set[str], patterns: list[str]
+) -> bool:
+    """Returns True if an item ID satisfies the normalized scenario filters."""
+    if not allowed and not patterns:
+        return True
+    if raw_id is None or isinstance(raw_id, bool):
+        return False
+    item_id = str(raw_id).strip()
+    if not item_id:
+        return False
+    if allowed and item_id not in allowed:
+        return False
+    if patterns and not any(fnmatch.fnmatchcase(item_id, pat) for pat in patterns):
+        return False
+    return True
 
 
 def _filter_scenarios(scenarios: list[dict], config: dict) -> list[dict]:
     """Filters a list of scenarios based on explicit IDs or glob pattern in config."""
-    scenarios_to_run = config.get("scenarios", [])
-    if isinstance(scenarios_to_run, str):
-        scenarios_to_run = [s.strip() for s in scenarios_to_run.split(",") if s.strip()]
-
-    scenario_pattern = config.get("scenario_pattern", None)
+    allowed, patterns = _normalize_scenario_filters(config)
 
     # If no filters are specified, return the original list (run all)
-    if not scenarios_to_run and not scenario_pattern:
+    if not allowed and not patterns:
         return scenarios
 
-    filtered_scenarios = []
-    for scenario in scenarios:
-        scenario_id = scenario.get("id")
-        if not scenario_id:
-            continue
-
-        # Match explicit list of IDs
-        if scenarios_to_run and scenario_id not in scenarios_to_run:
-            continue
-
-        # Match glob pattern
-        if scenario_pattern:
-            if not fnmatch.fnmatch(scenario_id, scenario_pattern):
-                continue
-
-        filtered_scenarios.append(scenario)
-
-    return filtered_scenarios
+    return [
+        scenario
+        for scenario in scenarios
+        if _matches_scenario_filters(scenario.get("id"), allowed, patterns)
+    ]
 
 
-def load_cortado_json(json_file_path, config):
+def load_cortado_json(
+    json_file_path,
+    config,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     all_items: dict[str, list[EvalCortadoRequest]] = {
         "cortado-format": [],
     }
-    with open(json_file_path, "r") as json_file:
-        data = json.load(json_file)
+    content = _read_dataset_text(
+        json_file_path, session_dir=session_dir, max_bytes=max_bytes
+    )
+    data = json.loads(content)
 
-        scenarios = data.get("scenarios", [])
-        filtered_scenarios = _filter_scenarios(scenarios, config)
-        for scenario in filtered_scenarios:
-            eval_input = EvalCortadoRequest(
-                raw_dict=scenario
-            )
-            all_items["cortado-format"].extend([eval_input])
+    scenarios = data.get("scenarios", [])
+    filtered_scenarios = _filter_scenarios(scenarios, config)
+    for scenario in filtered_scenarios:
+        eval_input = EvalCortadoRequest(
+            raw_dict=scenario
+        )
+        all_items["cortado-format"].extend([eval_input])
 
     return all_items
 
 
-def load_gemini_cli_json(json_file_path, config, allowed_env_names=None):
+def load_gemini_cli_json(
+    json_file_path,
+    config,
+    allowed_env_names=None,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     all_items: dict[str, list[EvalGeminiCliRequest]] = {
         "gemini-cli-format": [],
     }
-    with open(json_file_path, "r") as json_file:
-        json_item = json_file.read()
-        json_item = _expand_env_placeholders(
-            json_item, json_file_path, allowed_env_names)
-        item = json.loads(json_item)
+    json_item = _read_dataset_text(
+        json_file_path, session_dir=session_dir, max_bytes=max_bytes
+    )
+    json_item = _expand_env_placeholders(
+        json_item, str(json_file_path), allowed_env_names)
+    item = json.loads(json_item)
 
-        # Filter scenarios
-        scenarios = item.get("scenarios", [])
-        filtered_scenarios = _filter_scenarios(scenarios, config)
-        if scenarios and not filtered_scenarios:
-            return all_items
+    # Filter scenarios
+    scenarios = item.get("scenarios", [])
+    filtered_scenarios = _filter_scenarios(scenarios, config)
+    if scenarios and not filtered_scenarios:
+        return all_items
 
-        item["scenarios"] = filtered_scenarios
+    item["scenarios"] = filtered_scenarios
 
-        # Resolve work_dir for scenarios
-        dataset_dir = os.path.dirname(json_file_path)
-        for scenario in item["scenarios"]:
-            if "work_dir" in scenario:
-                work_dir = scenario["work_dir"]
-                # Resolve relative to dataset file
-                if not os.path.isabs(work_dir):
-                    work_dir = os.path.abspath(os.path.join(dataset_dir, work_dir))
-                scenario["resolved_work_dir"] = work_dir
+    # Resolve work_dir for scenarios
+    dataset_dir = os.path.dirname(os.path.normpath(os.fspath(json_file_path)))
+    for scenario in item["scenarios"]:
+        if "work_dir" in scenario:
+            work_dir = scenario["work_dir"]
+            # Resolve relative to dataset file
+            if not os.path.isabs(work_dir):
+                work_dir = os.path.abspath(os.path.join(dataset_dir, work_dir))
+            scenario["resolved_work_dir"] = work_dir
 
-        # Update payload with modified JSON
-        updated_json_item = json.dumps(item)
+    # Update payload with modified JSON
+    updated_json_item = json.dumps(item)
 
-        eval_input = EvalGeminiCliRequest(
-            id=item.get("id", "0"),
-            payload=updated_json_item,
-        )
-        all_items["gemini-cli-format"].extend([eval_input])
+    eval_input = EvalGeminiCliRequest(
+        id=item.get("id", "0"),
+        payload=updated_json_item,
+    )
+    all_items["gemini-cli-format"].extend([eval_input])
     return all_items
 
 
-def load_dataset_quality_json(json_file_path, config, allowed_env_names=None):
+def load_dataset_quality_json(
+    json_file_path,
+    config,
+    allowed_env_names=None,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     """Load a CUJ evalset as a single wrapper scenario for holistic grading.
 
     Dataset quality grades the whole dataset at once, but the agent pipeline scores
@@ -289,10 +503,12 @@ def load_dataset_quality_json(json_file_path, config, allowed_env_names=None):
     all_items: dict[str, list[EvalGeminiCliRequest]] = {
         "dataset-quality-format": [],
     }
-    with open(json_file_path, "r") as json_file:
-        json_item = _expand_env_placeholders(
-            json_file.read(), json_file_path, allowed_env_names)
-        item = json.loads(json_item)
+    raw_text = _read_dataset_text(
+        json_file_path, session_dir=session_dir, max_bytes=max_bytes
+    )
+    json_item = _expand_env_placeholders(
+        raw_text, str(json_file_path), allowed_env_names)
+    item = json.loads(json_item)
 
     scenarios = _filter_scenarios(item.get("scenarios", []), config)
     # The wrapper id is a fixed placeholder for the one bundled scenario; the
@@ -311,46 +527,113 @@ def load_dataset_quality_json(json_file_path, config, allowed_env_names=None):
     return all_items
 
 
-def load_json(json_file_path):
+def load_json(
+    json_file_path,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     all_items = []
-    with open(json_file_path, "r") as json_file:
-        all_items.extend(json.load(json_file))
+    content = _read_dataset_text(
+        json_file_path, session_dir=session_dir, max_bytes=max_bytes
+    )
+    all_items.extend(json.loads(content))
     return all_items
 
 
-def load_dataset_from_json(json_file_path, config, allowed_env_names=None):
+def load_dataset_from_json(
+    json_file_path,
+    config,
+    allowed_env_names=None,
+    *,
+    session_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
+):
     """Loads the dataset in the format of config["dataset_format"].
 
     allowed_env_names: the variables that a ${VAR} placeholder can read. None
     means all. The eval server gives server_env_names().
+    session_dir: when set, confines every dataset file read to this directory
+    using dir_fd and O_NOFOLLOW.
     """
     # No dataset path (e.g. orchestrators driven by their run config rather than a
     # prompt dataset): nothing to load. flatten_dataset({}) yields []. Log it so
     # a run that *did* expect a dataset (missing/misconfigured dataset_config)
     # doesn't fail silently.
-    if not json_file_path:
+    if json_file_path is None or json_file_path == "":
         logging.info(
             "load_dataset_from_json: no dataset path provided; returning an "
             "empty dataset. Expected only for orchestrators that drive their "
             "own inputs from the run config."
         )
         return {}
-    input_items = {}
+    if isinstance(json_file_path, dict):
+        if "prompts_file" not in json_file_path:
+            raise ValueError(
+                "dataset_config mapping must specify 'prompts_file'."
+            )
+        json_file_path = json_file_path["prompts_file"]
+        if session_dir is None and (
+            json_file_path is None or json_file_path == ""
+        ):
+            return {}
+        if not isinstance(json_file_path, str) or not json_file_path.strip():
+            raise ValueError(
+                "dataset_config.prompts_file must be a path string, got "
+                f"{json_file_path!r}"
+            )
+    if session_dir is not None:
+        if not isinstance(json_file_path, str):
+            raise ValueError(
+                "dataset_config must be a path string or mapping, got "
+                f"{type(json_file_path).__name__}"
+            )
+    elif not isinstance(json_file_path, (str, os.PathLike)):
+        raise ValueError(
+            "dataset_config must be a path string, got "
+            f"{type(json_file_path).__name__}"
+        )
+
     dataset_format = config.get("dataset_format", "evalbench-standard-format")
+    if (
+        not isinstance(dataset_format, str)
+        or dataset_format not in _RECOGNIZED_DATASET_FORMATS
+    ):
+        raise ValueError("Dataset not in any of the recognised formats")
+
+    input_items = {}
     if dataset_format == "bird-interact-format":
-        all_items = load_bird_interact_dataset(json_file_path, config)
+        all_items = load_bird_interact_dataset(
+            json_file_path, config, session_dir=session_dir, max_bytes=max_bytes
+        )
     elif dataset_format in ("gemini-cli-format", "agent-format"):
         all_items = load_gemini_cli_json(
-            json_file_path, config, allowed_env_names)
+            json_file_path,
+            config,
+            allowed_env_names,
+            session_dir=session_dir,
+            max_bytes=max_bytes,
+        )
     elif dataset_format == "dataset-quality-format":
         all_items = load_dataset_quality_json(
-            json_file_path, config, allowed_env_names)
+            json_file_path,
+            config,
+            allowed_env_names,
+            session_dir=session_dir,
+            max_bytes=max_bytes,
+        )
     elif dataset_format == "cortado-format":
-        all_items = load_cortado_json(json_file_path, config)
+        all_items = load_cortado_json(
+            json_file_path, config, session_dir=session_dir, max_bytes=max_bytes
+        )
     elif dataset_format == "dea-format":
-        all_items = load_dea_json(json_file_path, config)
+        all_items = load_dea_json(
+            json_file_path, config, session_dir=session_dir, max_bytes=max_bytes
+        )
     else:
-        all_items = load_json(json_file_path)
+        all_items = load_json(
+            json_file_path, session_dir=session_dir, max_bytes=max_bytes
+        )
 
     if dataset_format == "evalbench-standard-format":
         config["orchestrator"] = "oneshot"
@@ -377,8 +660,6 @@ def load_dataset_from_json(json_file_path, config, allowed_env_names=None):
     elif dataset_format == "dataset-quality-format":
         config["orchestrator"] = "agent"
         input_items = all_items
-    else:
-        raise ValueError("Dataset not in any of the recognised formats")
 
     if dataset_format not in ["gemini-cli-format", "bird-interact-format", "agent-format", "cortado-format", "dataset-quality-format"]:
         totalEntries = sum(len(input_items.get(q, []))
@@ -390,7 +671,9 @@ def load_dataset_from_json(json_file_path, config, allowed_env_names=None):
 def load_dataset_from_bird_format(dataset: Sequence[dict], config):
     input_items: dict[str, list[EvalInputRequest]] = {
         "dql": [], "dml": [], "ddl": []}
-    dataset_config = config["dataset_config"]
+    dataset_config = config.get("dataset_config", "")
+    if isinstance(dataset_config, dict):
+        dataset_config = dataset_config.get("prompts_file", "")
     dataset_str = str(dataset_config).split("/")[-1].replace(".json", "")
     dialects = config["dialects"]
     query_type = "dql"
@@ -465,6 +748,10 @@ def _union_dialects(item_dialects: list[str], config_dialects: list[str]):
 
 
 def _item_meets_config_filters(item: dict, config: dict):
+    allowed, patterns = _normalize_scenario_filters(config)
+    if not _matches_scenario_filters(item.get("id"), allowed, patterns):
+        return False
+
     if item["query_type"].lower() not in config.get(
         "query_types", ["dql", "dml", "ddl"]
     ):

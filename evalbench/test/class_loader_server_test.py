@@ -342,11 +342,11 @@ class ErrorPropagationTest(unittest.TestCase):
                 yield None
 
         async def call_eval():
-            token = rpc_id_var.set("sess-1")
+            token = rpc_id_var.set("class_loader_session_0123456789a")
             try:
                 with patch.object(
                     eval_service.SESSIONMANAGER,
-                    "get_session",
+                    "acquire_execution_lock",
                     return_value={"streaming_eval": False},
                 ), patch.object(
                     eval_service,

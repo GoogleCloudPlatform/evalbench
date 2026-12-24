@@ -17,7 +17,17 @@ import re
 import yaml
 
 from util.config import is_yaml_env_expansion_enabled
-from util.safepath import contained_path
+from util.context import is_server_session_confinement_enabled
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+    contained_path,
+    open_confined_dir,
+    read_confined_text,
+    safe_session_path,
+    validate_session_dir,
+)
 
 # Where the spec is mounted inside the case container.
 CASE_DIR = "/etc/evalbench-case"
@@ -103,60 +113,15 @@ def _sanitize_scenario_for_pod(scenario: dict) -> dict:
     }
 
 
-# Built-in server-side scorers from `scorers.score.DEFAULT_SCORERS`. Matched
-# before named-scorer `type` / nested-dict inspection so a built-in server
-# scorer name is never misrouted into a case pod.
-_BUILTIN_SERVER_SCORER_TYPES = frozenset({
-    "exact_match",
-    "recall_match",
-    "set_match",
-    "llmrater",
-    "regexp_matcher",
-    "returned_sql",
-    "executable_sql",
-    "trajectory_matcher",
-    "skills_trajectory",
-    "goal_completion",
-    "behavioral_metrics",
-    "parameter_analysis",
-    "turn_count",
-    "agent_steps",
-    "end_to_end_latency",
-    "tool_call_latency",
-    "token_consumption",
-    "tokens_processed",
-    "effective_billed_tokens",
-    "binary_rubric_scorer",
-    "python_scorer",
-    "dataform_cloud_compile",
-    "dataform_cloud_run",
-    "dataset_quality",
-    "analytics_scorer",
-})
-
-
 def _pod_scorer_type_and_cfg(
     scorer_name: str, scorer_config: Any
 ) -> tuple[Optional[str], dict]:
     """Returns `(scorer_type, inner_cfg)` if the scorer needs pod `fake_home`."""
-    cfg = scorer_config if isinstance(scorer_config, dict) else {}
-    if cfg.get("delegated", False):
-        return None, {}
-    if scorer_name in _POD_SCORER_TYPES:
-        return scorer_name, cfg
-    if scorer_name in _BUILTIN_SERVER_SCORER_TYPES:
-        return None, {}
-    # Mirror `scorers.score.get_scorer_instance`: only inspect nested dicts
-    # when `type` is falsy.
-    target_type = cfg.get("type")
-    if target_type:
-        if isinstance(target_type, str) and target_type in _POD_SCORER_TYPES:
-            return target_type, cfg
-        return None, {}
-    for pod_type in _POD_SCORER_TYPES:
-        nested = cfg.get(pod_type)
-        if isinstance(nested, dict):
-            return pod_type, nested
+    from scorers.score import resolve_scorer_type
+
+    scorer_type, inner_cfg = resolve_scorer_type(scorer_name, scorer_config)
+    if scorer_type in _POD_SCORER_TYPES:
+        return scorer_type, inner_cfg
     return None, {}
 
 
@@ -248,13 +213,26 @@ class EvalCaseSpec:
         job_id: str,
         run_time_iso: str,
         session_dir: Optional[str] = None,
+        allowed_root: Optional[str] = None,
     ) -> "EvalCaseSpec":
         """Packages `scenario` plus everything the run config depends on.
 
         `session_dir` is the directory whose `env_files/` subdirectory holds
         the scenario's declared env files (the parent of the generator's
         sandbox home). When None, env files are not shipped.
+
+        When `allowed_root` is set, every model config, shipped session
+        resource, env file, and `resolved_work_dir` probe is confined strictly
+        inside `allowed_root`. When server session confinement is enabled,
+        omitting `allowed_root` raises `SessionConfinementContextError`.
         """
+        if allowed_root is None and is_server_session_confinement_enabled():
+            raise SessionConfinementContextError(
+                "session directory confinement is required in server mode"
+            )
+        if allowed_root is not None:
+            validate_session_dir(allowed_root)
+
         case_id = str(scenario.get("id") or "case")
         child_config = copy.deepcopy(config)
 
@@ -282,31 +260,42 @@ class EvalCaseSpec:
         child_config["scorers"] = pod_scorers
 
         model_files: dict[str, str] = {}
-        _inline_model_configs(child_config, model_files)
+        _inline_model_configs(
+            child_config, model_files, allowed_root=allowed_root
+        )
 
         # Anything else pointing into the session volume -- a skills_dir in a
         # model YAML, a rubric file in a scorer block -- would silently not
         # exist in the case pod, and the case would be scored as if the
         # agent, not the harness, had failed.
-        shipper = _ResourceShipper()
+        shipper = _ResourceShipper(allowed_root=allowed_root)
         shipper.ship_tree(child_config)
         for name in list(model_files):
             model_files[name] = shipper.ship_yaml(model_files[name])
         if shipper.unshippable:
-            raise ValueError(
+            if shipper.has_confinement_error:
+                exc_cls = SessionPathConfinementError
+            elif shipper.has_size_error:
+                exc_cls = ConfinedFileTooLargeError
+            else:
+                exc_cls = ValueError
+            raise exc_cls(
                 f"Containerized case {case_id} references session resources "
                 f"that cannot be shipped to its container: "
                 f"{shipper.unshippable}. "
                 f"Only regular UTF-8 text files up to "
                 f"{MAX_SHIPPED_RESOURCE_BYTES // 1024} KiB travel with the "
-                f"case spec. Reference a path baked into the eval server "
-                f"image, or a git URL, instead -- or run this suite with "
-                f"`containerization.enabled: false`.")
+                f"case spec. Upload regular UTF-8 files under the session "
+                f"directory, bake non-model fixture assets into the eval "
+                f"server image, or use a git URL instead -- or run this suite "
+                f"with `containerization.enabled: false`.")
 
         child_scenario = _sanitize_scenario_for_pod(scenario)
-        _rewrite_work_dir(child_scenario, case_id)
+        _rewrite_work_dir(child_scenario, case_id, allowed_root=allowed_root)
 
-        env_files = _collect_env_files(child_scenario, session_dir)
+        env_files = _collect_env_files(
+            child_scenario, session_dir, allowed_root=allowed_root
+        )
 
         return cls(
             case_id=case_id,
@@ -426,7 +415,11 @@ def _env_file_key(name: str) -> str:
     return _ENV_FILE_PREFIX + name.replace("/", "__")
 
 
-def _inline_model_configs(node: Any, model_files: dict[str, str]) -> None:
+def _inline_model_configs(
+    node: Any,
+    model_files: dict[str, str],
+    allowed_root: Optional[str] = None,
+) -> None:
     """Replaces every model-config path in `node` with an inlined copy.
 
     Walks the whole config, so scorer-level `model_config` keys (goal_completion,
@@ -439,7 +432,9 @@ def _inline_model_configs(node: Any, model_files: dict[str, str]) -> None:
         if isinstance(obj, dict):
             for key, value in obj.items():
                 if key in MODEL_CONFIG_KEYS and isinstance(value, str) and value:
-                    obj[key] = _inline_one(value, model_files, seen)
+                    obj[key] = _inline_one(
+                        value, model_files, seen, allowed_root=allowed_root
+                    )
                 else:
                     visit(value)
         elif isinstance(obj, list):
@@ -449,19 +444,53 @@ def _inline_model_configs(node: Any, model_files: dict[str, str]) -> None:
     visit(node)
 
 
-def _inline_one(path: str, model_files: dict[str, str], seen: dict[str, str]) -> str:
-    key = os.path.abspath(path)
-    if key in seen:
-        return seen[key]
-    if not os.path.isfile(path):
-        # Not a readable path (already container-local, or a URI the child
-        # resolves itself). Leave it alone rather than guessing.
-        logging.warning(
-            "Model config %r is not a readable file; leaving it unresolved in "
-            "the containerized case spec.", path)
-        return path
-    with open(path, encoding="utf-8") as f:
-        content = f.read()
+def _inline_one(
+    path: str,
+    model_files: dict[str, str],
+    seen: dict[str, str],
+    allowed_root: Optional[str] = None,
+) -> str:
+    if allowed_root is not None:
+        try:
+            key = safe_session_path(allowed_root, path)
+        except SessionPathConfinementError as e:
+            raise SessionPathConfinementError(
+                f"{path} (outside session directory)"
+            ) from e
+        if key in seen:
+            return seen[key]
+        try:
+            content = read_confined_text(
+                allowed_root, path, max_bytes=MAX_SHIPPED_RESOURCE_BYTES
+            )
+        except (SessionPathConfinementError, IsADirectoryError) as e:
+            raise SessionPathConfinementError(
+                f"{path} (outside session directory)"
+            ) from e
+        except ConfinedFileTooLargeError as e:
+            raise ConfinedFileTooLargeError(
+                f"{path} (exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes)"
+            ) from e
+        except UnicodeDecodeError as e:
+            raise ValueError(f"{path} (binary)") from e
+        except FileNotFoundError:
+            logging.warning(
+                "Model config %r is not a readable file; leaving it "
+                "unresolved in the containerized case spec.", path)
+            return path
+    else:
+        key = os.path.abspath(path)
+        if key in seen:
+            return seen[key]
+        if not os.path.isfile(path):
+            # Not a readable path (already container-local, or a URI the child
+            # resolves itself). Leave it alone rather than guessing.
+            logging.warning(
+                "Model config %r is not a readable file; leaving it "
+                "unresolved in the containerized case spec.", path)
+            return path
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
     filename = f"model.{len(model_files)}.yaml"
     model_files[filename] = content
     container_path = os.path.join(CASE_DIR, filename)
@@ -495,10 +524,52 @@ class _ResourceShipper:
     records references it cannot ship so the caller can refuse the case.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, allowed_root: Optional[str] = None) -> None:
+        self._allowed_root = allowed_root
         self.files: dict[str, str] = {}
         self.unshippable: list[str] = []
+        self.has_confinement_error = False
+        self.has_size_error = False
         self._shipped: dict[str, str] = {}
+        roots = list(SESSION_ROOTS)
+        if allowed_root is not None:
+            norm_root = validate_session_dir(allowed_root)
+            prefix = norm_root + os.sep
+            if prefix not in roots:
+                roots.append(prefix)
+            # Match canonical parent-symlink paths for the same session dir,
+            # without following a symlinked `allowed_root` itself.
+            if not os.path.islink(norm_root):
+                real_root = os.path.realpath(norm_root)
+                real_prefix = real_root + os.sep
+                if (
+                    real_root != norm_root
+                    and real_root != os.path.dirname(real_root)
+                    and real_prefix not in roots
+                ):
+                    roots.append(real_prefix)
+            self._bare_roots = frozenset(
+                r.rstrip("/") for r in roots if r.rstrip("/")
+            )
+            self._yaml_markers = tuple(sorted(self._bare_roots))
+        else:
+            self._bare_roots = frozenset()
+            self._yaml_markers = tuple(roots)
+        self._roots = tuple(roots)
+
+    def _is_session_path(self, value: str) -> bool:
+        if value.startswith(self._roots):
+            return True
+        if self._allowed_root is None:
+            return False
+        candidate = "/" + value.lstrip("/") if value.startswith("//") else value
+        if candidate.startswith(self._roots):
+            return True
+        return candidate.rstrip("/") in self._bare_roots
+
+    def _record_confinement_error(self, path: str) -> None:
+        self.has_confinement_error = True
+        self.unshippable.append(f"{path} (outside session directory)")
 
     def ship_tree(self, node: Any) -> bool:
         """Rewrites session paths throughout `node`. Returns if any changed."""
@@ -511,7 +582,7 @@ class _ResourceShipper:
         changed = False
         for key in keys:
             value = node[key]
-            if isinstance(value, str) and value.startswith(SESSION_ROOTS):
+            if isinstance(value, str) and self._is_session_path(value):
                 node[key] = self._ship(value)
                 changed |= node[key] != value
             else:
@@ -520,7 +591,7 @@ class _ResourceShipper:
 
     def ship_yaml(self, text: str) -> str:
         """`ship_tree` for a YAML document held as text."""
-        if not any(root in text for root in SESSION_ROOTS):
+        if not any(marker in text for marker in self._yaml_markers):
             return text  # Keep the operator's YAML byte-for-byte.
         data = yaml.safe_load(text)
         if not self.ship_tree(data):
@@ -528,6 +599,8 @@ class _ResourceShipper:
         return yaml.safe_dump(data, sort_keys=False)
 
     def _ship(self, path: str) -> str:
+        if self._allowed_root is not None:
+            return self._ship_confined(path)
         if path in self._shipped:
             return self._shipped[path]
         if not os.path.exists(path):
@@ -547,14 +620,70 @@ class _ResourceShipper:
         except UnicodeDecodeError:
             self.unshippable.append(f"{path} (binary)")
             return path
+        return self._store(path, path, content)
+
+    def _ship_confined(self, path: str) -> str:
+        assert self._allowed_root is not None
+        if path.endswith(("/", os.sep)):
+            try:
+                fd = open_confined_dir(self._allowed_root, path)
+            except FileNotFoundError:
+                return path
+            except SessionPathConfinementError:
+                self._record_confinement_error(path)
+                return path
+            os.close(fd)
+            self.unshippable.append(f"{path} (directory)")
+            return path
+        try:
+            canonical = safe_session_path(
+                self._allowed_root, path, allow_directory=True
+            )
+        except SessionPathConfinementError:
+            self._record_confinement_error(path)
+            return path
+        if canonical in self._shipped:
+            return self._shipped[canonical]
+        try:
+            content = read_confined_text(
+                self._allowed_root,
+                path,
+                max_bytes=MAX_SHIPPED_RESOURCE_BYTES,
+            )
+        except SessionPathConfinementError:
+            self._record_confinement_error(path)
+            return path
+        except FileNotFoundError:
+            # Not an uploaded resource -- e.g. a sandbox path strictly inside
+            # the session directory that a generator creates at runtime.
+            return path
+        except IsADirectoryError:
+            self.unshippable.append(f"{path} (directory)")
+            return path
+        except ConfinedFileTooLargeError:
+            self.has_size_error = True
+            self.unshippable.append(
+                f"{path} (exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes)"
+            )
+            return path
+        except UnicodeDecodeError:
+            self.unshippable.append(f"{path} (binary)")
+            return path
+        return self._store(canonical, canonical, content)
+
+    def _store(self, cache_key: str, basename_src: str, content: str) -> str:
         name = (f"{_RESOURCE_PREFIX}{len(self.files)}."
-                f"{_UNSAFE_KEY_CHARS.sub('-', os.path.basename(path))}")
+                f"{_UNSAFE_KEY_CHARS.sub('-', os.path.basename(basename_src))}")
         self.files[name] = content
-        self._shipped[path] = os.path.join(CASE_DIR, name)
-        return self._shipped[path]
+        self._shipped[cache_key] = os.path.join(CASE_DIR, name)
+        return self._shipped[cache_key]
 
 
-def _rewrite_work_dir(scenario: dict, case_id: str) -> None:
+def _rewrite_work_dir(
+    scenario: dict,
+    case_id: str,
+    allowed_root: Optional[str] = None,
+) -> None:
     """Re-roots `resolved_work_dir` to a path that exists in the container.
 
     The dataset loader resolves `work_dir` against the dataset directory on the
@@ -568,10 +697,27 @@ def _rewrite_work_dir(scenario: dict, case_id: str) -> None:
         return
     scenario["resolved_work_dir"] = os.path.join(
         CONTAINER_WORK_DIR_ROOT, sanitize_case_id(case_id))
-    try:
-        has_contents = os.path.isdir(original) and any(os.scandir(original))
-    except OSError:
-        has_contents = False
+    if allowed_root is not None:
+        try:
+            fd = open_confined_dir(allowed_root, original)
+        except (FileNotFoundError, SessionPathConfinementError, OSError):
+            return
+        try:
+            with os.scandir(fd) as it:
+                has_contents = any(it)
+        except OSError:
+            has_contents = False
+        finally:
+            os.close(fd)
+    else:
+        try:
+            if os.path.isdir(original):
+                with os.scandir(original) as it:
+                    has_contents = any(it)
+            else:
+                has_contents = False
+        except (OSError, ValueError):
+            has_contents = False
     if has_contents:
         logging.warning(
             "Scenario %s work_dir %s is not empty, but its contents are not "
@@ -582,7 +728,11 @@ def _rewrite_work_dir(scenario: dict, case_id: str) -> None:
         )
 
 
-def _collect_env_files(scenario: dict, session_dir: Optional[str]) -> dict[str, str]:
+def _collect_env_files(
+    scenario: dict,
+    session_dir: Optional[str],
+    allowed_root: Optional[str] = None,
+) -> dict[str, str]:
     declared = scenario.get("env_files") or []
     if not declared:
         return {}
@@ -603,6 +753,31 @@ def _collect_env_files(scenario: dict, session_dir: Optional[str]) -> dict[str, 
             logging.warning(
                 "Skipped an env file of containerized case %s: %s",
                 scenario.get("id"), e)
+            continue
+        if allowed_root is not None:
+            candidate = os.path.join(env_dir, name)
+            try:
+                collected[name] = read_confined_text(
+                    allowed_root,
+                    candidate,
+                    max_bytes=MAX_SHIPPED_RESOURCE_BYTES,
+                )
+            except (FileNotFoundError, IsADirectoryError):
+                logging.warning(
+                    "Declared env file not found for containerized case %s: %s",
+                    scenario.get("id"), candidate)
+            except ConfinedFileTooLargeError as e:
+                raise ConfinedFileTooLargeError(
+                    f"Declared env file {name!r} for containerized case "
+                    f"{scenario.get('id')} exceeds "
+                    f"{MAX_SHIPPED_RESOURCE_BYTES} bytes."
+                ) from e
+            except UnicodeDecodeError:
+                raise
+            except ValueError as e:
+                logging.warning(
+                    "Skipped an env file of containerized case %s: %s",
+                    scenario.get("id"), e)
             continue
         if not os.path.isfile(src):
             logging.warning(

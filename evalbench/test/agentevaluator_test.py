@@ -3,8 +3,39 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import AgentEvaluator
 from generators.models.agent_cli import AgentCliGenerator
+from mp.mprunner import MPRunner
+from util.secretauth import SecretNotPermittedError
+
+
+class TestAgentEvaluatorShutdown(unittest.TestCase):
+
+    def test_secret_denial_waits_for_active_work_and_cancels_queued_work(self):
+        for stage in ("setup", "worker"):
+            with self.subTest(stage=stage):
+                generator = MagicMock(spec=AgentCliGenerator)
+                denial = SecretNotPermittedError("not permitted")
+                runner = MPRunner(2)
+                item = EvalGeminiCliRequest("1", '{"id":"1","starting_prompt":"hi"}')
+                with (
+                    patch("evaluator.agentevaluator.get_generator", return_value=generator),
+                    patch("evaluator.agentevaluator.SimulatedUser") as user,
+                    patch("evaluator.agentevaluator.mprunner.MPRunner", return_value=runner),
+                    patch.object(
+                        runner.executor, "shutdown", wraps=runner.executor.shutdown
+                    ) as shutdown,
+                ):
+                    if stage == "setup":
+                        user.side_effect = denial
+                    else:
+                        generator.create_command.side_effect = denial
+                    evaluator = AgentEvaluator({"model_config": "model.yaml"})
+                    with self.assertRaises(SecretNotPermittedError) as raised:
+                        evaluator.evaluate([item], "job", None)
+                    self.assertIs(raised.exception, denial)
+                    shutdown.assert_called_once_with(wait=True, cancel_futures=True)
 
 
 class TestAgentEvaluatorEnvSetup(unittest.TestCase):

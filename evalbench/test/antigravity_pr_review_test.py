@@ -19,6 +19,7 @@ import base64
 import importlib.util
 import pathlib
 import sys
+import types
 from unittest import mock
 
 import pytest
@@ -315,7 +316,10 @@ def test_parse_review_output_modes_and_loud_failure():
     parsed_fallback = review_mod.parse_review_output(None, fallback_text=fenced)
     assert parsed_fallback.classification == ".github/workflows/"
 
-    with pytest.raises(RuntimeError, match="Failed to parse structured ReviewOutput"):
+    with pytest.raises(review_mod.EmptyReviewError):
+        review_mod.parse_review_output("   ", "  ")
+
+    with pytest.raises(RuntimeError, match="no JSON object in agent text"):
         review_mod.parse_review_output(None, fallback_text="not json at all")
 
 
@@ -529,7 +533,16 @@ def test_get_file_contents_empty_file_and_out_of_range_start_line():
         assert "exceeds file length 2" in result
 
 
-def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "responses, expected_error",
+    [
+        ([], None),
+        (["  "], None),
+        (["", ""], "Empty response"),
+        (["not JSON"], "no JSON object"),
+    ],
+)
+def test_run_from_env_retries_only_empty_reviews(monkeypatch, tmp_path, responses, expected_error):
     summary_file = tmp_path / "step_summary.md"
     monkeypatch.setenv("REPOSITORY", "GoogleCloudPlatform/evalbench")
     monkeypatch.setenv("PULL_REQUEST_NUMBER", "748")
@@ -574,6 +587,9 @@ def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_pa
 
     async def fake_run_agent(**kwargs):
         observed_env_has_token.append("GITHUB_TOKEN" in review_mod.os.environ)
+        attempt = len(observed_env_has_token)
+        if attempt <= len(responses):
+            return review_mod.parse_review_output(None, responses[attempt - 1])
         return fake_review
 
     def fake_create_review(self, pr_number, payload):
@@ -586,10 +602,16 @@ def test_run_from_env_prefers_live_head_sha_and_strips_token(monkeypatch, tmp_pa
         mock.patch.object(review_mod.GitHubClient, "create_pull_request_review", fake_create_review),
         mock.patch.object(review_mod, "run_review_agent", side_effect=fake_run_agent),
     ):
+        if expected_error:
+            with pytest.raises(RuntimeError, match=expected_error):
+                asyncio.run(review_mod.run_from_env())
+            assert observed_env_has_token == [False] * len(responses)
+            assert not submitted_payloads
+            return
         exit_code = asyncio.run(review_mod.run_from_env())
 
     assert exit_code == 0
-    assert observed_env_has_token == [False]
+    assert observed_env_has_token == [False] * (1 + len(responses))
     assert len(submitted_payloads) == 1
     assert submitted_payloads[0][0] == 748
     assert submitted_payloads[0][1]["commit_id"] == "live_sha_2222"
@@ -701,3 +723,73 @@ def test_system_instructions_and_skill_list_all_review_references():
     for name in ref_files:
         assert f"references/{name}" in skill_text, f"{name} missing from SKILL.md"
         assert name in instructions, f"{name} missing from build_system_instructions()"
+
+
+def test_build_agent_config_sets_api_retry_config(monkeypatch, tmp_path):
+    class _FakeEnum:
+        AUTONOMOUS = "autonomous"
+        VIEW_FILE = types.SimpleNamespace(value="view_file")
+        LIST_DIR = types.SimpleNamespace(value="list_dir")
+        SEARCH_DIR = types.SimpleNamespace(value="search_dir")
+        FIND_FILE = types.SimpleNamespace(value="find_file")
+        FINISH = types.SimpleNamespace(value="finish")
+
+    class _Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    agy_mod = types.ModuleType("google.antigravity")
+    agy_mod.AgentBehavior = _FakeEnum
+    agy_mod.BuiltinTools = _FakeEnum
+    agy_mod.CapabilitiesConfig = _Recorder
+    agy_mod.LocalAgentConfig = _Recorder
+
+    policy_mod = types.SimpleNamespace(
+        deny_all=lambda: ("deny_all",),
+        deny=lambda *args, **kwargs: ("deny", args, kwargs),
+        allow=lambda name: ("allow", name),
+    )
+    hooks_mod = types.ModuleType("google.antigravity.hooks")
+    hooks_mod.policy = policy_mod
+
+    types_mod = types.ModuleType("google.antigravity.types")
+    types_mod.BudgetConfig = _Recorder
+    types_mod.ModelAPIRetryConfig = _Recorder
+    types_mod.RetryConfig = _Recorder
+
+    google_mod = sys.modules.get("google") or types.ModuleType("google")
+    monkeypatch.setitem(sys.modules, "google", google_mod)
+    monkeypatch.setattr(google_mod, "antigravity", agy_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "google.antigravity", agy_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.hooks", hooks_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.types", types_mod)
+
+    config = review_mod.build_agent_config(
+        repo_root=tmp_path,
+        app_data_dir=str(tmp_path / "app"),
+        save_dir=str(tmp_path / "save"),
+        tools=[],
+        auth_kwargs={"api_key": "test-key"},
+        credential_paths=(),
+    )
+
+    api_retry = config.kwargs["retry_config"].kwargs["api_retry"]
+    assert api_retry.kwargs == {"max_retries": review_mod.MAX_API_RETRIES}
+
+
+def test_main_emits_escaped_github_error_annotation(monkeypatch, capsys):
+    async def _fail():
+        raise RuntimeError("boom 50%\r\n::add-mask::secret")
+
+    monkeypatch.setattr(review_mod, "run_from_env", _fail)
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert review_mod.main() == 1
+    assert capsys.readouterr().out == (
+        "::error title=EvalBench PR review failed::"
+        "RuntimeError: boom 50%25%0D%0A::add-mask::secret\n"
+    )
+
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    assert review_mod.main() == 1
+    assert capsys.readouterr().out == ""

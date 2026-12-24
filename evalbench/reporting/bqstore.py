@@ -19,6 +19,7 @@ from reporting.report import Reporter, STORETYPE
 from reporting.runstats import _SUITE_COLUMNS
 import requests
 from util.gcp import get_gcp_project
+from util.redaction import REDACTED_PRIVATE_KEY, compact_json, redact_field
 
 try:
     import google.colab  # type: ignore
@@ -188,6 +189,13 @@ def _infer_schema(
     return fields
 
 
+def _element_field(field: bigquery.SchemaField) -> bigquery.SchemaField:
+    """Returns the schema for one item of a repeated field."""
+    return bigquery.SchemaField(
+        field.name, field.field_type, mode="NULLABLE", fields=field.fields
+    )
+
+
 def _coerce_json_value(
     val: Any,
     field: bigquery.SchemaField | None,
@@ -199,9 +207,7 @@ def _coerce_json_value(
         return None
     if field is not None and field.mode == "REPEATED":
         items = val if isinstance(val, list) else [val]
-        elem_field = bigquery.SchemaField(
-            field.name, field.field_type, mode="NULLABLE", fields=field.fields
-        )
+        elem_field = _element_field(field)
         return [
             v for e in items
             if (v := _coerce_json_value(e, elem_field)) is not None
@@ -248,6 +254,32 @@ def _coerce_json_value(
     return val
 
 
+def _redact_bq_field(
+    name: str, value: Any, field: bigquery.SchemaField | None
+) -> Any:
+    """Preserves schema identifiers but redacts keys inside free-form JSON."""
+    if field is None or value is None:
+        return redact_field(name, value)
+    if field.mode == "REPEATED" and isinstance(value, list):
+        elem_field = _element_field(field)
+        return [_redact_bq_field(name, item, elem_field) for item in value]
+    field_type = field.field_type.upper()
+    if field_type in ("RECORD", "STRUCT") and isinstance(value, dict):
+        children = {f.name.lower(): f for f in field.fields}
+        return {
+            key: _redact_bq_field(key, item, children.get(key.lower()))
+            for key, item in value.items()
+        }
+    # Nested JSON fields arrive as objects if the parent is a RECORD.
+    if field_type == "JSON" and not isinstance(value, str):
+        value = compact_json(value)
+    redacted = redact_field(name, value)
+    # insertAll expects JSON text even when a marker replaces the whole field.
+    if field_type == "JSON" and redacted == REDACTED_PRIVATE_KEY:
+        return json.dumps(redacted)
+    return redacted
+
+
 def _dataframe_to_json_rows(
     chunk: pd.DataFrame,
     schema: Sequence[bigquery.SchemaField],
@@ -285,7 +317,7 @@ def _dataframe_to_json_rows(
                 val, field, round_float_to_int=should_round
             )
             if coerced is not None:
-                row[target_col] = coerced
+                row[target_col] = _redact_bq_field(target_col, coerced, field)
         rows.append(row)
     return rows
 
@@ -312,19 +344,48 @@ def _string_column_names(
 def _truncate_str_to_json_bytes(
     val: str, target_json_bytes: int
 ) -> str | None:
-    """Truncates `val` with a marker so its JSON size fits `target_json_bytes`."""
-    suffix = _TRUNCATION_SUFFIX
-    min_bytes = len(json.dumps(suffix, allow_nan=False).encode("utf-8"))
-    if target_json_bytes < min_bytes:
-        return None
-    cur_bytes = len(json.dumps(val, allow_nan=False).encode("utf-8"))
+    """Shrinks a STRING to its byte budget or the smallest marked preview."""
+    # BigQuery STRING columns can hold JSON transcripts. Compact them before
+    # discarding any content. Never cut through a JSON token on the wire.
+    original_bytes = len(json.dumps(val))
+    cur_bytes = original_bytes
+    compact = None
+    try:
+        decoded = json.loads(val)
+    except (ValueError, RecursionError):
+        is_json = False
+    else:
+        is_json = True
+        try:
+            candidate = compact_json(decoded)
+        except (ValueError, RecursionError):
+            pass  # Keep the original text for the preview.
+        else:
+            # Escaped line separators and normalized numbers can cost more bytes.
+            compact_bytes = len(json.dumps(candidate))
+            if compact_bytes < original_bytes:
+                if compact_bytes <= target_json_bytes:
+                    return candidate
+                compact = candidate
+                cur_bytes = compact_bytes
+                val = compact
+            if isinstance(decoded, str):
+                val = decoded
+
+    def preview(cut: int) -> str:
+        text = val[:cut] + _TRUNCATION_SUFFIX
+        return compact_json(text) if is_json else text
+
+    suffix = preview(0)
+    min_bytes = len(json.dumps(suffix))
     if cur_bytes <= min_bytes:
-        return None
+        # Another column can supply the remaining savings.
+        return compact
     budget = max(0, target_json_bytes - min_bytes)
     cut = min(len(val), int(len(val) * (budget / cur_bytes)))
     while cut > 0:
-        candidate = val[:cut] + suffix
-        cand_bytes = len(json.dumps(candidate, allow_nan=False).encode("utf-8"))
+        candidate = preview(cut)
+        cand_bytes = len(json.dumps(candidate))
         if cand_bytes <= target_json_bytes:
             return candidate
         overflow = cand_bytes - target_json_bytes
@@ -353,9 +414,6 @@ def _fit_row_to_limit(
     truncated_cols: list[str] = []
     unshrinkable: set[str] = set()
     current_bytes = original_bytes
-    suffix_bytes = len(
-        json.dumps(_TRUNCATION_SUFFIX, allow_nan=False).encode("utf-8")
-    )
 
     while current_bytes > max_bytes:
         candidates = [
@@ -372,10 +430,10 @@ def _fit_row_to_limit(
         if not candidates:
             break
         val_bytes, col, val = max(candidates)
-        target = max(suffix_bytes, val_bytes - (current_bytes - max_bytes))
+        target = val_bytes - (current_bytes - max_bytes)
         shrunk = _truncate_str_to_json_bytes(val, target)
         unshrinkable.add(col)
-        if shrunk is None or shrunk == val:
+        if shrunk is None or len(json.dumps(shrunk)) >= val_bytes:
             continue
         truncated[col] = shrunk
         truncated_cols.append(col)

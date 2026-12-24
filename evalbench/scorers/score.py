@@ -4,6 +4,10 @@ import os
 from typing import Any
 
 from dataset.evaloutput import EvalOutput
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from scorers import agentsteps
 from scorers import analyticsscorer
 from scorers import behavioralmetrics
@@ -34,6 +38,8 @@ from scorers import trajectorymatcher
 from scorers import turncount
 from scorers.dataset_quality.scorer import DatasetQualityScorer
 from scorers.remote_scorer import RemoteScorerProxy
+from util.callerauth import HOST_EXECUTED_SCORERS
+from util.context import rpc_id_var
 
 
 DEFAULT_SCORERS: dict[str, type[comparator.Comparator]] = {
@@ -68,6 +74,19 @@ DEFAULT_SCORERS: dict[str, type[comparator.Comparator]] = {
     "dataset_quality": DatasetQualityScorer,
     "analytics_scorer": analyticsscorer.AnalyticsScorer,
 }
+
+
+def _python_scorer_public_name(config: dict, fallback: str | None) -> str | None:
+    """Match PythonScorer's configured name and script-basename fallback."""
+    custom_name = config.get("scorer_name")
+    if custom_name:
+        return custom_name
+    script_path = config.get("script_path")
+    if isinstance(script_path, str):
+        from_path = os.path.splitext(os.path.basename(script_path))[0].strip()
+        if from_path:
+            return from_path
+    return fallback
 
 
 def _build_instances(
@@ -120,16 +139,63 @@ def _build_instances(
         kwargs["global_models"] = global_models
 
     if scorer_cls == pythonscorer.PythonScorer:
-        custom_name = config.get("scorer_name")
-        script_path = config.get("script_path")
-        if not custom_name and script_path and isinstance(script_path, str):
-            custom_name = os.path.splitext(
-                os.path.basename(script_path)
-            )[0].strip()
+        custom_name = _python_scorer_public_name(config, fallback=None)
         if custom_name:
             kwargs["name"] = custom_name
 
     return [scorer_cls(config, **kwargs)]
+
+
+def resolve_scorer_type(
+    scorer_name: str,
+    scorer_config: Any,
+) -> tuple[str | None, dict]:
+    """Resolves a configured scorer entry to `(default_scorer_type, cfg)`.
+
+    Returns `(None, {})` for invalid entries, delegated scorers (which run on
+    the client via `RemoteScorerProxy`), and unknown scorer types.
+    """
+    if scorer_config is None or isinstance(scorer_config, bool):
+        cfg = {}
+    elif isinstance(scorer_config, dict):
+        cfg = scorer_config
+    else:
+        return None, {}
+
+    if cfg.get("delegated", False):
+        return None, {}
+
+    if scorer_name in DEFAULT_SCORERS:
+        return scorer_name, cfg
+
+    target_type = cfg.get("type")
+    inner_cfg = cfg
+    if not target_type:
+        for default_type in DEFAULT_SCORERS:
+            nested = cfg.get(default_type)
+            if isinstance(nested, dict):
+                target_type = default_type
+                inner_cfg = nested
+                break
+
+    if isinstance(target_type, str) and target_type in DEFAULT_SCORERS:
+        return target_type, inner_cfg
+    return None, {}
+
+
+def configured_host_scorers(config: Any) -> list[str]:
+    """Returns sorted host-executed scorer types requested by `config`."""
+    if not isinstance(config, dict):
+        return []
+    scorers = config.get("scorers")
+    if not isinstance(scorers, dict):
+        return []
+    found: set[str] = set()
+    for scorer_name, scorer_cfg in scorers.items():
+        scorer_type, _ = resolve_scorer_type(scorer_name, scorer_cfg)
+        if scorer_type in HOST_EXECUTED_SCORERS:
+            found.add(scorer_type)
+    return sorted(found)
 
 
 def get_scorer_instance(
@@ -146,48 +212,96 @@ def get_scorer_instance(
 
     # If marked delegated, proxy across reverse bidi stream
     if scorer_config.get("delegated", False):
-        return [RemoteScorerProxy(scorer_name, scorer_config)]
-
-    # Direct match in global DEFAULT_SCORERS map
-    if scorer_name in DEFAULT_SCORERS:
-        return _build_instances(
-            DEFAULT_SCORERS[scorer_name],
-            scorer_config,
-            experiment_config,
-            eval_output_item,
-            global_models,
+        session_id = rpc_id_var.get(None) or (
+            experiment_config.get("session_id")
+            if isinstance(experiment_config, dict)
+            else None
         )
-
-    # Named Scorer: check `type` attribute or nested type dictionary
-    target_type = scorer_config.get("type")
-    cfg = scorer_config
-    if not target_type:
-        for default_type in DEFAULT_SCORERS:
-            if (
-                default_type in scorer_config
-                and isinstance(scorer_config[default_type], dict)
-            ):
-                target_type = default_type
-                cfg = scorer_config[default_type]
-                break
-
-    if target_type and target_type in DEFAULT_SCORERS:
-        base_instances = _build_instances(
-            DEFAULT_SCORERS[target_type],
-            cfg,
-            experiment_config,
-            eval_output_item,
-            global_models,
-        )
-        custom_name = scorer_config.get("scorer_name") or scorer_name
         return [
-            namedscorer.NamedScorer(
-                name=custom_name, base_scorer=base, target_type=target_type
+            RemoteScorerProxy(
+                scorer_name, scorer_config, session_id=session_id
             )
-            for base in base_instances
         ]
 
-    return []
+    target_type, cfg = resolve_scorer_type(scorer_name, scorer_config)
+    if target_type is None:
+        return []
+
+    base_instances = _build_instances(
+        DEFAULT_SCORERS[target_type],
+        cfg,
+        experiment_config,
+        eval_output_item,
+        global_models,
+    )
+    if scorer_name in DEFAULT_SCORERS:
+        return base_instances
+
+    custom_name = scorer_config.get("scorer_name") or scorer_name
+    return [
+        namedscorer.NamedScorer(
+            name=custom_name, base_scorer=base, target_type=target_type
+        )
+        for base in base_instances
+    ]
+
+
+def construction_error_metric_name(scorer_name: str, config: dict) -> str:
+    """Use a named scorer's public metric name even if construction fails.
+
+    Default scorers are not wrapped. Named binary rubrics have a
+    determinable first criterion index of zero. Other dynamic category
+    names may be unknowable before construction, so use the public name.
+    """
+    if not isinstance(config, dict) or config.get("delegated", False):
+        return scorer_name
+    if scorer_name == "python_scorer":
+        return str(_python_scorer_public_name(config, fallback=scorer_name))
+    if scorer_name in DEFAULT_SCORERS:
+        return scorer_name
+
+    target_type = config.get("type")
+    cfg = config
+    if not target_type:
+        for default_type in DEFAULT_SCORERS:
+            if isinstance(config.get(default_type), dict):
+                target_type = default_type
+                cfg = config[default_type]
+                break
+
+    if isinstance(target_type, str) and target_type in DEFAULT_SCORERS:
+        public_name = str(config.get("scorer_name") or scorer_name)
+        if target_type == "python_scorer":
+            base_name = _python_scorer_public_name(
+                cfg, fallback=target_type)
+            if isinstance(base_name, str):
+                return namedscorer.resolve_named_scorer_name(
+                    public_name, base_name, target_type)
+        if target_type == "binary_rubric_scorer":
+            return namedscorer.resolve_named_scorer_name(
+                public_name, "binary_rubric_scorer_0", target_type)
+        return public_name
+    return scorer_name
+
+
+def _scorer_error_row(eval_output_item, scorer_name: str, exc: Exception) -> dict:
+    """Record grader failures using the existing score row fields.
+
+    Agent reporting excludes these errors from scored verdicts;
+    non-agent reporting retains its existing failure accounting.
+    """
+    return {
+        "comparator": str(scorer_name),
+        "score": 0,
+        "comparison_error": f"{type(exc).__name__}: {exc}",
+        "comparison_logs": None,
+        "id": eval_output_item["id"],
+        "generated_sql": eval_output_item["generated_sql"],
+        "generated_error": eval_output_item["generated_error"],
+        "dialects": eval_output_item["dialects"],
+        "database": eval_output_item["database"],
+        "job_id": eval_output_item["job_id"],
+    }
 
 
 def compare(
@@ -196,70 +310,83 @@ def compare(
     scoring_results: list[dict],
     global_models,
 ):
-    """Run comparators against eval output."""
-    scorers = experiment_config["scorers"]
-    comparators: list[comparator.Comparator] = []
-
-    for name, config in scorers.items():
-        comparators.extend(
-            get_scorer_instance(
-                name,
-                config,
-                experiment_config,
-                eval_output_item,
-                global_models,
-            )
-        )
-
-    for comp in comparators:
-        # Each element is (comparator_name, score, logs, error). Most
-        # comparators produce one row, but a whole-dataset scorer like
-        # dataset_quality returns a list of rows (one per category).
-        rows: list = []
+    """Evaluate independent scorers without losing good rows to another error."""
+    scorers_cfg = experiment_config.get("scorers")
+    for scorer_name, config in (
+        scorers_cfg if isinstance(scorers_cfg, dict) else {}
+    ).items():
         try:
-            if eval_output_item["generated_sql"] is not None:
-                sig = inspect.signature(comp.compare)
-                compare_kwargs = {}
-                if "database" in sig.parameters:
-                    compare_kwargs["database"] = eval_output_item.get(
-                        "database", ""
-                    )
-                result = comp.compare(
-                    eval_output_item["nl_prompt"],
-                    eval_output_item["golden_sql"],
-                    eval_output_item["query_type"],
-                    eval_output_item["golden_result"],
-                    eval_output_item.get("golden_eval_results", ""),
-                    eval_output_item["golden_error"],
-                    eval_output_item["generated_sql"],
-                    eval_output_item["generated_result"],
-                    eval_output_item.get("eval_results", ""),
-                    eval_output_item["generated_error"],
-                    **compare_kwargs,
-                )
-                if isinstance(result, list):
-                    rows = [(name, s, logs, None) for name, s, logs in result]
-                else:
-                    score, logs = result
-                    rows = [(comp.name, score, logs, None)]
-        except Exception as e:
-            rows = [(comp.name, 0, None, e)]
-        if not rows:
-            rows = [(comp.name, 0, None, None)]
-        for name, score_val, logs, error in rows:
-            score_dict = comparator.ComparisonResult(
-                comp, score_val, comparison_logs=logs, comparison_error=error
-            ).to_dict()
-            score_dict["comparator"] = name
-            score_dict.update({
-                "id": eval_output_item["id"],
-                "generated_sql": eval_output_item["generated_sql"],
-                "generated_error": eval_output_item["generated_error"],
-                "dialects": eval_output_item["dialects"],
-                "database": eval_output_item["database"],
-                "job_id": eval_output_item["job_id"],
-            })
-            logging.debug(
-                "scoring: %s %s %s", score_dict["id"], name, score_val
+            comparators = get_scorer_instance(
+                scorer_name, config, experiment_config,
+                eval_output_item, global_models,
             )
-            scoring_results.append(score_dict)
+        except Exception as exc:
+            logging.exception("Could not construct scorer %s", scorer_name)
+            public_name = construction_error_metric_name(scorer_name, config)
+            scoring_results.append(_scorer_error_row(
+                eval_output_item, public_name, exc))
+            continue
+
+        for comp in comparators:
+            # One configured scorer may produce multiple rows. Stage and publish
+            # the entire comparator's result only after all rows serialize.
+            try:
+                rows = []
+                try:
+                    if eval_output_item["generated_sql"] is not None:
+                        sig = inspect.signature(comp.compare)
+                        compare_kwargs = {}
+                        if "database" in sig.parameters:
+                            compare_kwargs["database"] = eval_output_item.get(
+                                "database", "")
+                        result = comp.compare(
+                            eval_output_item["nl_prompt"],
+                            eval_output_item["golden_sql"],
+                            eval_output_item["query_type"],
+                            eval_output_item["golden_result"],
+                            eval_output_item.get("golden_eval_results", ""),
+                            eval_output_item["golden_error"],
+                            eval_output_item["generated_sql"],
+                            eval_output_item["generated_result"],
+                            eval_output_item.get("eval_results", ""),
+                            eval_output_item["generated_error"],
+                            **compare_kwargs,
+                        )
+                        if isinstance(result, list):
+                            rows = [(name, s, logs, None)
+                                    for name, s, logs in result]
+                        else:
+                            score, logs = result
+                            rows = [(comp.name, score, logs, None)]
+                except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                    raise
+                except Exception as exc:
+                    # Preserve the existing comparison-error convention.
+                    rows = [(comp.name, 0, None, exc)]
+
+                if not rows:
+                    rows = [(comp.name, 0, None, None)]
+
+                staged = []
+                for row_name, score_val, logs, error in rows:
+                    record = comparator.ComparisonResult(
+                        comp, score_val,
+                        comparison_logs=logs, comparison_error=error,
+                    ).to_dict()
+                    record["comparator"] = row_name
+                    record.update({
+                        "id": eval_output_item["id"],
+                        "generated_sql": eval_output_item["generated_sql"],
+                        "generated_error": eval_output_item["generated_error"],
+                        "dialects": eval_output_item["dialects"],
+                        "database": eval_output_item["database"],
+                        "job_id": eval_output_item["job_id"],
+                    })
+                    staged.append(record)
+            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                raise
+            except Exception as exc:
+                logging.exception("Scorer %s could not serialize result", comp.name)
+                staged = [_scorer_error_row(eval_output_item, comp.name, exc)]
+
+            scoring_results.extend(staged)

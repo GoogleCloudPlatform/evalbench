@@ -42,6 +42,9 @@ def _install_stub_eval_service() -> None:
             return await continuation(handler_call_details)
 
     class _AckEvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
+        def __init__(self, caller_policy=None) -> None:
+            pass
+
         async def EvalConfig(self, request, context):
             received = sum(len(r.content) for r in request.resources)
             return eval_response_pb2.EvalResponse(response="ack", session_id=str(received))

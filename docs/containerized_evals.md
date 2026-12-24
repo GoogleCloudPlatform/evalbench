@@ -5,7 +5,7 @@ By default, agentic evaluations run every scenario as a subprocess inside the ev
 **Containerized execution** runs each eval case as its own short-lived Kubernetes Job on dedicated, autoscaling GKE worker node pools. Enable it per run config with `containerization: true` (or `containerization: {enabled: true}`).
 
 > [!NOTE]
-> Containerized execution supports the **Claude Code** generator (`generator: claude_code`) on batch `agent` / `geminicli` orchestrators only. Unsupported generators, non-agent orchestrators (for example `oneshot`, `interact`, `dataagent`), and streaming evaluations fail fast with `ValueError` instead of falling back to in-process execution.
+> Containerized execution supports **Antigravity CLI** (`generator: agy_cli`), **Claude Code** (`generator: claude_code`), and **Gemini CLI** (`generator: gemini_cli`) on the batch `agent` and `geminicli` orchestrators. Other generators, custom `generator_class` overrides, other orchestrators, and streaming evaluations raise `ValueError`.
 
 ## How it works
 
@@ -78,7 +78,7 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 - `EVAL_GCP_PROJECT_ID` and `EVAL_GCP_PROJECT_REGION` (plus optional `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`): inherited by case pods for Vertex AI simulated users and LLM scorers when model YAMLs omit `gcp_project_id` and `gcp_region` (already set in `evalbench.yaml` and `evalbench-test.yaml`).
 - `EVALBENCH_WORKER_POOLS`: comma-separated list of dedicated worker pool names (already set to `evalbench-worker-pool-1,evalbench-worker-pool-2` in `evalbench.yaml` and `evalbench-test.yaml`).
 - `EVALBENCH_CONTAINERIZATION_ENABLED`: optional server-side kill switch (default: allowed). Set to `false` (or `0`, `no`, `off`) to run all new containerized configs in-process without editing client run configs.
-- `EVALBENCH_MAX_CONCURRENT_PER_POOL`: optional per-pool concurrency cap across all active runs (default `8`). Size this to match each worker pool's node count and `MACHINE_TYPE` capacity.
+- `EVALBENCH_MAX_CONCURRENT_PER_POOL`: optional per-pool concurrency cap across all active runs (default `8`; set to `150` in `evalbench.yaml` for 300 concurrent cases across 2 pools). Size this to match each worker pool's node count and `MACHINE_TYPE` capacity (for example, `MACHINE_TYPE=n2-standard-16 MAX_NODES=12 DISK_SIZE=250` per pool holds ~13–14 case pods per node, or ~312–336 pods across 2 pools).
 - `EVALBENCH_MAX_SLOT_WAIT_SECONDS`: optional admission cap (in seconds) on how long a containerized run waits for its first free worker-pool slot (unset waits indefinitely). When all pools remain full past the limit, the `Eval` RPC returns gRPC `RESOURCE_EXHAUSTED` so callers can back off and retry. Once a run acquires its first slot, remaining cases in that run wait for slots as earlier cases complete.
 - `EVALBENCH_SERVER_CONTAINER`: required when the server container name is not `evalbench-eval` and sidecars may be present (set to `evalbench-test-eval` in `evalbench-test.yaml`).
 
@@ -98,7 +98,17 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 
 ## Run config reference
 
-Start from [datasets/claude-code-tools/example_run_containerized_config.yaml](/datasets/claude-code-tools/example_run_containerized_config.yaml).
+Choose the [Antigravity CLI example](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code example](/datasets/claude-code-tools/example_run_containerized_config.yaml), or [Gemini CLI example](/datasets/gemini-cli-tools/example_run_containerized_config.yaml). Each case starts with a fresh home directory. All turns in a case share that home and CLI session.
+
+Remote gRPC runs must upload `model_config` and `simulated_user_model_config` as `EvalConfig` session resources (the stock `evalbench/client/eval_client.py` does not upload resources). For multi-turn scenarios, replace the no-op simulated user in the Antigravity and Gemini examples with a user model.
+
+The Antigravity example asks `agy` to run `echo evalbench-agy-ok` with `run_command`. It needs no MCP server. The trajectory score checks the tool name, not the command output or exit status.
+
+Each Antigravity case downloads the latest `agy` release and probes the model before the first turn. Workers need network access to the [installer](https://antigravity.google/cli/install.sh) and its downloads. The [model config](/datasets/model_configs/agy_cli_sandbox_model.yaml) uses Workload Identity and the metadata project for quota. The case service account needs access to the selected model. To use another quota project, set `env.GOOGLE_CLOUD_QUOTA_PROJECT` in the uploaded model YAML.
+
+The Gemini CLI example asks the agent to create a greeting file in its sandbox. The server scores the `write_file` tool call, not the file contents.
+
+The [Gemini CLI model config](/datasets/model_configs/gemini_cli_vertex_model.yaml) uses Vertex AI and the eval server's `GOOGLE_CLOUD_PROJECT`. Grant the case service account access to the model in that project. Workers need access to the npm registry for the configured `gemini_cli_version`.
 
 ### Remote run config setting
 
@@ -121,7 +131,7 @@ All other containerization settings — including `worker_pools`, `max_concurren
 | Failed Job retention | Kept for `900s` (`ttl_seconds_after_finished`) | Successful Jobs are deleted immediately |
 | Image-pull / unschedulable grace | `300s` / `600s` | Allows cold-start pulls and scale-from-zero node provisioning |
 
-Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` from the server environment when set.
+By default, case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `EVALBENCH_CUSTOM_CLASS_MODULES` when the server sets them. They also inherit the [Secret Manager policy](eval_server.md#limit-secret-manager-access): `EVALBENCH_SECRET_CHECK`, `EVALBENCH_ALLOWED_DB_SECRETS`, and `EVALBENCH_ALLOWED_MODEL_SECRETS`.
 
 ### Server and local CLI environment variables
 
@@ -152,8 +162,8 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
   kubectl -n <namespace> set env deployment/<eval-server-deployment> \
     EVALBENCH_CONTAINERIZATION_ENABLED=false
   ```
-  To re-enable containerization, remove the variable with `EVALBENCH_CONTAINERIZATION_ENABLED-`. Leave this variable out of the Deployment manifest so future deploys do not overwrite an active rollback. Updating an environment variable restarts the singleton eval server pod (`replicas: 1`, `strategy: Recreate`) and terminates in-flight runs and case Jobs. Fallback runs record `containerization: false` and `containerization_disabled_by_env: true` in reported configs. `EvalConfig` and orchestrator validation still reject unsupported configs. Unrecognized values log an `ERROR` at server startup and fail containerized `Eval` RPCs with gRPC `INTERNAL` before `set_up_script` runs, while in-process RPCs continue to work.
-- **Unshippable local inputs:** Uploaded session directories, binary files, and files over 256 KiB fail up front with an error. `resolved_work_dir` is re-rooted to `/tmp/evalbench-work/<case_id>` without copying host files (a non-empty work dir logs a warning).
+  To re-enable containerization, remove the variable with `EVALBENCH_CONTAINERIZATION_ENABLED-`. Leave this variable out of the Deployment manifest so future deploys do not overwrite an active rollback. Updating an environment variable restarts the singleton eval server pod (`replicas: 1`, `strategy: Recreate`) and terminates in-flight runs and case Jobs. Fallback runs record `containerization: false` and `containerization_disabled_by_env: true` in reported configs. On an `EVALBENCH_CALLER_CHECK=enforce` cluster, disabling `EVALBENCH_CONTAINERIZATION_ENABLED` blocks `dataform_compile`, `dataform_run`, `dbt_compile`, and `dbt_run` unless they are opted in via `EVALBENCH_ALLOWED_HOST_SCORERS` and `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS`. `EvalConfig` and orchestrator validation still reject unsupported configs. Unrecognized values log an `ERROR` at server startup and fail containerized `Eval` RPCs with gRPC `INTERNAL` before `set_up_script` runs, while in-process RPCs continue to work.
+- **Unshippable local inputs:** Uploaded session directories, binary files, and files over 256 KiB fail up front with an error. In server mode, out-of-session paths, symlinks, hard links, and non-regular files (such as FIFOs) are also rejected. `resolved_work_dir` is re-rooted to `/tmp/evalbench-work/<case_id>` without copying host files (a non-empty work dir logs a warning).
 
 ## Troubleshooting
 
@@ -172,5 +182,7 @@ Case pods inherit `EVAL_GCP_PROJECT_ID`, `EVAL_GCP_PROJECT_REGION`, `GOOGLE_CLOU
 ## Related
 
 - [Agentic evaluations](/docs/agentic-evals.md)
+- [Antigravity CLI agent testing](/docs/agy_cli_agent_testing.md)
 - [Claude Code agent testing](/docs/claude_code_agent_testing.md)
+- [Gemini CLI agent testing](/docs/gemini_cli_agent_testing.md)
 - [Run config reference](/docs/configs/run-config.md)

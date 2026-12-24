@@ -65,8 +65,8 @@ max_attempts: 3
 
 # GCP Specific Configuration (Required for gcp_vertex_claude and gcp_vertex_gemini)
 gcp_project_id: my_cool_gcp_project
-gcp_region: us-east5
-vertex_model: gemini-2.0-pro-exp-02-05
+gcp_region: global
+vertex_model: gemini-4-neon
 ```
 
 ### Agent Runtime Example

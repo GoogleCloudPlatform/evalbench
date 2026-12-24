@@ -1,6 +1,7 @@
 """Validation tests for containerized eval deploy assets, RBAC, and docs."""
 
 import ast
+import json
 import os
 import re
 import shlex
@@ -23,6 +24,7 @@ from container.config import (
 from evaluator.containeragentevaluator import ContainerAgentEvaluator
 from scorers.score import DEFAULT_SCORERS
 from util.config import get_eval_case_timeout, load_yaml_config
+from work.agentscorework import AgentScoreWork
 
 _REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,12 +37,16 @@ _EVALBENCH_TEST_YAML = os.path.join(_K8S_DIR, "evalbench-test.yaml")
 _K8S_BACKEND_PY = os.path.join(
     _REPO_ROOT, "evalbench", "container", "k8s_backend.py"
 )
-_EXAMPLE_CONFIG = os.path.join(
-    _REPO_ROOT,
-    "datasets",
-    "claude-code-tools",
-    "example_run_containerized_config.yaml",
-)
+_EXAMPLE_CONFIGS = {
+    generator: os.path.join(
+        _REPO_ROOT, "datasets", directory, "example_run_containerized_config.yaml"
+    )
+    for generator, directory in (
+        ("agy_cli", "agy-cli-tools"),
+        ("claude_code", "claude-code-tools"),
+        ("gemini_cli", "gemini-cli-tools"),
+    )
+}
 _DOCS_FILE = os.path.join(_REPO_ROOT, "docs", "containerized_evals.md")
 
 # Maps Kubernetes Python client method names used on `_core` / `_batch` to
@@ -207,6 +213,9 @@ class TestServerDeploymentManifests(unittest.TestCase):
             env["EVALBENCH_WORKER_POOLS"]["value"],
             "evalbench-worker-pool-1,evalbench-worker-pool-2",
         )
+        self.assertEqual(
+            env["EVALBENCH_MAX_CONCURRENT_PER_POOL"]["value"], "150"
+        )
         # Keep the kill switch unset in manifests so redeploys never overwrite
         # an active `kubectl set env` rollback.
         self.assertNotIn("EVALBENCH_CONTAINERIZATION_ENABLED", env)
@@ -250,7 +259,36 @@ class TestServerDeploymentManifests(unittest.TestCase):
 class TestExampleContainerizedConfig(unittest.TestCase):
 
     def test_passes_server_validation_and_references_existing_files(self):
-        cfg = load_yaml_config(_EXAMPLE_CONFIG)
+        for generator, path in _EXAMPLE_CONFIGS.items():
+            with self.subTest(generator=generator):
+                self._check_example(load_yaml_config(path), generator)
+
+    def test_gemini_example_scores_the_native_write_file_call(self):
+        self._check_native_tool_score("gemini_cli", "write_file")
+
+    def test_agy_example_scores_the_native_run_command_call(self):
+        self._check_native_tool_score("agy_cli", "run_command")
+
+    def _check_native_tool_score(self, generator, tool):
+        cfg = load_yaml_config(_EXAMPLE_CONFIGS[generator])
+        with open(os.path.join(_REPO_ROOT, cfg["dataset_config"]), encoding="utf-8") as f:
+            scenario, = json.load(f)["scenarios"]
+
+        # The default filter drops native tools from both trajectories, so
+        # even a missing call would look like a perfect match.
+        for tools, expected in (([], 0), ([tool], 100)):
+            with self.subTest(tools=tools):
+                row = {
+                    "eval_id": scenario["id"],
+                    "scenario": scenario,
+                    "accumulated_tools": tools,
+                }
+                scores = []
+                AgentScoreWork(cfg, row, scores).run()
+                metrics = {s["comparator"]: s["score"] for s in scores}
+                self.assertEqual(metrics["trajectory_matcher"], expected)
+
+    def _check_example(self, cfg, generator):
         self.assertIs(cfg.get("containerization"), True)
         reject_server_owned_settings(cfg)
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
@@ -278,7 +316,7 @@ class TestExampleContainerizedConfig(unittest.TestCase):
         resolved = dict(cfg)
         resolved["model_config"] = os.path.join(_REPO_ROOT, cfg["model_config"])
         self.assertEqual(
-            ContainerAgentEvaluator._validate_generator(resolved), "claude_code"
+            ContainerAgentEvaluator._validate_generator(resolved), generator
         )
         for key in (
             "dataset_config", "model_config", "simulated_user_model_config"
@@ -767,7 +805,7 @@ class TestDeployPortability(unittest.TestCase):
         for path in (
             _WORKER_RBAC,
             _WORKER_POOLS_SH,
-            _EXAMPLE_CONFIG,
+            *_EXAMPLE_CONFIGS.values(),
             _DOCS_FILE,
         ):
             with open(path, encoding="utf-8") as f:

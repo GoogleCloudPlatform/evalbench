@@ -143,7 +143,9 @@ class EvalServiceTest(_EvalsetTestCase):
         path = self._write_evalset(starting_prompt)
         with patch.dict(os.environ, _ENV), patch.object(sys, "argv", [argv0]):
             os.environ.pop(dataset.SERVER_ENV_VARS_SETTING, None)
-            return eval_service._load_client_dataset(path, dict(self.CONFIG))
+            return eval_service._load_client_dataset(
+                path, dict(self.CONFIG), session_dir=os.path.dirname(path)
+            )
 
     def test_rejects_a_server_variable_with_each_start_command(self):
         for argv0 in (

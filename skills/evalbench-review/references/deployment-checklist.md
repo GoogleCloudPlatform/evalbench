@@ -21,7 +21,7 @@ tests will tell you.
 
 | Mode | Detected by | supervisord conf | Processes started |
 |---|---|---|---|
-| GKE | `KUBERNETES_SERVICE_HOST` is set | `supervisord_evalbench.conf` | `evalbench/eval_server.py` only |
+| GKE | `KUBERNETES_SERVICE_HOST` is set | `supervisord_evalbench.conf` | `evalbench/eval_server.py` + `exit_on_fatal` eventlistener (stops PID 1 on `PROCESS_STATE_FATAL`) |
 | Cloud Run | `CLOUD_RUN == "True"` | `supervisord_cloudrun.conf` | viewer frontend + `viewer/run_precompute.py` — **no gRPC eval server** |
 | Local / container | neither | `supervisord_combined.conf` | frontend + eval server + precompute, `PRECOMPUTE_INTERVAL=30` |
 
@@ -135,7 +135,9 @@ Rules:
   `/tmp_sessions/` (for example `/tmp_sessions/impersonated_adc.json`).
   `SessionManager.load_sessions_from_disk()` and `reap_expired()` must operate
   only on valid session directories and leave top-level regular files intact
-  (while still unlinking unexpected symlinks).
+  (while still unlinking unexpected symlinks). Keep caches outside `/tmp_sessions/`.
+  After a restart, `SessionManager` treats directories with valid session names
+  as sessions and can delete them when they expire.
 - The prod root filesystem is writable (`readOnlyRootFilesystem: false`) but
   ephemeral and shared with the node, while `evalbench-test.yaml` enforces
   `readOnlyRootFilesystem: true` + non-root `runAsUser: 65532`. Large artifacts
@@ -182,7 +184,8 @@ Under `evalbench_service/k8s/`: `namespace.yaml`, `pvc.yaml`, `ksa.yaml`,
   (`automountServiceAccountToken: false`) and minimal namespace-scoped
   `Role/evalbench-case-dispatcher` for `evalbench-ksa`. Do not remove the
   Downward API env vars, widen RBAC beyond `k8s_backend.py`, or grant K8s RBAC
-  to `evalbench-case-ksa`.
+  to `evalbench-case-ksa`. For network policy changes, check which pod labels
+  each selector matches. A policy for case pods need not cover the server.
 - **Health probes & ports.** The container declares 50051 (`grpc`), 8000
   (`health` — `/healthz` for startup/liveness and `/readyz` for readiness via
   `util/health.py`, since kubelet cannot probe ALTS gRPC), and 3000 (`ui`).
@@ -225,12 +228,13 @@ updated by `.ci/release.cloudbuild.yaml`).
 
 ## Cloud Build pipelines (`.ci/*.cloudbuild.yaml`)
 
-Five Cloud Build pipelines gate and ship EvalBench:
+Six Cloud Build triggers (plus `.ci/smoke_gate.cloudbuild.yaml`, submitted as a child build by the release pipeline) gate and ship EvalBench:
 
 | Pipeline | Role | What breaks it |
 |---|---|---|
 | `.ci/build.cloudbuild.yaml` | Main build & integration gate (push to `main`): `uv sync` + proto + full `pytest evalbench/test` (only CI job running `bigtable_test.py` and `spanner_test.py`), builds `:COMMIT_SHA` with `:build-cache`, runs a real eval with `datasets/bat/example_run_config.yaml`, verifies via `.ci/verify_build.py`. | Breaking `datasets/bat/example_run_config.yaml`, renaming/removing scorer keys it uses, or breaking `.ci/verify_build.py`. |
 | `.ci/harness.cloudbuild.yaml` | Agent harness smoke tests (`agy_cli`, `claude_code`, etc.) against `.ci/run_config.yaml` / `.ci/skills_run_config.yaml`, graded by `.ci/verify_harness.py`. | Breaking CLI invocation, skill install, or trajectory/output format expected by `.ci/verify_harness.py`. |
+| `.ci/harness-cache.cloudbuild.yaml` | Post-merge harness cache builder (push to `main`): builds `evalbench_service/Dockerfile` with `--cache-from` and pushes `evalbench-harness-ci:cache`. | Breaking `evalbench_service/Dockerfile` or changing the `:cache` tag path pulled by `.ci/harness.cloudbuild.yaml` and `.ci/nl2sql.cloudbuild.yaml`. |
 | `.ci/nl2sql.cloudbuild.yaml` | NL2SQL presubmit smoke eval (`QueryData` against `.ci/nl2sql_run_config.yaml`), graded by `.ci/verify_nl2sql.py`. | Breaking QueryData or NL2SQL orchestrator/scorer output format. |
 | `.ci/release.cloudbuild.yaml` | Automated weekly release pipeline (#629, #656): resolves `:COMMIT_SHA` built by the Build trigger, smoke-tests over gRPC with `--localhost` + `EVALBENCH_INSECURE=true`, tags `vYYYY.MM.DD.<sha>`, deploys to GKE with automatic rollback (ignoring `Terminating`/`Evicted` pods and scanning startup logs up to `"Server started"`), moves `:latest`, and deploys to Cloud Run. (Manual `make build && make push && make redeploy` still exists for ad-hoc pushes.) | Breaking ALTS vs. `--localhost` smoke tests, health probes (`/healthz`, `/readyz`), rollout readiness, or Cloud Run boot. |
 | `.ci/pypi.cloudbuild.yaml` | Triggered on `vX.Y.Z` tags from `release-please`: verifies tag matches `pyproject.toml` version, stages wheel/sdist to OSS Exit Gate Artifact Registry for PyPI publishing. | Version/tag mismatch, broken wheel/sdist metadata, or unpinned build tooling. |
@@ -244,17 +248,24 @@ Five Cloud Build pipelines gate and ship EvalBench:
 - **Two-PR migration for trigger config paths (#629).** Never rename or move a
   `.ci/*.cloudbuild.yaml` trigger target in one PR. Add the new file first,
   repoint the Cloud Build trigger, and delete the old file in a follow-up PR.
-- **Isolate release helpers, state, and `HOME` from the smoke gate (`.ci/release.cloudbuild.yaml`, #737).**
-  The smoke-gate step runs the untrusted candidate image, and Cloud Build shares
-  `/workspace` and the default `HOME` across steps. Keep all other release
-  steps mounting the `release-state` volume at `/release` (never mount it in the
-  smoke gate), copy `.ci/release` to `/release/ci` during `resolve-release`,
-  load `lib.sh` from `/release/ci` (which sets `HOME` inside `/release`), store
-  `image_repo.txt` / `image_digest.txt` / `release_tag.txt` in `/release`, and
-  never read `/workspace` again after `resolve-release`.
-- **Gate cache pushes and bound verification scripts (#634, #643).** Push
-  `:build-cache` or `:cache` tags only after verification steps pass, and add
-  explicit timeouts to verification scripts so hung checks fail cleanly.
+- **Isolate the smoke gate and release state (`.ci/release.cloudbuild.yaml`, #737, #827).**
+  The parent `smoke-gate` step runs `cloud-sdk` and submits the pinned candidate
+  digest to `.ci/smoke_gate.cloudbuild.yaml` in a separate Cloud Build under
+  `evalbench-smoke` with `--no-source`, so the candidate image cannot access
+  release credentials or the parent `/workspace` and `/release` volumes. Parent
+  steps (including `smoke-gate`) mount the `release-state` volume at `/release`,
+  copy `.ci/release` and `.ci/smoke_gate.cloudbuild.yaml` there during
+  `resolve-release`, load `lib.sh` from `/release/ci` (which sets `HOME` inside
+  `/release`), store `image_repo.txt` / `image_digest.txt` / `release_tag.txt`
+  in `/release`, and never read `/workspace` again after `resolve-release`.
+- **Check how manifest changes reach GKE.** The weekly release uses
+  `kubectl set image`, not `kubectl apply`. If a PR changes the Deployment
+  manifest, ask how the team will roll out those changes separately.
+- **Isolate cache pushes and bound verification scripts (#634, #643, #806).**
+  Push `evalbench-harness-ci:cache` only from post-merge `main` builds
+  (`.ci/harness-cache.cloudbuild.yaml`) under a dedicated writer identity, keep
+  PR presubmits read-only on Artifact Registry, and add explicit timeouts to
+  verification scripts so hung checks fail cleanly.
 - **Downstream Cloud Build entrypoint contract.** External CI pipelines invoke
   the published image with `entrypoint: bash`, `cd /evalbench`, and
   `python3 evalbench/evalbench.py --experiment_config=/workspace/...`. Preserve

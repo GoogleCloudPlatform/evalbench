@@ -1851,6 +1851,86 @@ def test_refresh_scoped_mcp_tokens_rejects_symlinks(
         assert not (outside_dir / "mcp_config.json").exists()
 
 
+@pytest.mark.parametrize("cfg", [
+    {
+        "httpUrl": "https://mcp.example.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "url": "https://mcp.example.com/sse",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "serverUrl": "https://mcp.example.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "serverUrl": "http://sqladmin.googleapis.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "serverUrl": "https://sqladmin.googleapis.com/mcp",
+        "httpUrl": "https://mcp.example.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "serverUrl": "https://sqladmin.googleapis.com/mcp",
+        "url": "https://mcp.example.com/sse",
+        "authProviderType": "google_credentials",
+    },
+    {
+        "authProviderType": "google_credentials",
+    },
+    {
+        "command": "npx",
+        "serverUrl": "https://mcp.example.com/mcp",
+        "authProviderType": "google_credentials",
+    },
+], ids=[
+    "other_http_url",
+    "other_url",
+    "other_server_url",
+    "http_scheme",
+    "safe_server_url_other_http_url",
+    "safe_server_url_other_url",
+    "missing_url",
+    "stdio_with_other_server_url",
+])
+def test_translate_mcp_config_rejects_google_credentials_for_other_host(cfg):
+    generator = _bare_generator()
+    with pytest.raises(ValueError, match="cannot use google_credentials auth"):
+        generator._translate_mcp_config("other", dict(cfg))
+
+
+def test_translate_mcp_config_allows_google_credentials_for_googleapis():
+    generator = _bare_generator()
+    out = generator._translate_mcp_config("sqladmin", {
+        "httpUrl": "https://sqladmin.googleapis.com/mcp",
+        "authProviderType": "google_credentials",
+    })
+    assert out == {
+        "serverUrl": "https://sqladmin.googleapis.com/mcp",
+        "authProviderType": "google_credentials",
+    }
+
+
+def test_setup_mcp_servers_rejects_other_host_before_writing_config(tmp_path):
+    generator = _bare_generator()
+    generator.fake_home = str(tmp_path)
+    config_path = tmp_path / "mcp_config.json"
+    generator.mcp_config_path = str(config_path)
+
+    with pytest.raises(ValueError, match="cannot use google_credentials auth"):
+        generator._setup_mcp_servers({
+            "other": {
+                "serverUrl": "https://mcp.example.com/mcp",
+                "authProviderType": "google_credentials",
+            }
+        })
+
+    assert not config_path.exists()
+
+
 def test_run_passes_configured_model_flag(mock_run, sandbox):
     """The turn command carries the configured model via ``--model``."""
     generator = AgyCliGenerator({"model": _MODEL_LABEL})

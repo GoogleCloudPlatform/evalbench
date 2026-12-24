@@ -50,15 +50,26 @@ local Docker/Podman containers, and standard Cloud Build containers.
   complete. Keep HTTP `/healthz` and `/readyz` on port `8000` (`util/health.py`)
   for Kubernetes probes and TCP health checks on port `50051` for DirectPath.
   Flag any PR that replaces HTTP `:8000` probes with gRPC probes on `:50051`.
-- **Caller allowlist and session owner.** On the ALTS server,
+- **Caller allowlist, script allowlist, and session owner.** On the ALTS server,
   `SessionManagerInterceptor` checks the ALTS identity of the caller against
-  `EVALBENCH_ALLOWED_CALLERS` (`util/callerauth.py`), and then the owner of the
-  session. gRPC gives the identity only to the handler, so the checks run in
-  `_guarded_handler`, before the RPC method and before `create_session()`. Flag
-  any PR that creates a session or runs an RPC method before these checks, that
-  logs a rejection at ERROR (the release gate fails on it), or that adds a
-  streaming RPC method that is not an async generator. `--localhost` has no
-  caller check.
+  `EVALBENCH_ALLOWED_CALLERS` (`util/callerauth.py`), and then checks the
+  session owner. gRPC gives the identity only to the handler, so these checks
+  run in `_guarded_handler`, before the RPC method and before
+  `create_session()`. Flag any PR that creates a session or runs an RPC method
+  before these interceptor checks, that logs a rejection at ERROR (the release
+  gate fails on it), or that adds a streaming RPC method that is not an async
+  generator. Inside `EvalConfig` and `Eval`, `EvalServicer` also checks
+  `EVALBENCH_SCRIPT_ALLOWED_CALLERS` and confines
+  `set_up_script`/`tear_down_script` inside `session_dir` (`safe_script_path`).
+  Across `EvalConfig`, `Eval`, `Interact`, and `AgentInteract`, `EvalServicer`
+  checks `EVALBENCH_ALLOWED_HOST_SCORERS` and
+  `EVALBENCH_HOST_SCORER_ALLOWED_CALLERS` for host-executed scorers
+  (`dataform_compile`, `dataform_run`, `dbt_compile`, `dbt_run`, `python_scorer`,
+  excluding `delegated: true` and pod-local `dataform_compile`/`dataform_run`/`dbt_compile`/`dbt_run`
+  under active `containerization: true`).
+  Flag any PR that writes resources or runs scripts/scorers before these
+  `EvalServicer` checks. `--localhost` skips caller checks, while script path
+  confinement still applies in all server modes.
 - **Blocking the gRPC asyncio event loop (#682).** `eval_server.py` runs one
   asyncio loop that drives RPCs and the `/healthz` heartbeat. Long evaluations
   must run on dedicated pools in `util/eval_executor.py` (`get_eval_executor()`
@@ -191,9 +202,9 @@ Jobs (`evalbench/container/`).
     `INTERNAL` before `set_up_script`, `#781`), `EVALBENCH_CUSTOM_CLASS_MODULES`
     (default `""`, forwarded to case pods via `DEFAULT_INHERITED_ENV`, `#734`),
     `EVALBENCH_SERVER_CONTAINER`, `EVALBENCH_CASE_IMAGE`,
-    `EVALBENCH_CONTAINERIZATION_ENABLED` (kill switch: falsy values fall back to
-    in-process `AgentEvaluator` on `get_eval_executor()`, unrecognized values
-    raise `ValueError`, `#771`), and Downward API `POD_NAME` / `POD_UID` /
+    `EVALBENCH_CONTAINERIZATION_ENABLED` (disabling containerization switches
+    to in-process execution rather than stopping evaluation, `#771`), and Downward
+    API `POD_NAME` / `POD_UID` /
     `POD_NAMESPACE` for `ownerReferences`.
   - Case pods schedule only on labeled/tainted worker pools
     (`evalbench.io/worker-pool`, `evalbench.io/dedicated=eval-worker:NoSchedule`),
@@ -340,9 +351,10 @@ whenever a PR edits `evalproto/`, `eval_server.py`, `eval_service.py`,
 - **Exact session-recovery contract.** `Eval`, `Interact`, and `AgentInteract`
   in `eval_service.py` return `StatusCode.FAILED_PRECONDITION` with detail
   `"Session not configured"` when a pod restart clears in-memory session state.
-  Downstream clients match both that status code and exact string to rotate
-  `client-rpc-id` and replay `Ping`, `Connect`, and `EvalConfig`. Do not change
-  the status code or wording.
+  Preserve both the code and wording. Test clients that rotate `client-rpc-id`
+  on `Eval` or `ListEvalInputs` recovery and clients that retry `Ping`,
+  `Connect`, and `EvalConfig` with the original ID. Check that both can
+  recover after a restart without weakening session ownership checks.
 - **Terminal vs. retriable gRPC status codes.** Unhandled Python exceptions in
   `EvalServicer` surface as `StatusCode.UNKNOWN`. Downstream clients retry
   `UNKNOWN`, `UNAVAILABLE`, and `CANCELLED`, which re-runs full multi-turn

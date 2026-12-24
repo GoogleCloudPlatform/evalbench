@@ -9,11 +9,16 @@ from typing import Any, List
 from databases import DB
 from dataset.evalinput import EvalInputRequest
 from dataset.evaloutput import EvalOutput
+from evaluator.db_manager import close_db_queue
 from evaluator.progress_reporter import (
     record_successful_prompt_gen,
     record_successful_scoring,
     record_successful_sql_exec,
     record_successful_sql_gen,
+)
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
 )
 from mp import mprunner
 from util import truncateExecutionOutputs
@@ -265,6 +270,11 @@ class Evaluator:
                 else:
                     try:
                         future.result()
+                    except (
+                        McpToolsNotPermittedError,
+                        McpToolsInvalidConfigError,
+                    ):
+                        raise
                     except Exception as e:
 
                         logging.error(f"Scoring future error: {e}")
@@ -313,21 +323,18 @@ class Evaluator:
                     else:
                         try:
                             future.result()
+                        except (
+                            McpToolsNotPermittedError,
+                            McpToolsInvalidConfigError,
+                        ):
+                            raise
                         except Exception as e:
                             logging.error(f"Multi-trial scoring future error: {e}")
 
-            if close_connections and db_queue:
-                while True:
-                    try:
-                        db = db_queue.get(block=False)
-                        db.close_connections()
-                    except queue.Empty:
-                        break
-                    except Exception:
-                        break
-
             return eval_outputs, scoring_results, multi_trial_scoring_results
         finally:
+            if close_connections:
+                close_db_queue(db_queue)
             self._shutdown_runners()
 
     def _shutdown_runners(self) -> None:

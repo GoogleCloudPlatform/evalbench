@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextvars
 import datetime
 import json
@@ -29,11 +30,24 @@ from container.pool_router import (
     reset_shared_slots,
     shared_slots,
 )
+from container.spec import MAX_SHIPPED_RESOURCE_BYTES
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.containeragentevaluator import (
     ContainerAgentEvaluator,
     _get_dispatch_executor,
     reset_dispatch_executor,
+)
+from util.context import (
+    _reset_server_session_confinement_for_tests,
+    confined_session_dir_var,
+    enable_server_session_confinement,
+    is_server_session_confinement_enabled,
+    rpc_id_var,
+)
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
 )
 
 
@@ -197,10 +211,10 @@ class _EvaluatorTestBase(unittest.TestCase):
 class TestGeneratorValidation(_EvaluatorTestBase):
 
     def test_rejects_unsupported_generator(self):
-        path = os.path.join(self.tmp, "gemini.yaml")
+        path = os.path.join(self.tmp, "codex.yaml")
         with open(path, "w") as f:
-            yaml.safe_dump({"generator": "gemini_cli"}, f)
-        with self.assertRaisesRegex(ValueError, "gemini_cli"):
+            yaml.safe_dump({"generator": "codex_cli"}, f)
+        with self.assertRaisesRegex(ValueError, "codex_cli"):
             ContainerAgentEvaluator(
                 {"model_config": path}, self.containerization, FakeBackend(
                     self.containerization))
@@ -941,6 +955,53 @@ class TestEvaluate(_EvaluatorTestBase):
 
         self.assertEqual(seen_rpc_ids, ["sess-ctx-42"] * 3)
 
+    def test_server_scoring_reraises_mcp_policy_and_config_errors(self):
+        from generators.models.mcp_tools import (
+            McpToolsInvalidConfigError,
+            McpToolsNotPermittedError,
+        )
+        from work.agentscorework import AgentScoreWork
+
+        for exc_cls in (
+            McpToolsNotPermittedError,
+            McpToolsInvalidConfigError,
+        ):
+            for case_ids in (["a"], ["a", "b"]):
+                with self.subTest(exc=exc_cls.__name__, cases=case_ids):
+                    evaluator, _ = self._evaluator()
+                    with unittest.mock.patch.object(
+                        AgentScoreWork,
+                        "run",
+                        side_effect=exc_cls("blocked mcp config"),
+                    ):
+                        with self.assertRaises(exc_cls):
+                            evaluator.evaluate(
+                                self._dataset(case_ids), "job-1", _now()
+                            )
+
+    def test_mcp_errors_cancel_pending_server_scores_without_waiting(self):
+        from generators.models.mcp_tools import (
+            McpToolsInvalidConfigError,
+            McpToolsNotPermittedError,
+        )
+
+        evaluator, _ = self._evaluator()
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc=exc_cls.__name__):
+                failed = concurrent.futures.Future()
+                failed.set_exception(exc_cls("blocked mcp config"))
+                pending = concurrent.futures.Future()
+                # Call scoring directly so the mock cannot replace the dispatch pool.
+                with unittest.mock.patch("concurrent.futures.ThreadPoolExecutor") as executor:
+                    pool = executor.return_value
+                    pool.submit.side_effect = [failed, pending]
+                    with self.assertRaises(exc_cls):
+                        evaluator._score_cases_on_server(
+                            [{}, {}], [], {"turn_count": {}}, cancelled=None
+                        )
+                self.assertTrue(pending.cancelled())
+                pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
 
 class TestMultiTrial(_EvaluatorTestBase):
 
@@ -1457,22 +1518,296 @@ class TestProductionBehaviour(_EvaluatorTestBase):
             sorted(backend.abandoned_cleanups), ["job-a", "job-b"])
         self.assertEqual(sum(evaluator.router.in_flight().values()), 0)
 
-    def test_session_dir_validates_session_id_under_eval_server(self):
+    def test_session_dir_fails_closed_under_eval_server_without_context(self):
         evaluator, _ = self._evaluator(
             config={**self.config, "session_id": "../escape"})
-        with unittest.mock.patch("sys.argv", ["eval_server.py"]):
-            with self.assertRaises(ValueError):
-                evaluator._session_dir()
+        token = rpc_id_var.set("session-rpc-id-00001")
+        try:
+            with unittest.mock.patch("sys.argv", ["eval_server.py"]):
+                with self.assertRaises(SessionConfinementContextError):
+                    evaluator._session_dir()
+                with self.assertRaises(SessionConfinementContextError):
+                    evaluator._confined_session_dir()
+        finally:
+            rpc_id_var.reset(token)
 
-    def test_session_dir_uses_session_resources_path(self):
+        evaluator_valid, _ = self._evaluator(
+            config={**self.config, "session_id": "session-config-00001"})
+        with unittest.mock.patch("sys.argv", ["/app/evalbench/eval_server.py"]):
+            with self.assertRaises(SessionConfinementContextError):
+                evaluator_valid._session_dir()
+
+    def test_session_dir_uses_confined_session_dir_var(self):
+        bound_dir = "/custom_sessions/session-bound-000001"
         evaluator, _ = self._evaluator(
-            config={**self.config, "session_id": "sess-99"})
-        with unittest.mock.patch("sys.argv", ["eval_server.py"]), \
-                unittest.mock.patch(
-                    "evaluator.containeragentevaluator.SESSION_RESOURCES_PATH",
-                    "/custom_sessions/"):
-            self.assertEqual(
-                evaluator._session_dir(), "/custom_sessions/sess-99")
+            config={**self.config, "session_id": "session-config-00001"})
+        rpc_token = rpc_id_var.set("session-rpc-id-00001")
+        dir_token = confined_session_dir_var.set(bound_dir)
+        try:
+            with unittest.mock.patch("sys.argv", ["eval_server.py"]):
+                self.assertEqual(evaluator._session_dir(), bound_dir)
+                self.assertEqual(evaluator._confined_session_dir(), bound_dir)
+        finally:
+            confined_session_dir_var.reset(dir_token)
+            rpc_id_var.reset(rpc_token)
+
+
+class TestSessionConfinement(_EvaluatorTestBase):
+
+    OWNER_SID = "session-owner-000001"
+    VICTIM_SID = "session-victim-00002"
+
+    def setUp(self):
+        super().setUp()
+        prev_enabled = is_server_session_confinement_enabled()
+        prev_dir = confined_session_dir_var.get()
+        self.addCleanup(self._restore_confinement, prev_enabled, prev_dir)
+
+        self.sessions_root = os.path.join(self.tmp, "sessions")
+        self.owner_dir = os.path.join(self.sessions_root, self.OWNER_SID)
+        self.victim_dir = os.path.join(self.sessions_root, self.VICTIM_SID)
+        os.makedirs(self.owner_dir)
+        os.makedirs(self.victim_dir)
+
+        self.owner_model = os.path.join(self.owner_dir, "claude.yaml")
+        with open(self.owner_model, "w", encoding="utf-8") as f:
+            yaml.safe_dump({"generator": "claude_code", "model": "opus"}, f)
+
+        self.victim_model = os.path.join(self.victim_dir, "claude.yaml")
+        with open(self.victim_model, "w", encoding="utf-8") as f:
+            yaml.safe_dump({"generator": "claude_code", "model": "opus"}, f)
+
+    @staticmethod
+    def _restore_confinement(prev_enabled, prev_dir):
+        confined_session_dir_var.set(prev_dir)
+        if prev_enabled:
+            enable_server_session_confinement()
+        else:
+            _reset_server_session_confinement_for_tests()
+
+    def test_local_run_with_venv_stays_unconfined(self):
+        work_dir = os.path.join(self.tmp, "local_cwd")
+        venv_dir = os.path.join(work_dir, ".venv")
+        os.makedirs(venv_dir)
+        orig_cwd = os.getcwd()
+        os.chdir(work_dir)
+        self.addCleanup(os.chdir, orig_cwd)
+
+        with unittest.mock.patch("sys.argv", ["my_eval_server.py"]):
+            evaluator, _ = self._evaluator()
+            self.assertIsNone(evaluator._confined_session_dir())
+            self.assertEqual(evaluator._session_dir(), venv_dir)
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.EvalCaseSpec.build",
+                return_value=unittest.mock.sentinel.spec,
+            ) as build_mock:
+                evaluator._build_specs(
+                    [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()
+                )
+            _, kwargs = build_mock.call_args
+            self.assertEqual(kwargs["session_dir"], venv_dir)
+            self.assertIsNone(kwargs["allowed_root"])
+
+    def test_server_mode_missing_context_var_fails_closed(self):
+        work_dir = os.path.join(self.tmp, "server_cwd")
+        os.makedirs(os.path.join(work_dir, ".venv"))
+        orig_cwd = os.getcwd()
+        os.chdir(work_dir)
+        self.addCleanup(os.chdir, orig_cwd)
+
+        cfg = {
+            **self.config,
+            "model_config": self.owner_model,
+            "session_id": self.OWNER_SID,
+        }
+        rpc_token = rpc_id_var.set(self.OWNER_SID)
+        try:
+            enable_server_session_confinement()
+            with self.assertRaises(SessionConfinementContextError):
+                ContainerAgentEvaluator._confined_session_dir()
+            with self.assertRaises(SessionConfinementContextError):
+                ContainerAgentEvaluator._validate_generator(cfg)
+            with self.assertRaises(SessionConfinementContextError):
+                self._evaluator(config=cfg)
+
+            _reset_server_session_confinement_for_tests()
+            with unittest.mock.patch("sys.argv", ["eval_server.py"]):
+                with self.assertRaises(SessionConfinementContextError):
+                    ContainerAgentEvaluator._confined_session_dir()
+                with self.assertRaises(SessionConfinementContextError):
+                    ContainerAgentEvaluator._validate_generator(cfg)
+                with self.assertRaises(SessionConfinementContextError):
+                    self._evaluator(config=cfg)
+        finally:
+            rpc_id_var.reset(rpc_token)
+
+    def test_empty_confined_session_dir_var_fails_closed(self):
+        for bad in ("", "   "):
+            with self.subTest(bad=bad):
+                token = confined_session_dir_var.set(bad)
+                try:
+                    with self.assertRaises(SessionConfinementContextError):
+                        ContainerAgentEvaluator._confined_session_dir()
+                finally:
+                    confined_session_dir_var.reset(token)
+
+    def test_config_session_id_cannot_override_confined_session_dir(self):
+        enable_server_session_confinement()
+        dir_token = confined_session_dir_var.set(self.owner_dir)
+        rpc_token = rpc_id_var.set(self.VICTIM_SID)
+        try:
+            bad_cfg = {
+                **self.config,
+                "model_config": self.victim_model,
+                "session_id": self.VICTIM_SID,
+            }
+            with self.assertRaises(SessionPathConfinementError):
+                self._evaluator(config=bad_cfg)
+
+            good_cfg = {
+                **self.config,
+                "model_config": self.owner_model,
+                "session_id": self.VICTIM_SID,
+            }
+            evaluator, _ = self._evaluator(config=good_cfg)
+            self.assertEqual(evaluator._session_dir(), self.owner_dir)
+            with unittest.mock.patch(
+                "evaluator.containeragentevaluator.EvalCaseSpec.build",
+                return_value=unittest.mock.sentinel.spec,
+            ) as build_mock:
+                evaluator._build_specs(
+                    [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()
+                )
+            _, kwargs = build_mock.call_args
+            self.assertEqual(kwargs["session_dir"], self.owner_dir)
+            self.assertEqual(kwargs["allowed_root"], self.owner_dir)
+
+            # Clearing the contextvar after __init__ fails closed on build.
+            confined_session_dir_var.set(None)
+            with self.assertRaises(SessionConfinementContextError):
+                evaluator._build_specs(
+                    [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()
+                )
+        finally:
+            rpc_id_var.reset(rpc_token)
+            confined_session_dir_var.reset(dir_token)
+
+    def test_build_specs_enforces_confinement_end_to_end(self):
+        enable_server_session_confinement()
+        dir_token = confined_session_dir_var.set(self.owner_dir)
+        try:
+            cfg = {
+                **self.config,
+                "model_config": self.owner_model,
+                "simulated_user_model_config": self.victim_model,
+            }
+            evaluator, _ = self._evaluator(config=cfg)
+            with self.assertRaises(SessionPathConfinementError):
+                evaluator._build_specs(
+                    [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()
+                )
+
+            ok_cfg = {**self.config, "model_config": self.owner_model}
+            ok_eval, _ = self._evaluator(config=ok_cfg)
+            specs = ok_eval._build_specs(
+                [{"id": "s1", "starting_prompt": "hi"}], "job-1", _now()
+            )
+            self.assertEqual(len(specs), 1)
+        finally:
+            confined_session_dir_var.reset(dir_token)
+
+    def test_validate_generator_rejects_outside_without_reading(self):
+        sym = os.path.join(self.owner_dir, "sym.yaml")
+        os.symlink(self.victim_model, sym)
+        hard = os.path.join(self.owner_dir, "hard.yaml")
+        os.link(self.victim_model, hard)
+        fifo = os.path.join(self.owner_dir, "pipe.yaml")
+        os.mkfifo(fifo)
+        subdir = os.path.join(self.owner_dir, "subdir")
+        os.makedirs(subdir)
+
+        bad_paths = [
+            self.victim_model,
+            os.path.join(self.victim_dir, "missing.yaml"),
+            self.model_path,
+            f"{self.owner_dir}/../{self.VICTIM_SID}/claude.yaml",
+            "relative.yaml",
+            "//tmp_sessions/session-victim-00002/claude.yaml",
+            f"{self.owner_dir}/bad\x00.yaml",
+            sym,
+            hard,
+            fifo,
+            subdir,
+        ]
+        with unittest.mock.patch(
+            "evaluator.containeragentevaluator.load_yaml_config"
+        ) as load_mock, unittest.mock.patch(
+            "evaluator.containeragentevaluator.yaml.safe_load"
+        ) as yaml_mock:
+            for bad in bad_paths:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(SessionPathConfinementError) as ctx:
+                        ContainerAgentEvaluator._validate_generator(
+                            {"model_config": bad},
+                            allowed_root=self.owner_dir,
+                        )
+                    self.assertEqual(
+                        str(ctx.exception),
+                        f"Model config {bad} (outside session directory)",
+                    )
+            load_mock.assert_not_called()
+            yaml_mock.assert_not_called()
+
+    def test_validate_generator_confined_valid_and_own_session_errors(self):
+        self.assertEqual(
+            ContainerAgentEvaluator._validate_generator(
+                {"model_config": self.owner_model},
+                allowed_root=self.owner_dir,
+            ),
+            "claude_code",
+        )
+
+        big = os.path.join(self.owner_dir, "big.yaml")
+        with open(big, "w", encoding="utf-8") as f:
+            f.write("x" * (MAX_SHIPPED_RESOURCE_BYTES + 1))
+        with self.assertRaisesRegex(
+            ConfinedFileTooLargeError, "exceeds"
+        ) as ctx:
+            ContainerAgentEvaluator._validate_generator(
+                {"model_config": big}, allowed_root=self.owner_dir
+            )
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        binary = os.path.join(self.owner_dir, "bin.yaml")
+        with open(binary, "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        with self.assertRaisesRegex(ValueError, "UTF-8") as ctx:
+            ContainerAgentEvaluator._validate_generator(
+                {"model_config": binary}, allowed_root=self.owner_dir
+            )
+        self.assertNotIsInstance(ctx.exception, SessionPathConfinementError)
+
+        env_yaml = os.path.join(self.owner_dir, "env.yaml")
+        with open(env_yaml, "w", encoding="utf-8") as f:
+            f.write("generator: !ENV ${SOME_VAR}\n")
+        with self.assertRaises(yaml.YAMLError):
+            ContainerAgentEvaluator._validate_generator(
+                {"model_config": env_yaml}, allowed_root=self.owner_dir
+            )
+
+        scalar_yaml = os.path.join(self.owner_dir, "scalar.yaml")
+        with open(scalar_yaml, "w", encoding="utf-8") as f:
+            f.write("just-a-string\n")
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            ContainerAgentEvaluator._validate_generator(
+                {"model_config": scalar_yaml}, allowed_root=self.owner_dir
+            )
+
+        with self.assertRaises(FileNotFoundError):
+            ContainerAgentEvaluator._validate_generator(
+                {"model_config": os.path.join(self.owner_dir, "missing.yaml")},
+                allowed_root=self.owner_dir,
+            )
 
 
 class TestSlotWaitTimeout(_EvaluatorTestBase):
@@ -1746,6 +2081,17 @@ class TestEvalServiceWiring(unittest.TestCase):
     """
 
     def setUp(self):
+        prev_enabled = is_server_session_confinement_enabled()
+        prev_dir = confined_session_dir_var.get()
+
+        def _restore():
+            confined_session_dir_var.set(prev_dir)
+            if prev_enabled:
+                enable_server_session_confinement()
+            else:
+                _reset_server_session_confinement_for_tests()
+
+        self.addCleanup(_restore)
         env_patcher = unittest.mock.patch.dict(
             os.environ, {"EVALBENCH_CONTAINERIZATION_ENABLED": ""}
         )
@@ -1774,10 +2120,10 @@ class TestEvalServiceWiring(unittest.TestCase):
         orchestrator.expected_trials = {}
         orchestrator.incomplete_reason = None
 
-        token = rpc_id_var.set("sess-42")
+        token = rpc_id_var.set("sess-42-0123456789abcdef")
         try:
             with unittest.mock.patch.object(
-                eval_service.SESSIONMANAGER, "get_session",
+                eval_service.SESSIONMANAGER, "acquire_execution_lock",
                 return_value={"streaming_eval": False},
             ), unittest.mock.patch.object(
                 eval_service, "load_session_configs",

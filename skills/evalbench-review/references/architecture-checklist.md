@@ -223,10 +223,10 @@ Kubernetes Job (`container/config.py`, `backend.py`, `case_runner.py`,
   `{enabled: ...}`); `reject_server_owned_settings()` in `container/config.py`
   blocks client overrides of worker pools, concurrency, `slot_wait_timeout`,
   resources, images, namespaces, or service accounts. Cluster pools come from
-  `EVALBENCH_WORKER_POOLS` and `EVALBENCH_MAX_CONCURRENT_PER_POOL`. Respect the
-  server kill switch `EVALBENCH_CONTAINERIZATION_ENABLED`: falsy values fall
-  back to in-process `AgentEvaluator` on CPU-bounded `get_eval_executor()`, and
-  unrecognized values raise `ValueError`. When `EVALBENCH_MAX_SLOT_WAIT_SECONDS`
+  `EVALBENCH_WORKER_POOLS` and `EVALBENCH_MAX_CONCURRENT_PER_POOL`. A falsy
+  `EVALBENCH_CONTAINERIZATION_ENABLED` runs `AgentEvaluator` in process on
+  `get_eval_executor()` instead of stopping evaluation. Unrecognized values
+  raise `ValueError`. When `EVALBENCH_MAX_SLOT_WAIT_SECONDS`
   (or local `containerization.slot_wait_timeout`) is set, enforce it on initial
   run admission in `ContainerAgentEvaluator` / `WorkerPoolRouter` so saturated RPCs
   fail cleanly with `SlotWaitTimedOut` → `grpc.StatusCode.RESOURCE_EXHAUSTED`
@@ -316,6 +316,8 @@ makes shared mutable state the dominant risk:
   the shared instance.
 - Per-run ambient state propagates via `contextvars` (`util/context.py`), not
   globals. A value stashed in a module global leaks between concurrent scenarios.
+  In `Interact` and `AgentInteract`, reset `ContextVar` tokens before yielding.
+  An async generator can resume in a different context.
 - `os.chdir`, `os.environ` mutation and other process-global calls are unsafe
   here: they affect every in-flight scenario. Pass `cwd`/`env` to the subprocess
   instead.
@@ -343,7 +345,9 @@ developer's machine clean and isolate concurrent server sessions:
   (`validate_session_id`, `safe_resource_path`). Validate all uploaded resource
   paths and detect file-vs-directory conflicts (`a` and `a/b`) before writing
   any file (`_check_path_conflicts`) so clients receive `INVALID_ARGUMENT`
-  instead of partial writes and `UNKNOWN` (`#657`). Containment helpers
+  instead of partial writes and `UNKNOWN` (`#657`). Test repeated separators
+  inside relative paths separately from leading `//`. Preserve compatibility
+  with clients that send `a//b` without accepting absolute paths. Containment helpers
   (`util/safepath.py:contained_path`) must return the normalized `real_path` —
   returning unnormalized `os.path.join(base, name)` lets
   `sub/../../outside/../base/a.txt` create `outside` via `os.makedirs`
@@ -356,7 +360,9 @@ developer's machine clean and isolate concurrent server sessions:
 - **Explicit server-mode enforcement — never `sys.argv[0]` alone (#733, #734, #769).**
   Do not gate security checks on `sys.argv[0].endswith("eval_server.py")`: it
   fails on empty `sys.argv`, fails open under wrappers or
-  `container/case_runner.py`, and over-matches `my_eval_server.py`. Pass
+  `container/case_runner.py`, and over-matches `my_eval_server.py`. Likewise,
+  `ContainerAgentEvaluator._session_dir()` returns `.venv` locally when present,
+  so never use `session_dir is not None` as a server-mode switch. Pass
   explicit parameters, startup flags, or `ContextVar`s, enforce them in both
   `EvalServicer` and `case_runner.py` (and `ContainerAgentEvaluator`), and check
   `DEFAULT_INHERITED_ENV` when server env vars must reach case pods. On the eval
@@ -365,7 +371,8 @@ developer's machine clean and isolate concurrent server sessions:
     (`#733`).
   - YAML `!ENV` expansion is disabled via `disable_yaml_env_expansion()` at
     `eval_server.py` startup, disabled under `SESSION_RESOURCES_PATH`
-    (`is_session_resource_path()`), and propagated to case pods via
+    (`is_session_resource_path()` checks both the absolute and resolved paths
+    so a symlink cannot change the expansion policy), and propagated via
     `EvalCaseSpec.allow_yaml_env` (`#769`). `EvalConfig` must validate the run
     config, `.yaml`/`.yml` uploads, and already-uploaded session resources
     referenced by YAML config keys with `yaml.safe_load` before mutating session

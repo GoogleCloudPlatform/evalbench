@@ -1,5 +1,5 @@
-from .agent_cli import AgentCliGenerator, open_confined_dir_fd
 from . import mcp_client
+from .agent_cli import AgentCliGenerator, open_confined_dir_fd
 from .tool_naming import canonicalize_agy_tool_name, parse_agy_mcp_tool_call
 import subprocess
 import os
@@ -10,14 +10,11 @@ import re
 import secrets
 import shutil
 import stat
-import sys
 import tempfile
 import threading
 import time
 import weakref
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 from util.config import parse_timeout_seconds
 
 # Agent version label, and its prefix in ``agy@<version>``. It is not a path.
@@ -162,12 +159,8 @@ class AgyCliGenerator(AgentCliGenerator):
         creates the directories agy will read/write."""
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
-        if sys.argv[0].endswith("eval_server.py"):
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+        if self._is_shared_sandbox():
+            session_id = self._server_session_id()
             self.fake_home = os.path.join(
                 "/tmp_sessions", session_id, "fake_home"
             )
@@ -839,6 +832,10 @@ class AgyCliGenerator(AgentCliGenerator):
         ``headers.Authorization`` (which overrides agy's built-in token header
         while preserving ``x-goog-user-project`` and skipping OAuth discovery).
         """
+        # agy sends Google credentials to serverUrl, url, or httpUrl directly.
+        mcp_client.validate_google_credentials_mcp_config(
+            config, url_keys=("httpUrl", "url", "serverUrl")
+        )
         if "httpUrl" in config and "serverUrl" not in config:
             config["serverUrl"] = config.pop("httpUrl")
 

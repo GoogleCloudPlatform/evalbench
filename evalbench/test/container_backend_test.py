@@ -6,6 +6,7 @@ import unittest.mock
 
 from container.backend import (
     RESULT_BEGIN,
+    RESULT_CHUNK,
     RESULT_END,
     CaseHandle,
     CaseResult,
@@ -170,6 +171,56 @@ class TestExtractResultPayload(unittest.TestCase):
             extract_result_payload(logs),
             {"case_id": "real", "agent_results": []},
         )
+
+    def test_extracts_chunked_payload_with_interleaved_stderr_lines(self):
+        # Reproduces Kubernetes CRI stdout/stderr merging when a stderr
+        # traceback drains right as `_emit()` writes the result to stdout.
+        logs = (
+            "google.api_core.exceptions.Forbidden: 403 POST ...\n"
+            f"{RESULT_BEGIN}\n"
+            "    ]\n"
+            "  }\n"
+            "}\n"
+            ": ('Request failed with status code', 403)\n"
+            f'{RESULT_CHUNK}{{"case_id": "a", '
+            "\n"
+            "WARNING late stderr line between chunks\n"
+            f'{RESULT_CHUNK}"agent_results": [{{"eval_id": "a"}}], '
+            "\n"
+            f'stderr mentioning {RESULT_CHUNK}inline should be ignored\n'
+            f'{RESULT_CHUNK}"error": null}}\n'
+            "trailing stderr before end marker\n"
+            f"{RESULT_END}\n"
+        )
+        self.assertEqual(
+            extract_result_payload(logs),
+            {
+                "case_id": "a",
+                "agent_results": [{"eval_id": "a"}],
+                "error": None,
+            },
+        )
+
+    def test_legacy_unchunked_payload_survives_interleaved_stderr_lines(self):
+        logs = (
+            f"{RESULT_BEGIN}\n"
+            "    ]\n"
+            "  }\n"
+            "}\n"
+            ": ('Request failed with status code', 403)\n"
+            '{"case_id": "legacy", "agent_results": [], "error": null}\n'
+            '{"code": 403, "status": "PERMISSION_DENIED"}\n'
+            f"{RESULT_END}\n"
+        )
+        self.assertEqual(
+            extract_result_payload(logs),
+            {"case_id": "legacy", "agent_results": [], "error": None},
+        )
+
+    def test_chunked_invalid_or_non_object_json_returns_none(self):
+        for body in ('{"truncated":', "[]", '"str"', "42", "null"):
+            logs = f"{RESULT_BEGIN}\n{RESULT_CHUNK}{body}\n{RESULT_END}\n"
+            self.assertIsNone(extract_result_payload(logs), body)
 
     def test_validate_result_payload_rejects_empty_or_mismatched_payloads(self):
         self.assertIsNotNone(validate_result_payload({}, "a"))

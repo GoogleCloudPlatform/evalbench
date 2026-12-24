@@ -5,11 +5,10 @@ import yaml
 import logging
 import json
 import subprocess
+import status_data
 import precompute_trends
 import dataset_quality
 import run_index
-from summarizer import summarize_eval_scoring
-from ai_comparer import compare_evals
 
 
 @me.stateclass
@@ -26,6 +25,7 @@ class State:
     sort_descending: bool = True
     open_dropdown: str = ""
     selected_main_tab: str = "Status"
+    job_count_label: str = "Show total jobs"
     trends_product_filter: str = ""
     trends_requester_filter: str = ""
     cache_cleared_message: str = ""
@@ -33,6 +33,7 @@ class State:
     is_summarizing: bool = False
     ai_score: float = 0.0
     status_agent_tab: str = "Gemini"
+    status_refresh_time: float = 0.0
     list_agent_tab: str = "Gemini"
     trends_agent_tab: str = "Gemini"
     show_formula: bool = False
@@ -224,13 +225,25 @@ def get_color_for_pct(val_str):
         return "#334155"
 
 
+def _job_count_label(results_dir, *, refresh=False):
+    if refresh:
+        count = run_index.refresh_run_count(results_dir)
+    else:
+        count = run_index.cached_run_count(results_dir)
+    if count is None:
+        return "Count unavailable. Retry" if refresh else "Show total jobs"
+    return f"Total Evaluation Jobs: {count}"
+
+
+def on_count_jobs_click(e: me.ClickEvent):
+    me.state(State).job_count_label = _job_count_label(get_results_dir(), refresh=True)
+
+
 def on_load(e: me.LoadEvent):
     state = me.state(State)
     results_dir = get_results_dir()
-    directories = run_index.list_run_directories(results_dir)
-
     job_id = me.query_params.get("job_id") or me.query_params.get("jobid")
-    if job_id and job_id in directories:
+    if job_id and run_index.is_run_directory(results_dir, job_id):
         state.selected_directory = job_id
 
     tab = me.query_params.get("tab")
@@ -248,11 +261,12 @@ def on_load(e: me.LoadEvent):
         state.compare_evals = json.dumps([eval1, eval2])
         # A page load must not start a model call. The user starts the AI
         # comparison with the button on the Compare tab.
+    elif not state.selected_directory:
+        state.job_count_label = _job_count_label(results_dir)
 
 
-def status_component():
-    results_dir = get_results_dir()
-    directories = run_index.list_run_directories(results_dir)
+def status_component(results_dir):
+    state = me.state(State)
 
     with me.box(
         style=me.Style(
@@ -267,14 +281,13 @@ def status_component():
     ):
         me.text("Product status", type="headline-5")
         me.box(style=me.Style(height="16px"))
-        me.text(f"Total Evaluation Jobs: {len(directories)}")
+        # Keep the count in the page state until the next explicit recount.
+        # Another worker handling a tab change can have an older listing or none.
+        me.button(state.job_count_label, on_click=on_count_jobs_click)
 
         me.box(style=me.Style(height="24px"))
         me.text("Product Performance (Latest Eval per Product)", type="headline-6")
         me.box(style=me.Style(height="8px"))
-
-        # Add agent tabs
-        state = me.state(State)
 
         def on_agent_tab_change(e):
             st = me.state(State)
@@ -292,79 +305,16 @@ def status_component():
         )
         me.box(style=me.Style(height="16px"))
 
-        # Build summary data from precomputed trends cache
-        data = []
-        cache_file = os.path.join(results_dir, "trends_cache.csv")
-        if os.path.exists(cache_file):
-            try:
-                cache_df = pd.read_csv(
-                    cache_file, usecols=lambda c: c != 'ai_summary'
-                )
-                cache_df = precompute_trends.filter_valid_cache_rows(cache_df)
-                for _, row in cache_df.iterrows():
-                    data.append({
-                        'AI Score': row['ai_score'] if 'ai_score' in row else None,
-                        'Product': row['product'],
-                        'Dataset': row['dataset'] if 'dataset' in row and not pd.isna(row['dataset']) else "N/A",
-                        'model_config.generator': row['model_config.generator'] if 'model_config.generator' in row else "unknown",
-                        'Trajectory Matcher': row['trajectory'],
-                        'Goal Completion': row['goal_completion'] if 'goal_completion' in row else None,
-                        'Turn Count': row['turn_count'],
-                        'Executable': row['executable'],
-                        'Token Consumption': row['tokens'],
-                        'End-to-End Latency': row['latency'],
-                        'Run Time': row['run_time']
-                    })
-            except Exception as e:
-                logging.error(f"Error reading trends cache: {e}")
-        else:
-            logging.warning(f"Trends cache file not found at {cache_file}")
+        try:
+            groups = status_data.load_status(
+                results_dir, refreshed_at=state.status_refresh_time
+            )
+        except FileNotFoundError:
+            logging.warning("Trends cache file not found in %s", results_dir)
             me.text("Trends cache file not found. Please run precompute.")
-            return
-
-        # Add requested default products if not present in data
-        default_products = ['spanner', 'bigtable', 'alloydb', 'memorystore', 'dms', 'datastream']
-        products_in_data = [d['Product'] for d in data]
-        for p in default_products:
-            if p not in products_in_data:
-                data.append({
-                    'Product': p,
-                    'Dataset': 'N/A',
-                    'model_config.generator': 'unknown',
-                    'AI Score': None,
-                    'Trajectory Matcher': None,
-                    'Goal Completion': None,
-                    'Turn Count': None,
-                    'Executable': None,
-                    'Token Consumption': None,
-                    'End-to-End Latency': None,
-                    'Run Time': None
-                })
-
-        if data:
-            df = pd.DataFrame(data)
-            # Filter out unknown products
-            df = df[df['Product'].notna() & (df['Product'] != 'unknown')]
-
-            if not df.empty:
-                # Sort by Run Time descending to get the latest
-                df['Run Time'] = pd.to_datetime(
-                    df['Run Time'], format='mixed', errors='coerce'
-                )
-                df = df.sort_values('Run Time', ascending=False, na_position='last')
-
-                # Group by Product and Dataset and take the first (latest)
-                summary_df = df.groupby(["Product", "Dataset", "model_config.generator"], dropna=False).first().reset_index()
-
-                # Filter by agent tab
-                if state.status_agent_tab == "Gemini":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'gemini_cli') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A') | summary_df['Product'].isin(default_products)]
-                elif state.status_agent_tab == "Claude":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'claude_code') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A')]
-                elif state.status_agent_tab == "Codex":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'codex_cli')]
-                elif state.status_agent_tab == "Antigravity":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'agy_cli')]
+        else:
+            if not groups.empty:
+                summary_df = status_data.for_agent(groups, state.status_agent_tab)
 
                 # Render table similar to lists tab
                 with me.box(
@@ -526,8 +476,6 @@ def status_component():
                                         render_cell(f"{row['End-to-End Latency'] / 60000.0:.2f}m")
             else:
                 me.text("No evaluation data found for known products.")
-        else:
-            me.text("No evaluation data found in results directories.")
 
 
 def list_view_component(directories, results_dir):
@@ -1539,24 +1487,7 @@ def list_view_component(directories, results_dir):
                         st = me.state(State)
                         st.compare_tab_visible = True
                         st.compare_evals = st.selected_evals
-                        st.selected_main_tab = "Compare"
-
-                        if not st.ai_comparison:
-                            st.ai_comparison = "Comparing..."
-                            logging.info("Set ai_comparison to Comparing... in on_compare_click")
-                            yield
-
-                            try:
-                                comp_evals = json.loads(st.compare_evals)
-                            except Exception:
-                                comp_evals = []
-
-                            logging.info(f"comp_evals in on_compare_click: {comp_evals}")
-                            if len(comp_evals) == 2:
-                                logging.info("Starting compare_evals in on_compare_click...")
-                                st.ai_comparison = compare_evals(comp_evals[0], comp_evals[1])
-                                logging.info("Finished compare_evals in on_compare_click.")
-                                yield
+                        yield from on_compare_tab_click(e)
 
                     with me.box(style=me.Style(display="flex", gap="8px")):
                         me.button(
@@ -2038,6 +1969,9 @@ def on_compare_tab_click(e: me.ClickEvent):
 
         logging.info(f"comp_evals: {comp_evals}")
         if len(comp_evals) == 2:
+            # Both AI actions import the model registry. Keep it off the startup path.
+            from ai_comparer import compare_evals
+
             logging.info("Starting compare_evals...")
             st.ai_comparison = compare_evals(comp_evals[0], comp_evals[1])
             logging.info("Finished compare_evals.")
@@ -2059,8 +1993,6 @@ def render_app_content():
             )
             state.selected_directory = ""
 
-        directories = run_index.list_run_directories(results_dir)
-
         def on_title_click(e: me.ClickEvent):
             state.selected_directory = ""
             state.conversation_index = 0
@@ -2073,10 +2005,10 @@ def render_app_content():
             # threw away every precomputed row and forced a rebuild of tens
             # of thousands of runs, one Gemini call each, which left the
             # dashboard stale for days. The background precompute loop (under
-            # PrecomputeLease) already picks up new runs, so only drop the
-            # cached run listing so they show up in the run list immediately.
-            # For a deliberate full rebuild, use `make run-recompute-job`.
+            # PrecomputeLease) already picks up new runs. Only drop in-memory
+            # caches here. For a full rebuild, use `make run-recompute-job`.
             try:
+                state.status_refresh_time = status_data.invalidate()
                 run_index.invalidate()
                 logging.info("Run listing cache invalidated from the UI.")
                 state.cache_cleared_message = (
@@ -2086,6 +2018,9 @@ def render_app_content():
             except Exception as ex:
                 logging.error(f"Error refreshing run list: {ex}")
                 state.cache_cleared_message = f"Error refreshing run list: {ex}"
+
+            if not state.selected_directory and state.selected_main_tab == "Status":
+                state.job_count_label = _job_count_label(results_dir, refresh=True)
 
         # Full-width header bar
         with me.box(
@@ -2204,6 +2139,8 @@ def render_app_content():
                     if not run_dir:
                         state.ai_summary = "Error: invalid run directory."
                         return
+                    from summarizer import summarize_eval_scoring
+
                     state.ai_summary = summarize_eval_scoring(run_dir)
                     # Parse score
                     import re
@@ -2448,7 +2385,6 @@ def render_app_content():
                         )
 
             else:
-                from trends import trends_component
                 state = me.state(State)
 
                 def on_main_tab_change(e: me.ButtonToggleChangeEvent):
@@ -2474,16 +2410,19 @@ def render_app_content():
 
                 if state.selected_main_tab == "List":
                     try:
+                        directories = run_index.list_run_directories(results_dir)
                         list_view_component(directories, results_dir)
                     except Exception as e:
                         logging.exception("Failed to call list_view_component")
                         me.text(f"Error: {e}")
                 elif state.selected_main_tab == "Charts":
+                    from trends import trends_component
+
                     trends_component()
                 elif state.selected_main_tab == "Dataset Quality":
                     dataset_quality.dataset_quality_component()
                 elif state.selected_main_tab == "Status":
-                    status_component()
+                    status_component(results_dir)
                 elif state.selected_main_tab == "Compare":
                     try:
                         comp_evals = json.loads(state.compare_evals)

@@ -9,9 +9,15 @@ from work import scorework
 from work import dataagentvuserwork
 from mp import mprunner
 import concurrent.futures
+import contextvars
 from dataset.evalinteractinput import EvalInteractInputRequest, InteractionType
 from dataset.evalinteractoutput import EvalInteractOutput
 from evaluator import dataagentvirtualuser
+from evaluator.db_manager import close_db_queue
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from evaluator.progress_reporter import (
     record_successful_prompt_gen,
     record_successful_sql_gen,
@@ -55,56 +61,59 @@ class DataAgentEvaluator:
         eval_outputs: List[Any] = []
         scoring_results: List[Any] = []
 
-        self.vuser = dataagentvirtualuser.DataAgentVUser(
-            self.config, global_models, core_db
-        )
-        self.promptrunner = mprunner.MPRunner(self.promptgen_runners)
-        self.genrunner = mprunner.MPRunner(self.sqlgen_runners)
-        self.vuser_runner = mprunner.MPRunner(self.vuser_runners)
-        self.sqlrunner = mprunner.MPRunner(self.sqlexec_runners)
-        self.scoringrunner = mprunner.MPRunner(self.scoring_runners)
-        prompt_generator.setup()
-        self.promptrunner.futures.clear()
-        self.genrunner.futures.clear()
-        self.vuser_runner.futures.clear()
-        self.sqlrunner.futures.clear()
-        self.scoringrunner.futures.clear()
+        completed = False
+        try:
+            self.vuser = dataagentvirtualuser.DataAgentVUser(
+                self.config, global_models, core_db
+            )
+            self.promptrunner = mprunner.MPRunner(self.promptgen_runners)
+            self.genrunner = mprunner.MPRunner(self.sqlgen_runners)
+            self.vuser_runner = mprunner.MPRunner(self.vuser_runners)
+            self.sqlrunner = mprunner.MPRunner(self.sqlexec_runners)
+            self.scoringrunner = mprunner.MPRunner(self.scoring_runners)
+            prompt_generator.setup()
+            self.promptrunner.futures.clear()
+            self.genrunner.futures.clear()
+            self.vuser_runner.futures.clear()
+            self.sqlrunner.futures.clear()
+            self.scoringrunner.futures.clear()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            futures = []
-            # Submit tasks and collect future objects
-            for eval_input in dataset:
-                instance_id = eval_input.id
-                eval_output = EvalInteractOutput(eval_input)
-                eval_output["job_id"] = job_id
-                eval_output["run_time"] = run_time
-                futures.append(
-                    executor.submit(
-                        self.interact_loop,
-                        eval_output,
-                        prompt_generator,
-                        model_generator,
-                        progress_reporting,
-                        global_models,
-                        core_db,
-                        db_queue,
-                        eval_outputs,
-                        scoring_results,
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                futures = []
+                # Submit tasks and collect future objects
+                for eval_input in dataset:
+                    eval_output = EvalInteractOutput(eval_input)
+                    eval_output["job_id"] = job_id
+                    eval_output["run_time"] = run_time
+                    futures.append(
+                        executor.submit(
+                            contextvars.copy_context().run,
+                            self.interact_loop,
+                            eval_output,
+                            prompt_generator,
+                            model_generator,
+                            progress_reporting,
+                            global_models,
+                            core_db,
+                            db_queue,
+                            eval_outputs,
+                            scoring_results,
+                        )
                     )
-                )
-            # Process results as they are completed
-            for future in concurrent.futures.as_completed(futures):
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    print(traceback.format_exc())
-                    print(f"A task generated an exception: {exc}")
+                # Process results as they are completed
+                for future in concurrent.futures.as_completed(futures):
+                    try:
+                        future.result()
+                    except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                        raise
+                    except Exception as exc:
+                        print(traceback.format_exc())
+                        print(f"A task generated an exception: {exc}")
 
-        if db_queue:
-            while not db_queue.empty():
-                db = db_queue.get()
-                db.close_connections()
-        return eval_outputs, scoring_results
+            completed = True
+            return eval_outputs, scoring_results
+        finally:
+            close_db_queue(db_queue, raise_on_error=completed)
 
     def trace_conversation(self, eval_output, instance_id):
         with open(f"results/conversations_{instance_id}.txt", "a") as f:

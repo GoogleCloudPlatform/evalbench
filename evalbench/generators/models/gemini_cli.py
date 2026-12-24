@@ -1,3 +1,4 @@
+from . import mcp_client
 from .agent_cli import AgentCliGenerator
 from .tool_naming import canonicalize_gemini_tool_name
 import subprocess
@@ -6,10 +7,9 @@ import json
 import logging
 import re
 import shutil
-import sys
+import stat
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
+from util.safepath import SessionPathConfinementError, contained_path
 
 # Quota and server errors in a Gemini "[API Error: ...]" message. A bare
 # "quota" does not match, because a missing quota project is a config error.
@@ -57,12 +57,8 @@ class GeminiCliGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         # If running via eval_server.py (gRPC), use session-specific path in shared volume
-        if sys.argv[0].endswith("eval_server.py"):
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+        if self._is_shared_sandbox():
+            session_id = self._server_session_id()
             self.fake_home = os.path.join("/tmp_sessions", session_id, "fake_home")
         else:
             self.fake_home = os.path.abspath(os.path.join(".venv", "fake_home"))
@@ -266,6 +262,129 @@ class GeminiCliGenerator(AgentCliGenerator):
 
         logging.info(f"NPM authentication updated successfully at {npmrc_file}")
 
+    @staticmethod
+    def _validate_skill_name(skill_name: str) -> str:
+        """Validates a string skill entry as a single directory name."""
+        if not isinstance(skill_name, str):
+            raise SessionPathConfinementError(
+                f"Invalid skill name: {skill_name!r}"
+            )
+        try:
+            encoded_len = len(os.fsencode(skill_name))
+        except UnicodeEncodeError as e:
+            raise SessionPathConfinementError("Invalid skill name") from e
+        if encoded_len > 255:
+            raise SessionPathConfinementError(
+                "Invalid skill name: exceeds maximum length of 255 bytes"
+            )
+        if (
+            not skill_name.strip()
+            or "\x00" in skill_name
+            or "/" in skill_name
+            or "\\" in skill_name
+            or skill_name in (".", "..")
+            or os.path.isabs(skill_name)
+            or os.path.basename(skill_name) != skill_name
+        ):
+            raise SessionPathConfinementError(
+                f"Invalid skill name: {skill_name!r}"
+            )
+        return skill_name
+
+    def _resolve_string_skill_paths(
+        self, real_skills_dir: str, skill_name: str
+    ) -> tuple[str, str]:
+        """Resolves source and sandbox skill paths inside their base directories."""
+        self._validate_skill_name(skill_name)
+
+        for label, path in (
+            ("fake home", self.fake_home),
+            ("gemini directory", self.gemini_home),
+            ("skills directory", self.skills_dir),
+        ):
+            if os.path.islink(os.path.normpath(path)):
+                raise SessionPathConfinementError(
+                    f"Refusing to use symlinked {label}"
+                )
+        try:
+            contained_path(
+                self.fake_home,
+                os.path.relpath(self.skills_dir, self.fake_home),
+            )
+        except ValueError as e:
+            raise SessionPathConfinementError(
+                "Sandbox skills directory escapes fake home"
+            ) from e
+
+        raw_real_skill_path = os.path.join(
+            os.path.realpath(real_skills_dir), skill_name
+        )
+        if os.path.islink(raw_real_skill_path):
+            raise SessionPathConfinementError(
+                f"Refusing to copy symlinked skill path: {skill_name!r}"
+            )
+        try:
+            real_skill_path = contained_path(real_skills_dir, skill_name)
+        except ValueError as e:
+            raise SessionPathConfinementError(
+                f"Skill path escapes skills directory: {skill_name!r}"
+            ) from e
+
+        raw_fake_skill_path = os.path.join(
+            os.path.realpath(self.skills_dir), skill_name
+        )
+        if os.path.islink(raw_fake_skill_path):
+            raise SessionPathConfinementError(
+                f"Refusing to replace symlinked skill path: {skill_name!r}"
+            )
+        try:
+            fake_skill_path = contained_path(self.skills_dir, skill_name)
+        except ValueError as e:
+            raise SessionPathConfinementError(
+                f"Sandbox skill path escapes skills directory: {skill_name!r}"
+            ) from e
+
+        return real_skill_path, fake_skill_path
+
+    @staticmethod
+    def _validate_skill_tree(skill_root: str) -> None:
+        """Ensures a skill directory contains only regular files, directories,
+        and internal regular-file symlinks."""
+        real_root = os.path.realpath(skill_root)
+
+        def _on_walk_error(err: OSError) -> None:
+            raise SessionPathConfinementError(
+                "Unable to inspect skill directory"
+            ) from err
+
+        for dirpath, dirnames, filenames in os.walk(
+            real_root, followlinks=False, onerror=_on_walk_error
+        ):
+            for entry in (*dirnames, *filenames):
+                entry_path = os.path.join(dirpath, entry)
+                rel_path = os.path.relpath(entry_path, real_root)
+                try:
+                    st = os.lstat(entry_path)
+                except OSError as e:
+                    raise SessionPathConfinementError(
+                        f"Unable to inspect skill entry: {rel_path!r}"
+                    ) from e
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        target_path = contained_path(real_root, rel_path)
+                    except ValueError as e:
+                        raise SessionPathConfinementError(
+                            f"Skill directory contains escaping symlink: {rel_path!r}"
+                        ) from e
+                    if not os.path.isfile(target_path):
+                        raise SessionPathConfinementError(
+                            f"Skill directory contains non-file symlink target: {rel_path!r}"
+                        )
+                elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    raise SessionPathConfinementError(
+                        f"Skill directory contains unsupported entry: {rel_path!r}"
+                    )
+
     def _setup_skills(self, skills: list):
         """Sets up skills by copying them or performing specified actions."""
         if not skills:
@@ -279,18 +398,40 @@ class GeminiCliGenerator(AgentCliGenerator):
         for skill_config in skills:
             if isinstance(skill_config, str):
                 skill_name = skill_config
-                real_skill_path = os.path.join(real_skills_dir, skill_name)
-                fake_skill_path = os.path.join(self.skills_dir, skill_name)
+                real_skill_path, fake_skill_path = (
+                    self._resolve_string_skill_paths(
+                        real_skills_dir, skill_name
+                    )
+                )
 
-                if not os.path.exists(real_skill_path):
+                try:
+                    real_skill_stat = os.lstat(real_skill_path)
+                except FileNotFoundError:
                     logging.warning(
                         f"Requested skill '{skill_name}' not found at {real_skill_path}."
                     )
                     continue
+                except OSError as e:
+                    raise SessionPathConfinementError(
+                        f"Unable to inspect skill path: {skill_name!r}"
+                    ) from e
+
+                if not stat.S_ISDIR(real_skill_stat.st_mode):
+                    raise SessionPathConfinementError(
+                        f"Requested skill is not a directory: {skill_name!r}"
+                    )
+
+                if real_skill_path == fake_skill_path:
+                    continue
+
+                self._validate_skill_tree(real_skill_path)
 
                 logging.info(f"Syncing skill: {skill_name}")
                 if os.path.exists(fake_skill_path):
-                    shutil.rmtree(fake_skill_path)
+                    if os.path.isdir(fake_skill_path):
+                        shutil.rmtree(fake_skill_path)
+                    else:
+                        os.unlink(fake_skill_path)
                 try:
                     shutil.copytree(real_skill_path, fake_skill_path)
                 except Exception as e:
@@ -408,6 +549,10 @@ class GeminiCliGenerator(AgentCliGenerator):
                 del current_settings["mcpServers"][server]
 
         for server_name, config in mcp_servers_config.items():
+            # Gemini CLI sends Google credentials to httpUrl or url directly.
+            mcp_client.validate_google_credentials_mcp_config(
+                config, url_keys=("httpUrl", "url")
+            )
             current_settings["mcpServers"][server_name] = config
 
         with open(settings_path, "w") as f:
@@ -894,11 +1039,18 @@ class GeminiCliGenerator(AgentCliGenerator):
         if cli_cmd.yolo:
             command.append("--yolo")
 
+        # The CLI reads a prompt that starts with `-` as an option, so such a
+        # prompt gets a space in front. The other forms do not work with each
+        # CLI version: with `--` before the prompt, Gemini CLI 0.25.1 finds
+        # no prompt, and `--prompt=` adds a deprecation warning to the reply.
+        prompt = cli_cmd.prompt
+        if prompt.startswith("-"):
+            prompt = " " + prompt
         command.extend(
             [
                 "--output-format",
                 "stream-json",
-                cli_cmd.prompt,
+                prompt,
             ]
         )
 

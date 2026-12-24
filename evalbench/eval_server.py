@@ -3,7 +3,7 @@ import sys
 from absl import logging
 
 import logging as py_logging
-from util.context import rpc_id_var
+from util.context import enable_server_session_confinement, rpc_id_var
 
 
 # --- Logging Initialization (MUST happen before other imports) ---
@@ -52,9 +52,9 @@ import util
 from util import bindhost
 from util import callerauth
 from util import health
+from util import secretauth
 from util.config import disable_yaml_env_expansion
-from eval_service import EvalServicer
-from eval_service import SessionManagerInterceptor
+from util.netguard import restrict_mcp_tools
 from evalproto import eval_service_pb2_grpc
 
 _LOCALHOST = flags.DEFINE_bool(
@@ -63,6 +63,13 @@ _LOCALHOST = flags.DEFINE_bool(
     "Serve without ALTS on the loopback interface. ALTS is only available on "
     "GCP, so this is useful for local testing. Set EVALBENCH_HOST to bind "
     "another interface.",
+)
+_ALLOW_LOCAL_DEA_ENV = flags.DEFINE_bool(
+    "allow_local_dea_env",
+    False,
+    "Allow DataEngineeringAgentGenerator model_env='local' on this server. "
+    "Disabled by default so client configs cannot target local ports on "
+    "the eval server.",
 )
 
 PORT = os.getenv("PORT", 50051)
@@ -78,11 +85,33 @@ async def _serve():
     """Starts the server."""
     logging.info("Starting server")
     disable_yaml_env_expansion()
+    restrict_mcp_tools()
+    enable_server_session_confinement()
 
     # Only ALTS gives the identity of a caller, so only the ALTS server has a
     # caller policy. Settings that give no usable policy stop the start here.
     use_alts = not _LOCALHOST.value
     caller_policy = callerauth.CallerPolicy.from_env() if use_alts else None
+    host = bindhost.resolve_bind_host(
+        localhost=_LOCALHOST.value,
+        env_host=os.getenv("EVALBENCH_HOST"),
+    )
+    restrict_secrets = (
+        use_alts
+        or not bindhost.is_loopback(host)
+        or bool(os.getenv(secretauth.SECRET_CHECK_SETTING, "").strip())
+    )
+    secret_policy = (
+        secretauth.SecretPolicy.from_env() if restrict_secrets else None
+    )
+    if restrict_secrets:
+        secretauth.restrict_secret_access()
+
+    # Import eval_service after caller and secret policy validation so invalid
+    # settings exit before loading heavy dependencies and reach supervisord
+    # FATAL.
+    from eval_service import EvalServicer
+    from eval_service import SessionManagerInterceptor
 
     health_state = health.HealthState()
     health_server = health.start_health_server(health_state)
@@ -99,12 +128,20 @@ async def _serve():
             ("grpc.max_receive_message_length", _MAX_GRPC_RECEIVE_MESSAGE_BYTES),
         ],
     )
-    servicer = EvalServicer()
-    eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
-    host = bindhost.resolve_bind_host(
-        localhost=_LOCALHOST.value,
-        env_host=os.getenv("EVALBENCH_HOST"),
+    servicer = (
+        EvalServicer(caller_policy=caller_policy, allow_local_dea_env=True)
+        if _ALLOW_LOCAL_DEA_ENV.value
+        else EvalServicer(caller_policy=caller_policy)
     )
+    eval_service_pb2_grpc.add_EvalServiceServicer_to_server(servicer, server)
+    if secret_policy is not None:
+        logging.info(
+            "Secret check: %s. Permitted DB secrets: %s. "
+            "Permitted model secrets: %s",
+            secretauth.ENFORCE if secret_policy.enforce else secretauth.LOG,
+            ", ".join(sorted(secret_policy.allowed_db_secrets)) or "none",
+            ", ".join(sorted(secret_policy.allowed_model_secrets)) or "none",
+        )
     if not use_alts:
         logging.info("Using localhost server insecure credentials per flag")
         if not bindhost.is_loopback(host):
@@ -116,10 +153,48 @@ async def _serve():
     else:
         logging.info("Using ALTS server credentials")
         logging.info(
-            "Caller check: %s. Permitted callers: %s",
+            "Caller check: %s. Permitted callers: %s. "
+            "Permitted script callers: %s. "
+            "Permitted host scorers: %s. "
+            "Permitted host scorer callers: %s",
             callerauth.ENFORCE if caller_policy.enforce else callerauth.LOG,
             ", ".join(sorted(caller_policy.allowed_callers)) or "none",
+            ", ".join(sorted(caller_policy.script_allowed_callers)) or "none",
+            ", ".join(sorted(caller_policy.allowed_host_scorers)) or "none",
+            ", ".join(sorted(caller_policy.host_scorer_allowed_callers))
+            or "none",
         )
+        if caller_policy.allowed_callers:
+            unlisted_script_callers = sorted(
+                caller_policy.script_allowed_callers
+                - caller_policy.allowed_callers
+            )
+            if unlisted_script_callers:
+                logging.warning(
+                    "%s includes callers not in %s: %s",
+                    callerauth.SCRIPT_ALLOWED_CALLERS_SETTING,
+                    callerauth.ALLOWED_CALLERS_SETTING,
+                    ", ".join(unlisted_script_callers),
+                )
+            unlisted_host_scorer_callers = sorted(
+                caller_policy.host_scorer_allowed_callers
+                - caller_policy.allowed_callers
+            )
+            if unlisted_host_scorer_callers:
+                logging.warning(
+                    "%s includes callers not in %s: %s",
+                    callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING,
+                    callerauth.ALLOWED_CALLERS_SETTING,
+                    ", ".join(unlisted_host_scorer_callers),
+                )
+        if bool(caller_policy.allowed_host_scorers) != bool(
+            caller_policy.host_scorer_allowed_callers
+        ):
+            logging.warning(
+                "Host-executed scorers require both %s and %s to be non-empty.",
+                callerauth.ALLOWED_HOST_SCORERS_SETTING,
+                callerauth.HOST_SCORER_ALLOWED_CALLERS_SETTING,
+            )
         creds = grpc.alts_server_credentials()
         bound_port = server.add_secure_port(f"{host}:{PORT}", creds)
 

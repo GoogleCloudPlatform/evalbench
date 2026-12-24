@@ -10,6 +10,10 @@ from dataset.dataengineeringagentinput import EvalDeaRequest
 from generators.models.gcp_data_engineering_agent import (
     DataEngineeringAgentGenerator,
 )
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from google.api_core import exceptions as api_exceptions
 from google.cloud import storage
 from mp import mprunner
@@ -146,6 +150,11 @@ class DataEngineeringAgentEvaluator:
                         eval_outputs.extend(modified_item.agent_results)
                     if hasattr(modified_item, "scoring_results"):
                         scoring_results.extend(modified_item.scoring_results)
+                except (
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                ):
+                    raise
                 except Exception as e:
                     logger.exception(f"Error getting result from future: {e}")
         finally:

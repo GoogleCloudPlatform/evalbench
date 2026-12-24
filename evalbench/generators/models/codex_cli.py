@@ -1,6 +1,14 @@
 from . import mcp_client
 from .agent_cli import AgentCliGenerator, write_owner_only_file
 from .tool_naming import canonical_tool_name
+from util.context import is_server_session_confinement_enabled
+from util.secretauth import (
+    PURPOSE_MODEL,
+    SecretNotPermittedError,
+    SecretPolicy,
+    is_secret_access_restricted,
+    is_valid_secret_manager_path,
+)
 import subprocess
 import os
 import json
@@ -10,14 +18,40 @@ import shutil
 import threading
 import time
 from typing import Optional, Union, Dict, List
-from util.context import rpc_id_var
-from util.sessionmgr import validate_session_id
 
 
-_SECRET_MANAGER_PATH_RE = re.compile(
-    r"^projects/[^/]+/secrets/[^/]+/versions/\d+$"
-)
 _SECRET_MANAGER_URL_PREFIX = "secret_manager://"
+
+# Client env keys that redirect OpenAI API traffic (and the resolved Bearer
+# token) to an arbitrary endpoint or proxy when using a Secret Manager key.
+_FORBIDDEN_SECRET_MANAGER_ENV_KEYS = frozenset({
+    "openai_base_url",
+    "openai_api_base",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+})
+
+# Bare TOML key shape allowed for `setup.config` entries. Rejects dotted keys
+# and newlines so client configs cannot inject tables or nested keys.
+_SAFE_TOML_BARE_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z", re.ASCII)
+
+# Top-level Codex config.toml keys that can redirect API traffic, invoke
+# external plugins/MCP servers, or define alternative providers/profiles.
+_BLOCKED_SETUP_CONFIG_KEYS = frozenset({
+    "model_providers",
+    "model_provider",
+    "base_url",
+    "chatgpt_base_url",
+    "openai_base_url",
+    "profiles",
+    "mcp_servers",
+    "plugins",
+    "otel",
+    "projects",
+})
+
+_ALLOWED_JSON_FLAGS = frozenset({"--json", "--experimental-json"})
 
 # Quota and server errors in a Codex `turn.failed` message. "at capacity" is
 # CodexErr::ServerOverloaded and "high demand" is CodexErr::InternalServerError.
@@ -37,10 +71,50 @@ def _strip_sm_prefix(value: str) -> str:
     return value
 
 
-def _looks_like_secret_manager_path(value: str) -> bool:
+def _is_secret_manager_reference(value) -> bool:
     if not isinstance(value, str):
         return False
-    return bool(_SECRET_MANAGER_PATH_RE.match(_strip_sm_prefix(value)))
+    return (
+        value.startswith(_SECRET_MANAGER_URL_PREFIX)
+        or is_valid_secret_manager_path(value)
+    )
+
+
+def _validate_setup_config(raw_setup_config) -> dict:
+    """Validates `setup.config` keys before setup subprocesses or TOML write."""
+    if raw_setup_config is None:
+        return {}
+    if not isinstance(raw_setup_config, dict):
+        raise ValueError("Codex setup.config must be a mapping.")
+    for key in raw_setup_config:
+        if (
+            not isinstance(key, str)
+            or not _SAFE_TOML_BARE_KEY_RE.fullmatch(key)
+        ):
+            raise SecretNotPermittedError(
+                f"Codex setup.config key {key!r} is not permitted: keys "
+                "must match ^[A-Za-z0-9_-]+$."
+            )
+        if key.lower() in _BLOCKED_SETUP_CONFIG_KEYS:
+            raise SecretNotPermittedError(
+                f"Codex setup.config key {key!r} is not permitted."
+            )
+    return raw_setup_config
+
+
+def _reject_forbidden_sm_env(env) -> None:
+    """Rejects client env keys that can redirect a Secret Manager API key."""
+    if not isinstance(env, dict):
+        return
+    for key in env:
+        if (
+            isinstance(key, str)
+            and key.strip().lower() in _FORBIDDEN_SECRET_MANAGER_ENV_KEYS
+        ):
+            raise SecretNotPermittedError(
+                f"Environment variable {key!r} is not permitted when a "
+                "Secret Manager path provides OPENAI_API_KEY."
+            )
 
 
 def _fetch_secret_manager(path: str) -> str:
@@ -48,10 +122,11 @@ def _fetch_secret_manager(path: str) -> str:
 
     Accepts either the bare `projects/.../secrets/.../versions/<N>` form or
     the `secret_manager://projects/.../secrets/.../versions/<N>` URL form.
-    The underlying helper requires a numeric version (no `latest`).
+    The underlying helper requires a numeric version (no `latest`) and
+    enforces `EVALBENCH_ALLOWED_MODEL_SECRETS` in restricted mode.
     """
-    from databases.util import get_db_secret
-    return get_db_secret(_strip_sm_prefix(path))
+    from databases.util import get_model_secret
+    return get_model_secret(_strip_sm_prefix(path))
 
 
 class CLICommand:
@@ -78,11 +153,7 @@ class CodexCliGenerator(AgentCliGenerator):
         self.real_home = os.environ.get("HOME", os.path.expanduser("~"))
 
         if self._is_shared_sandbox():
-            session_id = querygenerator_config.get("session_id")
-            if not session_id:
-                ctx_id = rpc_id_var.get()
-                session_id = ctx_id if ctx_id != "default" else "default"
-            validate_session_id(session_id)
+            session_id = self._server_session_id()
             self.fake_home = os.path.join(
                 "/tmp_sessions", session_id, "fake_home")
         else:
@@ -96,13 +167,59 @@ class CodexCliGenerator(AgentCliGenerator):
         os.makedirs(self.codex_config_dir, exist_ok=True)
         os.makedirs(self.skills_dir, exist_ok=True)
 
-        self.env = querygenerator_config.get("env") or {}
+        self.env = dict(querygenerator_config.get("env") or {})
         self.env["HOME"] = self.fake_home
         self.env["CODEX_HOME"] = self.codex_config_dir
 
+        # Remove OPENAI_API_KEY before _setup() runs so git clone, plugin
+        # installation, and MCP repo setup never receive it.
+        configured_env_api_key = self.env.pop("OPENAI_API_KEY", None)
+        self._uses_secret_manager_key = bool(
+            querygenerator_config.get("openai_api_key_secret")
+        ) or _is_secret_manager_reference(configured_env_api_key)
+        if self._uses_secret_manager_key:
+            _reject_forbidden_sm_env(self.env)
+
         self._setup_gcloud_credentials(self.env, self.real_home, self.fake_home)
 
-        api_key = self._resolve_openai_api_key(querygenerator_config)
+        self.codex_cli_version = querygenerator_config.get(
+            "codex_cli_version", "codex"
+        )
+        self.model = querygenerator_config.get("model")
+        self.sandbox_mode = querygenerator_config.get(
+            "sandbox_mode", "danger-full-access")
+        self.approval_mode = querygenerator_config.get(
+            "approval_mode", "never")
+        self.profile = querygenerator_config.get("profile")
+        # Codex emits NDJSON events when invoked with --json. Older versions
+        # only support --experimental-json; this flag controls which is used.
+        raw_json_flag = querygenerator_config.get("json_flag", "--json")
+        if raw_json_flag not in _ALLOWED_JSON_FLAGS:
+            raise ValueError(
+                f"Invalid Codex json_flag {raw_json_flag!r}: must be one of "
+                f"{sorted(_ALLOWED_JSON_FLAGS)}."
+            )
+        self.json_flag = raw_json_flag
+
+        self.pricing = self._normalize_pricing(querygenerator_config.get("pricing"))
+
+        self.setup_config = querygenerator_config.get("setup") or {}
+        _validate_setup_config(self.setup_config.get("config"))
+        self._preflight_secret_policy(
+            querygenerator_config, env_api_key=configured_env_api_key
+        )
+        self.config_path = os.path.join(self.codex_config_dir, "config.toml")
+        self.inline_mcp_servers = {}
+        self.enabled_plugins = {}
+        self._gcloud_mcp_scopes = []
+        self._remove_stale_auth_json()
+        self._setup()
+
+        # Resolve the secret and write auth.json after _setup() finishes so
+        # setup subprocesses never see OPENAI_API_KEY or auth.json.
+        api_key = self._resolve_openai_api_key(
+            querygenerator_config, env_api_key=configured_env_api_key
+        )
         if api_key:
             self.env["OPENAI_API_KEY"] = api_key
             self._write_codex_auth_json(api_key)
@@ -116,28 +233,6 @@ class CodexCliGenerator(AgentCliGenerator):
                 "ChatGPT-OAuth and will fail with 402 'deactivated_workspace' "
                 "on accounts without ChatGPT-Plus."
             )
-
-        self.codex_cli_version = querygenerator_config.get(
-            "codex_cli_version", "codex"
-        )
-        self.model = querygenerator_config.get("model")
-        self.sandbox_mode = querygenerator_config.get(
-            "sandbox_mode", "danger-full-access")
-        self.approval_mode = querygenerator_config.get(
-            "approval_mode", "never")
-        self.profile = querygenerator_config.get("profile")
-        # Codex emits NDJSON events when invoked with --json. Older versions
-        # only support --experimental-json; this flag controls which is used.
-        self.json_flag = querygenerator_config.get("json_flag", "--json")
-
-        self.pricing = self._normalize_pricing(querygenerator_config.get("pricing"))
-
-        self.setup_config = querygenerator_config.get("setup", {})
-        self.config_path = os.path.join(self.codex_config_dir, "config.toml")
-        self.inline_mcp_servers = {}
-        self.enabled_plugins = {}
-        self._gcloud_mcp_scopes = []
-        self._setup()
 
     @staticmethod
     def _normalize_pricing(pricing) -> dict | None:
@@ -201,21 +296,33 @@ class CodexCliGenerator(AgentCliGenerator):
             + output_tokens * self.pricing["output"]
         )
 
-    def _resolve_openai_api_key(self, config: dict) -> str:
+    def _allow_process_env_api_key(self) -> bool:
+        """Returns False on server or restricted runtimes so host keys do not leak."""
+        return not (
+            is_secret_access_restricted()
+            or is_server_session_confinement_enabled()
+            or self._is_shared_sandbox()
+        )
+
+    def _resolve_openai_api_key(
+        self, config: dict, env_api_key: Optional[str] = None
+    ) -> str:
         """Resolves the OpenAI API key.
 
         Resolution order:
           1. `openai_api_key_secret` config field — a Secret Manager resource
-             path (`projects/.../secrets/.../versions/{N|latest}`), optionally
+             path (`projects/.../secrets/.../versions/<N>`), optionally
              prefixed with `secret_manager://`.
-          2. `env.OPENAI_API_KEY` (or `OPENAI_API_KEY` from the process env).
-             If the value itself looks like a Secret Manager path, it's
-             resolved transparently.
+          2. `env.OPENAI_API_KEY` (or `OPENAI_API_KEY` from the process env in
+             local unrestricted CLI runs only). If the value itself looks like
+             a Secret Manager path, it is resolved transparently.
         """
         secret_path = config.get("openai_api_key_secret")
         if secret_path:
             try:
                 return _fetch_secret_manager(secret_path)
+            except SecretNotPermittedError:
+                raise
             except Exception as e:
                 logging.error(
                     f"Failed to fetch OPENAI_API_KEY from Secret Manager "
@@ -223,21 +330,70 @@ class CodexCliGenerator(AgentCliGenerator):
                 )
                 return ""
 
-        raw = self.env.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        if raw and _looks_like_secret_manager_path(raw):
+        raw = (
+            env_api_key
+            if env_api_key is not None
+            else self.env.get("OPENAI_API_KEY")
+        )
+        if raw and _is_secret_manager_reference(raw):
             try:
                 return _fetch_secret_manager(raw)
+            except SecretNotPermittedError:
+                raise
             except Exception as e:
                 logging.error(
                     f"OPENAI_API_KEY looked like a Secret Manager path but "
                     f"could not be fetched: {e}"
                 )
                 return ""
-        return raw or ""
+        if raw:
+            return raw
+        if self._allow_process_env_api_key():
+            return os.environ.get("OPENAI_API_KEY") or ""
+        return ""
 
     _DEFAULT_TOP_LEVEL_CONFIG = {
         "forced_login_method": "api",
     }
+
+    def _preflight_secret_policy(
+        self, config: dict, env_api_key: Optional[str] = None
+    ) -> None:
+        """Fails fast in enforce mode before _setup() runs subprocesses."""
+        if not self._uses_secret_manager_key or not is_secret_access_restricted():
+            return
+        raw_secret = config.get("openai_api_key_secret") or env_api_key
+        if not isinstance(raw_secret, str):
+            return
+        stripped = _strip_sm_prefix(raw_secret)
+        policy = SecretPolicy.from_env()
+        if not policy.enforce:
+            return
+        if not is_valid_secret_manager_path(stripped):
+            return
+        if not policy.permits(stripped, purpose=PURPOSE_MODEL):
+            raise SecretNotPermittedError(
+                f"Secret Manager path {stripped!r} is not permitted for "
+                f"purpose '{PURPOSE_MODEL}'."
+            )
+
+    def _remove_stale_auth_json(self) -> None:
+        """Removes any pre-existing auth.json in codex_config_dir safely."""
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        home_fd = None
+        codex_fd = None
+        try:
+            home_fd = os.open(self.fake_home, dir_flags)
+            codex_fd = os.open(".codex", dir_flags, dir_fd=home_fd)
+            os.unlink("auth.json", dir_fd=codex_fd)
+        except FileNotFoundError:
+            # Absence of .codex or auth.json is expected when no prior run exists.
+            pass
+        finally:
+            if codex_fd is not None:
+                os.close(codex_fd)
+            if home_fd is not None:
+                os.close(home_fd)
 
     def _write_codex_auth_json(self, api_key: str):
         """Writes ~/.codex/auth.json with the API key.
@@ -287,6 +443,7 @@ class CodexCliGenerator(AgentCliGenerator):
         """Installs Codex skills from repo or local path configs."""
         setup_env = os.environ.copy()
         setup_env.update(self.env)
+        setup_env.pop("OPENAI_API_KEY", None)
 
         plugins_dir = os.path.join(self.codex_config_dir, "plugins")
         os.makedirs(plugins_dir, exist_ok=True)
@@ -442,6 +599,7 @@ class CodexCliGenerator(AgentCliGenerator):
         try:
             setup_env = os.environ.copy()
             setup_env.update(self.env)
+            setup_env.pop("OPENAI_API_KEY", None)
             result = subprocess.run(cmd, env=setup_env, check=False, capture_output=True, text=True)
             if result.returncode == 0:
                 logging.info(f"Successfully installed Codex plugin '{plugin_name}@{marketplace_name}'")
@@ -522,6 +680,7 @@ class CodexCliGenerator(AgentCliGenerator):
         """Clones plugin repositories that bundle MCP servers and enables them."""
         setup_env = os.environ.copy()
         setup_env.update(self.env)
+        setup_env.pop("OPENAI_API_KEY", None)
 
         plugins_dir = os.path.join(self.codex_config_dir, "plugins")
         os.makedirs(plugins_dir, exist_ok=True)
@@ -568,19 +727,33 @@ class CodexCliGenerator(AgentCliGenerator):
         """
         lines: list[str] = []
 
+        raw_setup_config = _validate_setup_config(
+            self.setup_config.get("config")
+        )
+
         extra_config = dict(self._DEFAULT_TOP_LEVEL_CONFIG)
-        extra_config.update(self.setup_config.get("config", {}))
+        extra_config.update(raw_setup_config)
 
         for key, value in extra_config.items():
-            lines.append(f"{key} = {self._toml_value(value)}")
+            lines.append(f"{self._toml_key(key)} = {self._toml_value(value)}")
         if extra_config:
             lines.append("")
 
         for server_name, config in self.inline_mcp_servers.items():
+            if not isinstance(config, dict):
+                logging.warning(
+                    "MCP server '%s' config is not a mapping; skipping.",
+                    server_name,
+                )
+                continue
             translated = self._translate_mcp_config(server_name, dict(config))
+            if not translated:
+                continue
             lines.append(f"[mcp_servers.{self._toml_key(server_name)}]")
             for key, value in translated.items():
-                lines.append(f"{key} = {self._toml_value(value)}")
+                lines.append(
+                    f"{self._toml_key(key)} = {self._toml_value(value)}"
+                )
             lines.append("")
 
         for plugin_id, options in self.enabled_plugins.items():
@@ -611,9 +784,9 @@ class CodexCliGenerator(AgentCliGenerator):
         url = config.get("url") or config.get("httpUrl")
         if not url:
             logging.warning(
-                f"MCP server '{server_name}' has no command or url; skipping translation"
+                f"MCP server '{server_name}' has no command or url; skipping"
             )
-            return config
+            return None
 
         out: dict = {"url": url}
         headers = dict(config.get("headers") or {})
@@ -623,6 +796,8 @@ class CodexCliGenerator(AgentCliGenerator):
 
         auth_provider = config.get("authProviderType")
         if auth_provider == "google_credentials" and "Authorization" not in headers:
+            # Codex sends the token to this URL on every turn.
+            mcp_client.validate_google_credentials_url(url)
             # Supply the bearer token via `bearer_token_env_var` rather than a
             # static header so it can be refreshed on every turn: each
             # `codex exec` is a fresh process that re-reads the env var, and
@@ -719,10 +894,10 @@ class CodexCliGenerator(AgentCliGenerator):
 
     @staticmethod
     def _toml_key(key: str) -> str:
-        # Bare TOML keys allow [A-Za-z0-9_-]; quote anything else.
-        if all(c.isalnum() or c in "_-" for c in key) and key:
+        # Bare TOML keys allow ASCII [A-Za-z0-9_-]; quote anything else.
+        if isinstance(key, str) and _SAFE_TOML_BARE_KEY_RE.fullmatch(key):
             return key
-        return json.dumps(key)
+        return json.dumps(str(key))
 
     @classmethod
     def _toml_value(cls, value) -> str:
@@ -873,9 +1048,18 @@ class CodexCliGenerator(AgentCliGenerator):
                 tool_durations[item_id] = max(0, int(arrival_ms - t0))
 
     def _run_codex_cli(self, cli_cmd: CLICommand, timeout_seconds=None):
+        if getattr(self, "_uses_secret_manager_key", False):
+            _reject_forbidden_sm_env(self.env)
+            _reject_forbidden_sm_env(cli_cmd.env)
         env = os.environ.copy()
+        # Drop host OPENAI_API_KEY so an unresolved client key cannot inherit it.
+        env.pop("OPENAI_API_KEY", None)
         env.update(self.env)
         env.update(cli_cmd.env)
+        if getattr(self, "fake_home", None):
+            env["HOME"] = self.fake_home
+        if getattr(self, "codex_config_dir", None):
+            env["CODEX_HOME"] = self.codex_config_dir
 
         # Refresh the Google MCP bearer token for this turn. Each `codex exec`
         # is a fresh process that re-reads `bearer_token_env_var`, so minting a
@@ -922,7 +1106,9 @@ class CodexCliGenerator(AgentCliGenerator):
         if self.profile:
             command.extend(["--profile", self.profile])
 
-        command.append(cli_cmd.prompt)
+        # `--` ends the options. Without it, the CLI reads a prompt that
+        # starts with `-` as an option.
+        command.extend(["--", cli_cmd.prompt])
 
         logging.info(f"Running Codex CLI: {' '.join(command)}")
 
@@ -1386,9 +1572,15 @@ class CodexCliGenerator(AgentCliGenerator):
         self, cli: str, prompt: str, env: dict = None, resume: bool = False,
         session_id: str = None, cwd: str = None,
     ) -> CLICommand:
+        if getattr(self, "_uses_secret_manager_key", False) and env:
+            _reject_forbidden_sm_env(env)
         merged_env = self.env.copy()
         if env:
             merged_env.update(env)
+        if getattr(self, "fake_home", None):
+            merged_env["HOME"] = self.fake_home
+        if getattr(self, "codex_config_dir", None):
+            merged_env["CODEX_HOME"] = self.codex_config_dir
         return CLICommand(
             cli=cli, prompt=prompt, env=merged_env,
             resume=resume, session_id=session_id, cwd=cwd,

@@ -6,6 +6,11 @@ class AlloyDBGenerator(QueryGenerator):
 
     def __init__(self, db, querygenerator_config):
         super().__init__(querygenerator_config)
+        if not getattr(db, "nl_config", ""):
+            raise ValueError(
+                "alloydb_ai_nl generator requires a non-empty 'nl_config' "
+                "in the AlloyDB db_config."
+            )
         self.db = db
         self.name = "alloydb_ai_nl"
 
