@@ -131,6 +131,8 @@ All of these require a `model_config` pointing at the LLM that performs the eval
 
 `goal_completion`, `behavioral_metrics`, and `binary_rubric_scorer` accept `include_tool_calls` (default `false`), which adds the full tool-call record to the LLM's context instead of conversation text alone. With it, `goal_completion` counts an action as done only if a tool call did it and succeeded. If the harness records no tool calls, the judge uses the agent's report.
 
+If the `behavioral_metrics` judge call fails, or its reply lacks either count, the row gets a score of 0 and the reason in `comparison_error`.
+
 `binary_rubric_scorer` reads its criteria from the scenario's `binary_rubric` array and emits one score per criterion, named `binary_rubric_scorer_<index>`. If a scenario declares no rubric, a single unindexed scorer runs instead.
 
 `goal_completion` also reads the optional `success_criteria` field of a scenario. If the field is set, the judge grades each criterion. If the field is not set, the judge splits `conversation_plan` into sub-goals. The simulated user does not see this field. See [Example: with and without `success_criteria`](/docs/configs/agentic-dataset-config.md#example-with-and-without-success_criteria).
