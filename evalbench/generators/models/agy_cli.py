@@ -1,4 +1,4 @@
-from .agent_cli import AgentCliGenerator
+from .agent_cli import AgentCliGenerator, open_confined_dir_fd
 from . import mcp_client
 from .tool_naming import canonicalize_agy_tool_name, parse_agy_mcp_tool_call
 import subprocess
@@ -7,7 +7,9 @@ import glob
 import json
 import logging
 import re
+import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -47,6 +49,9 @@ _CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 # Google OAuth access tokens expire after 3600s; refresh after 50 minutes.
 _SCOPED_TOKEN_REFRESH_INTERVAL_S = 3000
+
+# Bounds how long a scoped `gcloud` token mint can hold `_mcp_config_lock`.
+_GCLOUD_TOKEN_TIMEOUT_S = 30
 
 # `<...>/skills/<name>/<file>`. The trailing segment is required so that
 # listing the skills root is not read as activation.
@@ -798,17 +803,15 @@ class AgyCliGenerator(AgentCliGenerator):
             return
 
         current_config = {}
-        if os.path.exists(self.mcp_config_path):
-            try:
-                with open(self.mcp_config_path, "r") as f:
-                    raw = f.read().strip()
-                    if raw:
-                        current_config = json.loads(raw)
-            except json.JSONDecodeError:
-                logging.warning(
-                    "Invalid JSON in agy mcp_config at %s; overwriting.",
-                    self.mcp_config_path,
-                )
+        try:
+            raw = self._read_mcp_config_text()
+            if raw is not None and raw.strip():
+                current_config = json.loads(raw)
+        except json.JSONDecodeError:
+            logging.warning(
+                "Invalid JSON in agy mcp_config at %s; overwriting.",
+                self.mcp_config_path,
+            )
 
         existing = current_config.setdefault("mcpServers", {})
         for stale in [k for k in existing if k not in mcp_servers_config]:
@@ -820,9 +823,7 @@ class AgyCliGenerator(AgentCliGenerator):
             )
             logging.info("Configured MCP server: %s", server_name)
 
-        with open(self.mcp_config_path, "w") as f:
-            json.dump(current_config, f, indent=2)
-        self._mcp_config_stat = self._current_mcp_config_stat()
+        self._write_mcp_config_atomically(current_config)
 
     def _translate_mcp_config(self, server_name: str, config: dict) -> dict:
         """Normalizes a cross-harness MCP server config into agy's schema.
@@ -841,36 +842,37 @@ class AgyCliGenerator(AgentCliGenerator):
         if "httpUrl" in config and "serverUrl" not in config:
             config["serverUrl"] = config.pop("httpUrl")
 
-        scopes = mcp_client.extract_mcp_oauth_scopes(config)
-        if scopes:
-            oauth_block = config.get("oauth")
-            if isinstance(oauth_block, dict):
-                oauth_block = dict(oauth_block)
-                oauth_block.pop("scopes", None)
-                if oauth_block:
-                    config["oauth"] = oauth_block
-                else:
-                    config.pop("oauth", None)
-
-            has_custom_scopes = any(
-                s != _CLOUD_PLATFORM_SCOPE for s in scopes
-            )
-            if has_custom_scopes and config.get("authProviderType") == "google_credentials":
-                headers = dict(config.get("headers") or {})
-                if "Authorization" not in headers:
-                    self._scoped_mcp_servers[server_name] = scopes
-                    token, _ = self._get_scoped_gcloud_access_token(scopes)
-                    if token:
-                        headers["Authorization"] = f"Bearer {token}"
-                        config["headers"] = headers
+        if config.get("authProviderType") == "google_credentials":
+            scopes = mcp_client.extract_mcp_oauth_scopes(config)
+            if scopes:
+                oauth_block = config.get("oauth")
+                if isinstance(oauth_block, dict):
+                    oauth_block = dict(oauth_block)
+                    oauth_block.pop("scopes", None)
+                    if oauth_block:
+                        config["oauth"] = oauth_block
                     else:
-                        logging.warning(
-                            "MCP server '%s' requires google_credentials with "
-                            "scopes %s, but failed to fetch an access token "
-                            "via gcloud.",
-                            server_name,
-                            scopes,
-                        )
+                        config.pop("oauth", None)
+
+                has_custom_scopes = any(
+                    s != _CLOUD_PLATFORM_SCOPE for s in scopes
+                )
+                if has_custom_scopes:
+                    headers = dict(config.get("headers") or {})
+                    if "Authorization" not in headers:
+                        self._scoped_mcp_servers[server_name] = scopes
+                        token, _ = self._get_scoped_gcloud_access_token(scopes)
+                        if token:
+                            headers["Authorization"] = f"Bearer {token}"
+                            config["headers"] = headers
+                        else:
+                            logging.warning(
+                                "MCP server '%s' requires google_credentials "
+                                "with scopes %s, but failed to fetch an "
+                                "access token via gcloud.",
+                                server_name,
+                                scopes,
+                            )
 
         return config
 
@@ -912,12 +914,21 @@ class AgyCliGenerator(AgentCliGenerator):
         try:
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 check=True,
                 capture_output=True,
                 text=True,
                 env=token_env,
+                timeout=_GCLOUD_TOKEN_TIMEOUT_S,
             )
             return result.stdout.strip()
+        except subprocess.TimeoutExpired:
+            logging.warning(
+                "gcloud print-access-token timed out after %ss for scopes %s",
+                _GCLOUD_TOKEN_TIMEOUT_S,
+                scopes,
+            )
+            return ""
         except subprocess.CalledProcessError as e:
             logging.warning(
                 "gcloud print-access-token failed for scopes %s (rc=%s): %s",
@@ -937,94 +948,234 @@ class AgyCliGenerator(AgentCliGenerator):
     def _mcp_config_stat_key(st: os.stat_result) -> tuple[int, int, int, int]:
         return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
-    def _current_mcp_config_stat(self) -> Optional[tuple[int, int, int, int]]:
-        try:
-            return self._mcp_config_stat_key(os.stat(self.mcp_config_path))
-        except OSError:
-            return None
+    def _read_mcp_config_text(
+        self, *, dir_fd: Optional[int] = None, filename: Optional[str] = None
+    ) -> Optional[str]:
+        """Reads ``mcp_config.json`` without following symlinks.
 
-    def _write_mcp_config_atomically(self, cfg: dict) -> None:
-        config_dir = os.path.dirname(self.mcp_config_path) or "."
-        tmp_path = None
+        Returns ``None`` if the file or a parent directory does not exist.
+        Raises ``OSError`` if any path segment or the file is a symlink or
+        non-regular file.
+        """
+        owns_dir_fd = dir_fd is None
+        if owns_dir_fd:
+            try:
+                dir_fd, filename = open_confined_dir_fd(
+                    self.mcp_config_path, self.fake_home, create=False
+                )
+            except FileNotFoundError:
+                return None
         try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                dir=config_dir,
-                prefix=".mcp_config_",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                tmp_path = f.name
-                json.dump(cfg, f, indent=2)
-            written_stat = self._mcp_config_stat_key(os.stat(tmp_path))
-            os.replace(tmp_path, self.mcp_config_path)
-            self._mcp_config_stat = written_stat
-        except OSError as e:
-            logging.warning(
-                "Failed to refresh scoped MCP token in %s: %s",
-                self.mcp_config_path,
-                e,
+            file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if hasattr(os, "O_CLOEXEC"):
+                file_flags |= os.O_CLOEXEC
+            try:
+                fd = os.open(filename, file_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(
+                        f"Refusing to read non-regular file: "
+                        f"{self.mcp_config_path}"
+                    )
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    fd = -1
+                    return f.read()
+            finally:
+                if fd != -1:
+                    os.close(fd)
+        finally:
+            if owns_dir_fd:
+                os.close(dir_fd)
+
+    def _write_mcp_config_atomically(
+        self,
+        cfg: dict,
+        *,
+        dir_fd: Optional[int] = None,
+        filename: Optional[str] = None,
+    ) -> None:
+        """Atomically writes ``mcp_config.json`` with mode 0600 inside
+        ``self.fake_home`` without following symlinks."""
+        owns_dir_fd = dir_fd is None
+        if owns_dir_fd:
+            dir_fd, filename = open_confined_dir_fd(
+                self.mcp_config_path, self.fake_home, create=True
             )
-            if tmp_path and os.path.exists(tmp_path):
+        tmp_name = None
+        try:
+            try:
+                existing_st = os.stat(
+                    filename, dir_fd=dir_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                existing_st = None
+            if existing_st is not None and not stat.S_ISREG(
+                existing_st.st_mode
+            ):
+                raise OSError(
+                    f"Refusing to overwrite non-regular file: "
+                    f"{self.mcp_config_path}"
+                )
+
+            data = json.dumps(cfg, indent=2).encode("utf-8")
+            file_flags = (
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            )
+            if hasattr(os, "O_CLOEXEC"):
+                file_flags |= os.O_CLOEXEC
+
+            fd = -1
+            for _ in range(16):
+                candidate = f".mcp_config_{secrets.token_hex(8)}.tmp"
                 try:
-                    os.unlink(tmp_path)
+                    fd = os.open(candidate, file_flags, 0o600, dir_fd=dir_fd)
+                    tmp_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if fd == -1 or tmp_name is None:
+                raise OSError(
+                    f"Failed to create unique temp file for "
+                    f"{self.mcp_config_path}"
+                )
+
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    fd = -1
+                    f.write(data)
+                    f.flush()
+                    written_stat = self._mcp_config_stat_key(
+                        os.fstat(f.fileno())
+                    )
+            finally:
+                if fd != -1:
+                    os.close(fd)
+
+            os.replace(
+                tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+            )
+            tmp_name = None
+            self._mcp_config_stat = written_stat
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
                 except OSError:
                     pass
+            if owns_dir_fd:
+                os.close(dir_fd)
 
     def _refresh_scoped_mcp_tokens(self) -> None:
         """Refreshes Bearer tokens in mcp_config.json for scoped MCP servers."""
-        if not self._scoped_mcp_servers or not os.path.exists(self.mcp_config_path):
+        if not self._scoped_mcp_servers:
             return
         with self._mcp_config_lock:
             now = time.monotonic()
-            current_stat = self._current_mcp_config_stat()
-            file_changed = (
-                self._mcp_config_stat is None
-                or current_stat != self._mcp_config_stat
-            )
-            cache_stale = any(
-                (cached := self._scoped_token_cache.get(tuple(scopes))) is None
-                or now - cached[1] >= _SCOPED_TOKEN_REFRESH_INTERVAL_S
-                for scopes in self._scoped_mcp_servers.values()
-            )
-            if not file_changed and not cache_stale:
-                return
-
             try:
-                with open(self.mcp_config_path, "r") as f:
-                    cfg = json.load(f)
-            except (OSError, json.JSONDecodeError) as e:
+                dir_fd, filename = open_confined_dir_fd(
+                    self.mcp_config_path, self.fake_home, create=False
+                )
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError) as e:
                 logging.warning(
-                    "Failed to read %s while refreshing scoped MCP tokens: %s",
+                    "Refusing to refresh scoped MCP tokens in %s: %s",
                     self.mcp_config_path,
                     e,
                 )
                 return
 
-            mcp_servers = cfg.get("mcpServers")
-            if not isinstance(mcp_servers, dict):
-                return
-
-            updated = False
-            for server_name, scopes in self._scoped_mcp_servers.items():
-                server_cfg = mcp_servers.get(server_name)
-                if not isinstance(server_cfg, dict):
-                    continue
-                token, _ = self._get_scoped_gcloud_access_token(scopes)
-                if token:
-                    headers = dict(server_cfg.get("headers") or {})
-                    headers["Authorization"] = f"Bearer {token}"
-                    server_cfg["headers"] = headers
-                    updated = True
-                else:
-                    logging.warning(
-                        "Failed to refresh scoped MCP token for '%s'; "
-                        "keeping existing Authorization header.",
-                        server_name,
+            try:
+                try:
+                    st = os.stat(
+                        filename, dir_fd=dir_fd, follow_symlinks=False
                     )
+                except FileNotFoundError:
+                    return
+                except OSError as e:
+                    logging.warning(
+                        "Refusing to refresh scoped MCP tokens in %s: %s",
+                        self.mcp_config_path,
+                        e,
+                    )
+                    return
+                if not stat.S_ISREG(st.st_mode):
+                    logging.warning(
+                        "Refusing to refresh scoped MCP tokens in non-regular "
+                        "file %s",
+                        self.mcp_config_path,
+                    )
+                    return
 
-            if updated:
-                self._write_mcp_config_atomically(cfg)
+                current_stat = self._mcp_config_stat_key(st)
+                file_changed = (
+                    self._mcp_config_stat is None
+                    or current_stat != self._mcp_config_stat
+                )
+                cache_stale = any(
+                    (cached := self._scoped_token_cache.get(tuple(scopes)))
+                    is None
+                    or now - cached[1] >= _SCOPED_TOKEN_REFRESH_INTERVAL_S
+                    for scopes in self._scoped_mcp_servers.values()
+                )
+                if not file_changed and not cache_stale:
+                    return
+
+                try:
+                    raw = self._read_mcp_config_text(
+                        dir_fd=dir_fd, filename=filename
+                    )
+                    if raw is None:
+                        return
+                    cfg = json.loads(raw)
+                except (OSError, ValueError, json.JSONDecodeError) as e:
+                    logging.warning(
+                        "Failed to read %s while refreshing scoped MCP "
+                        "tokens: %s",
+                        self.mcp_config_path,
+                        e,
+                    )
+                    return
+
+                mcp_servers = cfg.get("mcpServers")
+                if not isinstance(mcp_servers, dict):
+                    return
+
+                updated = False
+                for server_name, scopes in self._scoped_mcp_servers.items():
+                    server_cfg = mcp_servers.get(server_name)
+                    if not isinstance(server_cfg, dict):
+                        continue
+                    token, _ = self._get_scoped_gcloud_access_token(scopes)
+                    if token:
+                        headers = dict(server_cfg.get("headers") or {})
+                        headers["Authorization"] = f"Bearer {token}"
+                        server_cfg["headers"] = headers
+                        updated = True
+                    else:
+                        logging.warning(
+                            "Failed to refresh scoped MCP token for '%s'; "
+                            "keeping existing Authorization header.",
+                            server_name,
+                        )
+
+                if updated:
+                    try:
+                        self._write_mcp_config_atomically(
+                            cfg, dir_fd=dir_fd, filename=filename
+                        )
+                    except (OSError, ValueError) as e:
+                        logging.warning(
+                            "Failed to refresh scoped MCP token in %s: %s",
+                            self.mcp_config_path,
+                            e,
+                        )
+            finally:
+                os.close(dir_fd)
 
     def _merged_env(self, extra: dict | None = None) -> dict:
         """Returns the process environment overlaid with the generator's

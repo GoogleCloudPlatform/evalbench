@@ -14,16 +14,15 @@ import stat
 import sys
 
 
-def write_owner_only_file(
-    path: str, content: str | bytes, base_dir: str
-) -> None:
-    """Writes a file with mode 0600 without following symlinks or hardlinks.
+def open_confined_dir_fd(
+    path: str, base_dir: str, *, create: bool = True
+) -> tuple[int, str]:
+    """Opens the parent directory of ``path`` under ``base_dir`` without
+    following symlinks, returning ``(dir_fd, filename)``.
 
     Walks each directory segment below ``base_dir`` with
-    ``O_DIRECTORY | O_NOFOLLOW``, opens the target with
-    ``O_NOFOLLOW | O_NONBLOCK``, rejects non-regular files and hardlinks
-    (``st_nlink > 1``), and calls ``fchmod(fd, 0o600)`` before truncating and
-    writing.
+    ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW``. When ``create`` is True, missing
+    intermediate directories are created with mode ``0o700``.
     """
     abs_base = os.path.abspath(base_dir)
     abs_path = os.path.abspath(path)
@@ -41,12 +40,9 @@ def write_owner_only_file(
             f"Path {path!r} is not a valid child of {base_dir!r}"
         )
 
-    data = content.encode("utf-8") if isinstance(content, str) else content
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    file_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         dir_flags |= os.O_CLOEXEC
-        file_flags |= os.O_CLOEXEC
 
     dir_fd = os.open(abs_base, dir_flags)
     try:
@@ -54,6 +50,8 @@ def write_owner_only_file(
             try:
                 next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
             except FileNotFoundError:
+                if not create:
+                    raise
                 try:
                     os.mkdir(segment, 0o700, dir_fd=dir_fd)
                 except FileExistsError:
@@ -63,8 +61,32 @@ def write_owner_only_file(
                 next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd, parts[-1]
 
-        fd = os.open(parts[-1], file_flags, 0o600, dir_fd=dir_fd)
+
+def write_owner_only_file(
+    path: str, content: str | bytes, base_dir: str
+) -> None:
+    """Writes a file with mode 0600 without following symlinks or hardlinks.
+
+    Walks each directory segment below ``base_dir`` with
+    ``O_DIRECTORY | O_NOFOLLOW``, opens the target with
+    ``O_NOFOLLOW | O_NONBLOCK``, rejects non-regular files and hardlinks
+    (``st_nlink > 1``), and calls ``fchmod(fd, 0o600)`` before truncating and
+    writing.
+    """
+    abs_path = os.path.abspath(path)
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        file_flags |= os.O_CLOEXEC
+
+    dir_fd, filename = open_confined_dir_fd(path, base_dir, create=True)
+    try:
+        fd = os.open(filename, file_flags, 0o600, dir_fd=dir_fd)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
