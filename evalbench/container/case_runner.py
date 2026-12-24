@@ -129,6 +129,7 @@ def run_case(case_dir: str) -> dict:
     from dataset.evalgeminicliinput import EvalGeminiCliRequest
     from evaluator.agentevaluator import AgentEvaluator
     from generators.models import gcp_data_engineering_agent
+    from generators.models.codex_cli import CodexCliGenerator
 
     # Case configs come from the eval server client; block model_env='local'
     # unless the container environment explicitly opts in, and enforce the
@@ -146,6 +147,11 @@ def run_case(case_dir: str) -> dict:
         spec.case_id, spec.job_id, os.environ.get("EVALBENCH_WORKER_POOL", "?"))
 
     evaluator = AgentEvaluator(config)
+    # An isolated worker cannot fall back to an interactive Codex login.
+    # Report a setup failure instead of scoring an unauthenticated turn.
+    if isinstance(evaluator.generator, CodexCliGenerator):
+        if not evaluator.generator.env.get("OPENAI_API_KEY", "").strip():
+            raise RuntimeError("Codex could not load the API key from Secret Manager.")
 
     # The generator owns the sandbox home; env files live beside it.
     fake_home = getattr(evaluator.generator, "fake_home", None)
