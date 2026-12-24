@@ -11,6 +11,7 @@ import uuid
 import grpc
 import yaml
 
+import eval_service
 from eval_service import (
     EmptyEvalResultError,
     EvalServicer,
@@ -27,7 +28,8 @@ from evalproto import (
     eval_service_pb2_grpc,
 )
 from reporting.report import STORETYPE
-from util import get_SessionManager
+from util import config as config_mod
+from util import get_SessionManager, sessionmgr
 
 
 def _write_json_tempfile(payload) -> str:
@@ -582,6 +584,11 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        session_root = os.path.join(self.tmp, "sessions")
+        for module in (sessionmgr, config_mod, eval_service):
+            patcher = patch.object(module, "SESSION_RESOURCES_PATH", session_root)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self._models = {}
         for name, generator in (
             ("eval", "agy_cli"),

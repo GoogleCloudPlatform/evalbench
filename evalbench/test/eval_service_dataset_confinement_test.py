@@ -703,6 +703,37 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
         self.assertNotIn(agent_sid, AGENT_GRPC_PROXY_QUEUES)
 
+    async def test_eval_client_uploads_shared_model_yaml_once(self):
+        model_path = os.path.join(self.outside, "model.yaml")
+        model_yaml = b"generator: noop\n"
+        with open(model_path, "wb") as f:
+            f.write(model_yaml)
+        run_path = os.path.join(self.outside, "run.yaml")
+        with open(run_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump({
+                "model_config": model_path,
+                "scorers": {"goal_completion": {"model_config": "./model.yaml"}},
+            }, f)
+
+        request = eval_client_mod.build_eval_config_request(run_path)
+
+        self.assertEqual(len(request.resources), 1)
+        upload = request.resources[0]
+        self.assertFalse(os.path.isabs(upload.address))
+        self.assertEqual(upload.content, model_yaml)
+        rewritten = yaml.safe_load(request.yaml_config)
+        self.assertEqual(rewritten["model_config"], upload.address)
+        self.assertEqual(
+            rewritten["scorers"]["goal_completion"]["model_config"], upload.address
+        )
+        sid = self._sid("client_shared_yaml")
+        response = await self.stub.EvalConfig(
+            request, metadata=[("client-rpc-id", sid)]
+        )
+        self.assertEqual(response.response, "ack")
+        session = get_SessionManager().get_session(sid)
+        self.assertEqual(session["model_config"], {"generator": "noop"})
+
     async def test_eval_client_uploads_relative_absolute_and_release_smoke_datasets(self):
         # 1. Release smoke config (relative path from repo root)
         smoke_cfg_path = os.path.join(
