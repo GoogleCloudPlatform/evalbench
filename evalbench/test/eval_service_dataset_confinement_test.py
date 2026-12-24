@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
@@ -703,6 +704,121 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
         self.assertNotIn(agent_sid, AGENT_GRPC_PROXY_QUEUES)
 
+    async def test_eval_rejects_invalid_setup_in_batch_and_streaming_modes(self):
+        setup_dir = "google3/setup"
+        for orchestrator, streaming in (("oneshot", False), ("oneshot", True), ("dataagent", False)):
+            with self.subTest(orchestrator=orchestrator, streaming=streaming):
+                sid = self._sid(f"setup_{orchestrator}_{streaming}")
+                metadata = [("client-rpc-id", sid)]
+                await self.stub.Connect(
+                    eval_connect_pb2.EvalConnectRequest(streaming_eval=streaming),
+                    metadata=metadata,
+                )
+                await self._eval_config(
+                    sid,
+                    {
+                        "orchestrator": orchestrator,
+                        "dialect": "sqlite",
+                        "database_configs": ["db.yaml"],
+                        "model_config": "model.yaml",
+                        "prompt_generator": "NOOPGenerator",
+                        "setup_directory": setup_dir,
+                    },
+                    resources=[
+                        ("db.yaml", b"db_type: sqlite\ndialect: sqlite\ndatabase_path: test_dbs\nmax_executions_per_minute: 180\n"),
+                        ("model.yaml", b"generator: noop\n"),
+                        (f"{setup_dir}/test_db/sqlite/setup.sql", b"SELECT 1;"),
+                    ],
+                )
+                with patch.object(config_mod, "MAX_SETUP_FILE_BYTES", 8):
+                    call = self.stub.Eval(metadata=metadata, timeout=15)
+                    await call.write(eval_request_pb2.EvalInputRequest(
+                        id=1, database="test_db", dialects=["sqlite"], query_type="dql",
+                    ))
+                    await call.done_writing()
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await call
+                self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT, err.exception.details())
+                self.assertIn("8 bytes", err.exception.details())
+
+    async def test_interact_rejects_invalid_database_setup(self):
+        sid = self._sid("interact_setup")
+        metadata = [("client-rpc-id", sid)]
+        await self.stub.Connect(
+            eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+            metadata=metadata,
+        )
+        setup_dir = "google3/setup"
+        prompts = "google3/bird/prompts.jsonl"
+        await self._eval_config(
+            sid,
+            {
+                "orchestrator": "interact",
+                "dataset_config": prompts,
+                "dataset_directory": "google3/bird",
+                "dataset_format": "bird-interact-format",
+                "database_configs": ["db.yaml"],
+                "model_config": "model.yaml",
+                "prompt_generator": "NOOPGenerator",
+                "setup_directory": setup_dir,
+            },
+            resources=[
+                (prompts, _bird_interact_line("test_db").encode()),
+                # BIRD items use the postgres dialect. SQLite needs no external server.
+                ("db.yaml", b"db_type: sqlite\ndialect: postgres\ndatabase_path: test_dbs\nmax_executions_per_minute: 180\n"),
+                ("model.yaml", b"generator: grpc_proxy\n"),
+                (f"{setup_dir}/test_db/sqlite/post_setup.json", b"{}"),
+            ],
+        )
+        call = self.stub.Interact(metadata=metadata, timeout=15)
+        await call.done_writing()
+        with self.assertRaises(grpc.aio.AioRpcError) as err:
+            await call.read()
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT, err.exception.details())
+        self.assertEqual(err.exception.details(), "Expected a list in post_setup.json.")
+        self.assertNotIn(sid, PROXY_QUEUES)
+
+    def test_setup_upload_skips_non_setup_files_and_symlinks(self):
+        setup = Path(self.tmp) / "setup"
+        db = setup / "example_db"
+        scripts = db / "sqlite"
+        tables = db / "data"
+        scripts.mkdir(parents=True)
+        tables.mkdir()
+        (scripts / "setup.sql").write_bytes(b"SELECT 1;")
+        (scripts / "notes.txt").write_bytes(b"notes")
+        (tables / "table.csv").write_bytes(b"id\n1\n")
+        (tables / "notes.txt").write_bytes(b"notes")
+        (scripts / "pre_setup.sql").symlink_to(scripts / "setup.sql")
+        (db / "alternate").symlink_to(scripts, target_is_directory=True)
+        (setup / "alternate_db").symlink_to(db, target_is_directory=True)
+        root_link = Path(self.tmp) / "setup_link"
+        root_link.symlink_to(setup, target_is_directory=True)
+
+        for path in (str(root_link), f"{root_link}/"):
+            with self.subTest(path=path):
+                self.assertEqual(list(eval_client_mod.iter_local_setup_files(path)), [])
+        self.assertEqual(
+            dict(eval_client_mod.iter_local_setup_files(str(setup))),
+            {
+                "example_db/sqlite/setup.sql": str(scripts / "setup.sql"),
+                "example_db/data/table.csv": str(tables / "table.csv"),
+            },
+        )
+
+    def test_setup_upload_respects_remaining_byte_limit(self):
+        setup = Path(self.tmp) / "setup"
+        scripts = setup / "example_db" / "sqlite"
+        scripts.mkdir(parents=True)
+        (scripts / "setup.sql").write_bytes(b"SELECT 1;")
+        with self.assertRaisesRegex(ValueError, "Uploaded resources exceed 10 bytes"):
+            eval_client_mod._collect_config_resources(
+                {"setup_directory": str(setup)},
+                self.tmp,
+                initial_bytes=2,
+                max_upload_bytes=10,
+            )
+
     async def test_eval_client_uploads_relative_absolute_and_release_smoke_datasets(self):
         # 1. Release smoke config (relative path from repo root)
         smoke_cfg_path = os.path.join(
@@ -722,6 +838,7 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             }.issubset(addresses))
             smoke_run = yaml.safe_load(smoke_req.yaml_config)
             setup_prefix = smoke_run["setup_directory"]
+            self.assertEqual(setup_prefix, eval_client_mod._CLIENT_SETUP_DIR_PREFIX)
             self.assertIn(f"{setup_prefix}/db_blog/sqlite/setup.sql", addresses)
             self.assertIn(f"{setup_prefix}/db_blog/data/tbl_posts.csv", addresses)
             with patch.dict(

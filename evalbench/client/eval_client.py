@@ -71,6 +71,9 @@ def _read_bounded_bytes(path: str, remaining: int, limit: int) -> bytes:
 
 def iter_local_setup_files(setup_dir: str):
     """Yields relative addresses and local paths for database setup files."""
+    if not setup_dir:
+        return
+    setup_dir = os.fspath(pathlib.Path(setup_dir))
     if os.path.islink(setup_dir) or not os.path.isdir(setup_dir):
         return
     for database in sorted(os.listdir(setup_dir)):

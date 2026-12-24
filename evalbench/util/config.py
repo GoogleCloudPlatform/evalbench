@@ -205,10 +205,11 @@ def load_confined_db_setup(
     db_type: str, dialect: Optional[str] = None,
 ):
     """Reads database setup files without leaving the caller's session."""
-    for part in (db_name, db_type, dialect) if dialect else (db_name, db_type):
+    parts = (db_name, db_type) if dialect is None else (db_name, db_type, dialect)
+    for part in parts:
         if (
             not isinstance(part, str) or not part.strip()
-            or part in (".", "..") or "/" in part or "\\" in part
+            or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part
         ):
             raise SessionPathConfinementError("Invalid database setup directory name.")
     db_dir = os.path.join(setup_dir, db_name)

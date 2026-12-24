@@ -942,8 +942,8 @@ def _apply_eval_config(
         except ValueError as e:
             logging.warning("EvalConfig rejected resources: %s", e)
             raise _InvalidEvalConfigError(str(e)) from e
-        if safe_resource == setup_path:
-            logging.warning("EvalConfig rejected a file for setup_directory.")
+        if setup_path is not None and pathlib.PurePath(setup_path).is_relative_to(safe_resource):
+            logging.warning("EvalConfig rejected a resource that conflicts with setup_directory.")
             raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
         if not (
             resource.address.lower().endswith((".yaml", ".yml"))
@@ -1007,8 +1007,6 @@ def _apply_eval_config(
     except ValueError as e:
         logging.warning("EvalConfig rejected resources: %s", e)
         raise _InvalidEvalConfigError(str(e)) from e
-    if prepared_session["setup_config"]:
-        prepared_session["setup_config"]["session_dir"] = session_dir
     session = SESSIONMANAGER.get_session(session_id)
     session.pop("model_config", None)
     session.update(prepared_session)
@@ -1842,6 +1840,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         )
                         read_task.cancel()
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        context.set_details(str(e))
+                        return
+                    except SessionConfinementContextError as e:
+                        logging.error("Interact missing confined session context: %s", e)
+                        read_task.cancel()
+                        context.set_code(grpc.StatusCode.INTERNAL)
                         context.set_details(str(e))
                         return
                     except secretauth.SecretNotPermittedError as e:

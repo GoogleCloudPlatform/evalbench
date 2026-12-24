@@ -904,10 +904,11 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
         from evalproto import eval_config_pb2
         from util import get_SessionManager
 
-        for suffix, path in (
-            ("outside", self._outside_tmp.name),
-            ("relative", "setup"),
-            ("file", "uploaded.txt"),
+        for suffix, path, address in (
+            ("outside", self._outside_tmp.name, "uploaded.txt"),
+            ("relative", "setup", "uploaded.txt"),
+            ("file", "uploaded.txt", "uploaded.txt"),
+            ("parent-file", "google3/setup/child", "google3/setup"),
         ):
             sid = f"setup-directory-{suffix}-0001"
             self.addCleanup(get_SessionManager().delete_session, sid)
@@ -915,7 +916,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                 request = eval_config_pb2.EvalConfigRequest(
                     yaml_config=yaml.safe_dump({"setup_directory": path}).encode(),
                     resources=[eval_config_pb2.Google3Resources(
-                        address="uploaded.txt", content=b"unused",
+                        address=address, content=b"unused",
                     )],
                 )
                 with self.assertRaises(grpc.aio.AioRpcError) as err:
@@ -924,7 +925,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
                 self.assertFalse(os.path.exists(os.path.join(
-                    self._session_root, sid, "uploaded.txt"
+                    self._session_root, sid, address
                 )))
 
     async def test_rejected_yaml_preserves_existing_configuration(self):

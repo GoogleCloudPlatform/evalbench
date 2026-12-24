@@ -27,7 +27,11 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
-from util.safepath import ConfinedFileTooLargeError, SessionPathConfinementError
+from util.safepath import (
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+)
 from util.secretauth import SecretNotPermittedError
 
 
@@ -188,6 +192,7 @@ class InteractOrchestrator(Orchestrator):
                     SecretNotPermittedError,
                     SessionPathConfinementError,
                     ConfinedFileTooLargeError,
+                    SessionConfinementContextError,
                 ):
                     raise
                 except Exception as e:
