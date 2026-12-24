@@ -40,6 +40,7 @@ from util import callerauth
 from util import class_loader
 from util import netguard
 from util import secretauth
+from util.dataform_workspace import enforce_dynamic_dataform_repositories
 from util import get_SessionManager
 from util.scriptrunner import (
     run_script,
@@ -842,6 +843,47 @@ def _is_session_scoped_path(path: str) -> bool:
     return False
 
 
+def _reject_static_dataform_overrides(config: object) -> None:
+    """Rejects client-supplied Dataform repository/job_id overrides on eval_server."""
+    if not isinstance(config, dict):
+        return
+    if config.get("dataform_repository"):
+        raise ValueError(
+            "A run config sent to the eval server cannot set "
+            "`dataform_repository`. Dynamic per-job repositories are enforced."
+        )
+    scorers = config.get("scorers")
+    if not isinstance(scorers, dict):
+        return
+    for scorer_name, scorer_cfg in scorers.items():
+        if not isinstance(scorer_cfg, dict):
+            continue
+        is_df_cloud = (
+            scorer_name in ("dataform_cloud_compile", "dataform_cloud_run")
+            or scorer_cfg.get("type")
+            in ("dataform_cloud_compile", "dataform_cloud_run")
+            or "dataform_cloud_compile" in scorer_cfg
+            or "dataform_cloud_run" in scorer_cfg
+        )
+        if not is_df_cloud:
+            continue
+        for cfg in (
+            scorer_cfg,
+            scorer_cfg.get("dataform_cloud_compile"),
+            scorer_cfg.get("dataform_cloud_run"),
+        ):
+            if isinstance(cfg, dict) and (
+                cfg.get("repository_id")
+                or cfg.get("dataform_repository")
+                or cfg.get("job_id")
+            ):
+                raise ValueError(
+                    f"A run config sent to the eval server cannot set "
+                    f"`repository_id`, `dataform_repository`, or `job_id` on "
+                    f"scorer {scorer_name!r}."
+                )
+
+
 def _apply_eval_config(
     request,
     session_id: str,
@@ -868,6 +910,7 @@ def _apply_eval_config(
         # A run config that is sent here may only set run settings.
         reject_server_owned_settings(experiment_config)
         get_script_timeout(experiment_config)
+        _reject_static_dataform_overrides(experiment_config)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
@@ -1113,6 +1156,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         ):
             secretauth.SecretPolicy.from_env()
             secretauth.restrict_secret_access()
+        enforce_dynamic_dataform_repositories()
         # Client-supplied configs must not target local HTTP ports on the
         # server unless the operator explicitly opted in at startup.
         gcp_data_engineering_agent.configure_server_local_model_env(

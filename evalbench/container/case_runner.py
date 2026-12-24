@@ -48,6 +48,7 @@ from util import class_loader  # noqa: E402
 from util import netguard  # noqa: E402
 from util import secretauth  # noqa: E402
 from util.config import disable_yaml_env_expansion  # noqa: E402
+from util.dataform_workspace import enforce_dynamic_dataform_repositories  # noqa: E402
 from util.safepath import contained_path  # noqa: E402
 
 
@@ -361,6 +362,7 @@ def main(argv: list[str]) -> int:
     class_loader.restrict_custom_classes()
     netguard.restrict_mcp_tools()
     secretauth.restrict_secret_access()
+    enforce_dynamic_dataform_repositories()
 
     case_id = os.environ.get("EVALBENCH_CASE_ID", "unknown")
     try:
