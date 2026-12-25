@@ -100,6 +100,17 @@ def _make_env_safe_loader():
     return _EnvSafeLoader
 
 
+class InvalidContainerModelError(ValueError):
+    """Model settings that cannot be sent to a case container."""
+
+
+def load_yaml_text(text: str, *, expand_env: bool):
+    """Parses a packaged config without changing the original YAML text."""
+    if expand_env and is_yaml_env_expansion_enabled() and text:
+        return parse_config(data=text, loader=_make_env_safe_loader())
+    return yaml.safe_load(text)
+
+
 def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
     """Loads YAML from the bound session directory or from the local CLI."""
     session_dir = confined_session_dir_var.get()
