@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import grpc
 import yaml
@@ -35,6 +35,7 @@ from generators.models.grpc_proxy import PROXY_QUEUES  # noqa: E402
 from util import config as config_mod  # noqa: E402
 from util import get_SessionManager  # noqa: E402
 from util import sessionmgr  # noqa: E402
+from util.safepath import SessionConfinementContextError  # noqa: E402
 
 
 def _has_error_or_traceback(records) -> bool:
@@ -703,6 +704,52 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
         self.assertNotIn(agent_sid, AGENT_GRPC_PROXY_QUEUES)
+
+    async def test_streaming_rpcs_return_internal_if_session_context_is_missing(self):
+        cases = (
+            ("Interact", "grpc_proxy", PROXY_QUEUES),
+            ("AgentInteract", "agent_grpc_proxy", AGENT_GRPC_PROXY_QUEUES),
+        )
+        message = "A session directory is required to load YAML in server mode."
+        for rpc_name, generator, queues in cases:
+            for phase in ("constructor", "worker"):
+                with self.subTest(rpc=rpc_name, phase=phase):
+                    sid = self._sid(f"{rpc_name}_{phase}_no_context")
+                    metadata = [("client-rpc-id", sid)]
+                    await self.stub.Connect(
+                        eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+                        metadata=metadata,
+                    )
+                    await self._eval_config(
+                        sid,
+                        {"model_config": "model.yaml"},
+                        resources=[("model.yaml", f"generator: {generator}\n".encode())],
+                    )
+                    error = SessionConfinementContextError(message)
+                    orchestrator = Mock()
+                    orchestrator.evaluate.side_effect = error
+                    with (
+                        patch.object(
+                            eval_service,
+                            "get_orchestrator",
+                            return_value=orchestrator,
+                            side_effect=error if phase == "constructor" else None,
+                        ),
+                        self.assertLogs("absl", level="ERROR") as logs,
+                        self.assertRaises(grpc.aio.AioRpcError) as err,
+                    ):
+                        call = getattr(self.stub, rpc_name)(metadata=metadata, timeout=10)
+                        await call.done_writing()
+                        async for _ in call:
+                            self.fail("The RPC must not yield results without session context.")
+                    self.assertEqual(err.exception.code(), grpc.StatusCode.INTERNAL)
+                    self.assertEqual(err.exception.details(), message)
+                    self.assertTrue(any(
+                        f"{rpc_name} missing confined session context" in line
+                        for line in logs.output
+                    ))
+                    self.assertTrue(all(record.exc_info is None for record in logs.records))
+                    self.assertNotIn(sid, queues)
 
     async def test_eval_client_uploads_shared_model_yaml_once(self):
         model_path = os.path.join(self.outside, "model.yaml")

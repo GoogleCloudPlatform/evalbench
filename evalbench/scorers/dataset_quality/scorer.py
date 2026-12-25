@@ -40,6 +40,7 @@ from scorers.dataset_quality.synthesis import synthesize
 from scorers.dataset_quality.trajectory_coverage import TrajectoryCoverageScorer
 from scorers.dataset_quality.vague_examples import VagueExamplesScorer
 from util.config import load_yaml_config
+from util.safepath import CONFINEMENT_ERRORS
 
 
 # Bounded retry for the live tool-discovery fetch, to ride out a transient
@@ -280,6 +281,8 @@ class DatasetQualityScorer(Comparator):
                 scorer = futures[future]
                 try:
                     contributions[scorer] = future.result()
+                except CONFINEMENT_ERRORS:
+                    raise
                 except Exception:
                     # One broken scorer drops out of the weighted score rather
                     # than discarding every other scorer's completed work.

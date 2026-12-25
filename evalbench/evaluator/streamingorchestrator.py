@@ -18,11 +18,7 @@ from evaluator.db_manager import build_db_queue
 from evaluator.evaluator import Evaluator
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
-from util.safepath import (
-    ConfinedFileTooLargeError,
-    SessionConfinementContextError,
-    SessionPathConfinementError,
-)
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -134,9 +130,7 @@ class StreamingOrchestrator(Orchestrator):
             McpToolsNotPermittedError,
             McpToolsInvalidConfigError,
             SecretNotPermittedError,
-            ConfinedFileTooLargeError,
-            SessionConfinementContextError,
-            SessionPathConfinementError,
+            *CONFINEMENT_ERRORS,
         ):
             raise
         except Exception as e:

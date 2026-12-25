@@ -1,0 +1,41 @@
+generator: codex_cli
+codex_cli_version: "@openai/codex@0.174.0"
+model: "gpt-5.5"
+sandbox_mode: read-only
+approval_mode: never
+# Replace this reference with your own numeric secret version, never a key.
+openai_api_key_secret: "projects/your-project-id/secrets/OPENAI_API_KEY/versions/1"
+
+# Codex starts in its sandbox. Use the paths in the EvalBench worker image.
+setup:
+  config:
+    # A cold Python server can take longer than Codex's one-second grace.
+    # Wait for the server's startup timeout before building the tool catalog.
+    mcp_optional_startup_grace_ms: 0
+  mcp_servers:
+    cloud-sql:
+      command: /evalbench/.venv/bin/python
+      args:
+        - /evalbench/evalbench/util/fake_mcp_server.py
+        - --server-name
+        - cloud-sql
+        - --config
+        - /evalbench/datasets/model_configs/codex_cli_sandbox_model.yaml
+
+# The fake server reads these responses from the copy in the image.
+fake_mcp_tools:
+  cloud-sql:
+    - name: list_instances
+      description: Lists the Cloud SQL instances in a sample project.
+      annotations:
+        readOnlyHint: true
+      parameters:
+        type: object
+        properties:
+          project_id:
+            type: string
+        required: [project_id]
+      response:
+        instances:
+          - name: sample-postgres
+            state: RUNNABLE

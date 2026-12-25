@@ -28,6 +28,7 @@ import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import (
     MAX_YAML_RESOURCE_BYTES as _MAX_YAML_RESOURCE_BYTES,
+    InvalidContainerModelError,
     iter_yaml_config_fields,
     allow_yaml_env_var,
     update_google3_relative_paths,
@@ -41,6 +42,7 @@ from util import callerauth
 from util import class_loader
 from util import netguard
 from util import secretauth
+from util.dataform_workspace import enforce_dynamic_dataform_repositories
 from util import get_SessionManager
 from util.scriptrunner import (
     run_script,
@@ -773,6 +775,16 @@ _SESSION_PATH_CONFINEMENT_MESSAGE = (
 )
 
 
+def _set_missing_session_context(
+    context: grpc.ServicerContext,
+    rpc_name: str,
+    error: SessionConfinementContextError,
+) -> None:
+    logging.error("%s missing confined session context: %s", rpc_name, error)
+    context.set_code(grpc.StatusCode.INTERNAL)
+    context.set_details(str(error))
+
+
 def _has_invalid_fs_chars(path: str) -> bool:
     """Returns True if `path` contains NUL bytes or lone surrogates."""
     if "\x00" in path:
@@ -828,6 +840,47 @@ def _parse_client_yaml(content: bytes | str):
         raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
 
 
+def _reject_static_dataform_overrides(config: object) -> None:
+    """Rejects client-supplied Dataform repository/job_id overrides on eval_server."""
+    if not isinstance(config, dict):
+        return
+    if config.get("dataform_repository"):
+        raise ValueError(
+            "A run config sent to the eval server cannot set "
+            "`dataform_repository`. Dynamic per-job repositories are enforced."
+        )
+    scorers = config.get("scorers")
+    if not isinstance(scorers, dict):
+        return
+    for scorer_name, scorer_cfg in scorers.items():
+        if not isinstance(scorer_cfg, dict):
+            continue
+        is_df_cloud = (
+            scorer_name in ("dataform_cloud_compile", "dataform_cloud_run")
+            or scorer_cfg.get("type")
+            in ("dataform_cloud_compile", "dataform_cloud_run")
+            or "dataform_cloud_compile" in scorer_cfg
+            or "dataform_cloud_run" in scorer_cfg
+        )
+        if not is_df_cloud:
+            continue
+        for cfg in (
+            scorer_cfg,
+            scorer_cfg.get("dataform_cloud_compile"),
+            scorer_cfg.get("dataform_cloud_run"),
+        ):
+            if isinstance(cfg, dict) and (
+                cfg.get("repository_id")
+                or cfg.get("dataform_repository")
+                or cfg.get("job_id")
+            ):
+                raise ValueError(
+                    f"A run config sent to the eval server cannot set "
+                    f"`repository_id`, `dataform_repository`, or `job_id` on "
+                    f"scorer {scorer_name!r}."
+                )
+
+
 def _apply_eval_config(
     request,
     session_id: str,
@@ -850,6 +903,7 @@ def _apply_eval_config(
         # A run config that is sent here may only set run settings.
         reject_server_owned_settings(experiment_config)
         get_script_timeout(experiment_config)
+        _reject_static_dataform_overrides(experiment_config)
     except ValueError as e:
         logging.warning(f"EvalConfig rejected the run config: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
@@ -983,6 +1037,10 @@ def _apply_eval_config(
                 raise _InvalidEvalConfigError(
                     f"YAML resource exceeds {max_bytes} bytes."
                 ) from e
+            except FileNotFoundError as e:
+                message = "Referenced YAML file was not found in the session directory."
+                logging.warning("EvalConfig: %s", message)
+                raise _InvalidEvalConfigError(message) from e
             except (SessionPathConfinementError, OSError) as e:
                 logging.warning("EvalConfig could not read a YAML config file.")
                 raise _InvalidEvalConfigError(
@@ -1034,6 +1092,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         ):
             secretauth.SecretPolicy.from_env()
             secretauth.restrict_secret_access()
+        enforce_dynamic_dataform_repositories()
         # Client-supplied configs must not target local HTTP ports on the
         # server unless the operator explicitly opted in at startup.
         gcp_data_engineering_agent.configure_server_local_model_env(
@@ -1507,13 +1566,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except (
+            InvalidContainerModelError,
             gcp_data_engineering_agent.InvalidDeaConfigError,
             gcp_data_engineering_agent.InvalidDeaConfigTypeError,
         ) as e:
             if set_up_ran:
                 await _run_tear_down_script_off_loop(
                     config, session_dir, script_timeout, executor=executor)
-            logging.warning(f"Eval rejected invalid DEA config: {e}")
+            logging.warning(f"Eval rejected invalid generator config: {e}")
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
@@ -1549,9 +1609,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             if set_up_ran:
                 await _run_tear_down_script_off_loop(
                     config, session_dir, script_timeout, executor=executor)
-            logging.error("Eval missing confined session context: %s", e)
-            context.set_code(grpc.StatusCode.INTERNAL)
-            context.set_details(str(e))
+            _set_missing_session_context(context, "Eval", e)
             return eval_response_pb2.EvalResponse(session_id=session_id)
         except SlotWaitTimedOut as e:
             if set_up_ran:
@@ -1757,6 +1815,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except SessionConfinementContextError as e:
+            _set_missing_session_context(context, "Interact", e)
+            return
         except secretauth.SecretNotPermittedError as e:
             logging.warning("Interact rejected a secret request: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -1843,10 +1904,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         context.set_details(str(e))
                         return
                     except SessionConfinementContextError as e:
-                        logging.error("Interact missing confined session context: %s", e)
                         read_task.cancel()
-                        context.set_code(grpc.StatusCode.INTERNAL)
-                        context.set_details(str(e))
+                        try:
+                            await read_task
+                        except asyncio.CancelledError:
+                            logging.debug("Read task cancelled as expected.")
+                        _set_missing_session_context(context, "Interact", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(
@@ -2106,6 +2169,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except SessionConfinementContextError as e:
+            _set_missing_session_context(context, "AgentInteract", e)
+            return
         except secretauth.SecretNotPermittedError as e:
             logging.warning("AgentInteract rejected a secret request: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -2217,6 +2283,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         )
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
+                        return
+                    except SessionConfinementContextError as e:
+                        _set_missing_session_context(context, "AgentInteract", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(

@@ -455,6 +455,46 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
             [rec.getMessage() for rec in records],
         )
 
+    async def test_rejects_invalid_yaml_field_shapes(self):
+        from evalproto import eval_config_pb2
+        from util import get_SessionManager
+
+        cases = (
+            ("database_configs", "db.yaml", "must be a list of paths"),
+            ("model_config", 12, "must contain non-empty file paths"),
+        )
+        for index, (key, invalid_value, message) in enumerate(cases):
+            with self.subTest(field=key):
+                sid = f"invalid-yaml-shape-{index:02}"
+                self.addCleanup(get_SessionManager().delete_session, sid)
+                request = eval_config_pb2.EvalConfigRequest(
+                    yaml_config=yaml.safe_dump({key: invalid_value}).encode("utf-8")
+                )
+                with self.assertRaises(grpc.aio.AioRpcError) as err:
+                    await self.stub.EvalConfig(
+                        request, metadata=[("client-rpc-id", sid)]
+                    )
+                self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertIn(f"{key} {message}", err.exception.details())
+
+    async def test_reports_missing_yaml_file_inside_session(self):
+        from evalproto import eval_config_pb2
+        from util import get_SessionManager
+
+        sid = "missing-yaml-file-01"
+        self.addCleanup(get_SessionManager().delete_session, sid)
+        os.mkdir(os.path.join(self._session_root, sid))
+        request = eval_config_pb2.EvalConfigRequest(
+            yaml_config=b"model_config: google3/missing.yaml\n"
+        )
+        with self.assertRaises(grpc.aio.AioRpcError) as err:
+            await self.stub.EvalConfig(request, metadata=[("client-rpc-id", sid)])
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(
+            err.exception.details(),
+            "Referenced YAML file was not found in the session directory.",
+        )
+
     async def test_rejects_session_escapes_and_nul_bytes(self):
         import eval_service
         from evalproto import eval_config_pb2

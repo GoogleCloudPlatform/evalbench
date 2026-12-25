@@ -40,6 +40,7 @@ from scorers.dataset_quality.scorer import DatasetQualityScorer
 from scorers.remote_scorer import RemoteScorerProxy
 from util.callerauth import HOST_EXECUTED_SCORERS
 from util.context import rpc_id_var
+from util.safepath import CONFINEMENT_ERRORS
 
 
 DEFAULT_SCORERS: dict[str, type[comparator.Comparator]] = {
@@ -111,6 +112,20 @@ def _build_instances(
     if scorer_cls == DatasetQualityScorer and not config.get("product_name"):
         config["product_name"] = experiment_config.get("product_name")
 
+    if issubclass(scorer_cls, dataformcloudscorer.DataformCloudBaseScorer):
+        if eval_output_item:
+            job_id = eval_output_item.get("job_id")
+            if job_id:
+                config["job_id"] = job_id
+        if (
+            not config.get("repository_id")
+            and not config.get("dataform_repository")
+            and experiment_config.get("dataform_repository")
+        ):
+            config["dataform_repository"] = experiment_config[
+                "dataform_repository"
+            ]
+
     if scorer_cls == binaryrubricscorer.BinaryRubricScorer:
         import json
         context_str = (
@@ -130,6 +145,8 @@ def _build_instances(
                     )
                     for i, c in enumerate(rubric)
                 ]
+        except CONFINEMENT_ERRORS:
+            raise
         except Exception:
             pass
         return [binaryrubricscorer.BinaryRubricScorer(config, global_models)]
@@ -320,6 +337,8 @@ def compare(
                 scorer_name, config, experiment_config,
                 eval_output_item, global_models,
             )
+        except CONFINEMENT_ERRORS:
+            raise
         except Exception as exc:
             logging.exception("Could not construct scorer %s", scorer_name)
             public_name = construction_error_metric_name(scorer_name, config)
@@ -358,7 +377,7 @@ def compare(
                         else:
                             score, logs = result
                             rows = [(comp.name, score, logs, None)]
-                except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                     raise
                 except Exception as exc:
                     # Preserve the existing comparison-error convention.
@@ -383,7 +402,7 @@ def compare(
                         "job_id": eval_output_item["job_id"],
                     })
                     staged.append(record)
-            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                 raise
             except Exception as exc:
                 logging.exception("Scorer %s could not serialize result", comp.name)

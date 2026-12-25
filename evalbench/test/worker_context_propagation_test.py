@@ -1,7 +1,8 @@
-"""Tests that worker thread pools inherit rpc_id_var via copy_context()."""
+"""Tests that worker thread pools inherit the RPC and session context."""
 
 import contextvars
 import datetime
+import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
@@ -11,8 +12,10 @@ from evaluator.dataagentevaluator import DataAgentEvaluator
 from evaluator.dataagentorchestrator import DataAgentOrchestrator
 from evaluator import oneshotorchestrator
 from evaluator.interactorchestrator import InteractOrchestrator
+from evaluator.mcp_readability.orchestrator import McpReadabilityOrchestrator
 from evaluator.oneshotorchestrator import OneShotOrchestrator
-from util.context import rpc_id_var
+from scorers.dataset_quality.scorer import DatasetQualityScorer
+from util.context import confined_session_dir_var, rpc_id_var
 from util.safepath import (
     ConfinedFileTooLargeError,
     SessionConfinementContextError,
@@ -80,6 +83,52 @@ class WorkerContextPropagationTest(unittest.TestCase):
                 worker_tid, worker_session_id = observed[0]
                 self.assertNotEqual(worker_tid, caller_tid)
                 self.assertEqual(worker_session_id, _SESSION_ID)
+
+    def test_mcp_readability_workers_inherit_confined_session(self):
+        with tempfile.TemporaryDirectory() as session_dir:
+            token = confined_session_dir_var.set(session_dir)
+            try:
+                orchestrator = object.__new__(McpReadabilityOrchestrator)
+                orchestrator.endpoint_runners = 2
+                orchestrator.report_progress = False
+                endpoints = [{"product_name": name} for name in ("one", "two")]
+                with (
+                    patch.object(orchestrator, "_filtered_endpoints", return_value=endpoints),
+                    patch.object(
+                        orchestrator,
+                        "_check_endpoint",
+                        side_effect=lambda _: (
+                            (threading.get_ident(), confined_session_dir_var.get()), []
+                        ),
+                    ),
+                ):
+                    orchestrator.evaluate()
+            finally:
+                confined_session_dir_var.reset(token)
+
+        self.assertEqual(len(orchestrator.rows), len(endpoints))
+        for worker_tid, worker_session_dir in orchestrator.rows:
+            self.assertNotEqual(worker_tid, threading.get_ident())
+            self.assertEqual(worker_session_dir, session_dir)
+
+    def test_dataset_quality_workers_inherit_confined_session(self):
+        with tempfile.TemporaryDirectory() as session_dir:
+            token = confined_session_dir_var.set(session_dir)
+            try:
+                quality = object.__new__(DatasetQualityScorer)
+                quality.scorers = [Mock(), Mock()]
+                for scorer in quality.scorers:
+                    scorer.run.side_effect = lambda _: (
+                        threading.get_ident(), confined_session_dir_var.get()
+                    )
+                contributions = quality._run_scorers(object())
+            finally:
+                confined_session_dir_var.reset(token)
+
+        self.assertEqual(set(contributions), set(quality.scorers))
+        for worker_tid, worker_session_dir in contributions.values():
+            self.assertNotEqual(worker_tid, threading.get_ident())
+            self.assertEqual(worker_session_dir, session_dir)
 
     def test_oneshot_propagates_yaml_errors_and_stops_progress_reporter(self):
         item = Mock(id=1, dialects=["sqlite"], database="db1", query_type="dql")

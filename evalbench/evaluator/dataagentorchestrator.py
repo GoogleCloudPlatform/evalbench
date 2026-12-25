@@ -27,11 +27,7 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
-from util.safepath import (
-    ConfinedFileTooLargeError,
-    SessionConfinementContextError,
-    SessionPathConfinementError,
-)
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -185,9 +181,7 @@ class DataAgentOrchestrator(Orchestrator):
                 except (
                     CustomClassNotPermittedError,
                     SecretNotPermittedError,
-                    SessionPathConfinementError,
-                    ConfinedFileTooLargeError,
-                    SessionConfinementContextError,
+                    *CONFINEMENT_ERRORS,
                 ):
                     raise
                 except Exception as e:
@@ -220,6 +214,7 @@ class DataAgentOrchestrator(Orchestrator):
                 except (
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                     SecretNotPermittedError,
                 ):
                     raise

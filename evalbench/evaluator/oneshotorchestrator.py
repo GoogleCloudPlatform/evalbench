@@ -27,11 +27,7 @@ from generators.models.mcp_tools import (
 )
 import generators.prompts as prompts
 from util.class_loader import CustomClassNotPermittedError
-from util.safepath import (
-    ConfinedFileTooLargeError,
-    SessionConfinementContextError,
-    SessionPathConfinementError,
-)
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -146,9 +142,7 @@ class OneShotOrchestrator(Orchestrator):
                             McpToolsNotPermittedError,
                             McpToolsInvalidConfigError,
                             SecretNotPermittedError,
-                            SessionPathConfinementError,
-                            ConfinedFileTooLargeError,
-                            SessionConfinementContextError,
+                            *CONFINEMENT_ERRORS,
                         ):
                             raise
                         except Exception as e:
@@ -228,9 +222,7 @@ class OneShotOrchestrator(Orchestrator):
                 except (
                     CustomClassNotPermittedError,
                     SecretNotPermittedError,
-                    SessionPathConfinementError,
-                    ConfinedFileTooLargeError,
-                    SessionConfinementContextError,
+                    *CONFINEMENT_ERRORS,
                 ):
                     raise
                 except Exception as e:
@@ -268,6 +260,7 @@ class OneShotOrchestrator(Orchestrator):
                     CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                     SecretNotPermittedError,
                 ):
                     raise
