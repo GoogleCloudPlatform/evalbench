@@ -513,6 +513,16 @@ steps:
         SERVICE=evalbench
         JOBS=(precompute-job recompute-job)
         RUN=(--project=evalbench-dev --region=us-central1 --quiet)
+        # Trim surrounding whitespace so a blank policy omits the flag.
+        shopt -s extglob
+        BINAUTHZ_POLICY="$${BINAUTHZ_POLICY##+([[:space:]])}"
+        BINAUTHZ_POLICY="$${BINAUTHZ_POLICY%%+([[:space:]])}"
+        # Keep --binary-authorization out of RUN because describe and
+        # update-traffic do not accept it.
+        BINAUTHZ=()
+        if [[ -n "$$BINAUTHZ_POLICY" ]]; then
+          BINAUTHZ=("--binary-authorization=$$BINAUTHZ_POLICY")
+        fi
         CR_REPO=us-central1-docker.pkg.dev/evalbench-dev/cr-images/eval_server
         DIGEST=$$(cat /release/image_digest.txt)
 
@@ -521,7 +531,7 @@ steps:
         echo "current revision = $$OLD_REVISION"
 
         echo "===== deploy a revision with no traffic ====="
-        if ! gcloud run deploy "$$SERVICE" "$${RUN[@]}" \
+        if ! gcloud run deploy "$$SERVICE" "$${RUN[@]}" "$${BINAUTHZ[@]}" \
           --image="$$CR_REPO@$$DIGEST" --no-traffic; then
           release_fail $$STAGE "The new revision did not become ready. Traffic stays on $$OLD_REVISION."
         fi
@@ -542,7 +552,7 @@ steps:
 
         FAILED_JOBS=""
         for JOB in "$${JOBS[@]}"; do
-          gcloud run jobs update "$$JOB" "$${RUN[@]}" \
+          gcloud run jobs update "$$JOB" "$${RUN[@]}" "$${BINAUTHZ[@]}" \
             --image="$$CR_REPO@$$DIGEST" || FAILED_JOBS="$$FAILED_JOBS $$JOB"
         done
         if [[ -n "$$FAILED_JOBS" ]]; then
@@ -554,6 +564,8 @@ steps:
           release_fail $$STAGE "The UI and jobs serve the release, but cr-images :latest did not move."
         fi
         echo "===== Cloud Run: $$NEW_REVISION serves $$CR_REPO@$$DIGEST ====="
+    env:
+      - 'BINAUTHZ_POLICY=${_BINAUTHZ_POLICY}'
 
   - id: notify-success
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
@@ -573,6 +585,10 @@ substitutions:
   # The project of the eval_server images and the GKE cluster. The trigger
   # sets the value.
   _DEPLOY_PROJECT: ''
+  # Optional Binary Authorization policy for Cloud Run deploys and job updates.
+  # Leave empty to omit --binary-authorization; set in the trigger substitutions
+  # so this public file has no policy resource names.
+  _BINAUTHZ_POLICY: ''
   _EVAL_REGION: 'global'
   # The Build trigger took 15 to 26 min in 59 runs.
   _IMAGE_WAIT_SECONDS: '1800'
