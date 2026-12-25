@@ -775,6 +775,16 @@ _SESSION_PATH_CONFINEMENT_MESSAGE = (
 )
 
 
+def _set_missing_session_context(
+    context: grpc.ServicerContext,
+    rpc_name: str,
+    error: SessionConfinementContextError,
+) -> None:
+    logging.error("%s missing confined session context: %s", rpc_name, error)
+    context.set_code(grpc.StatusCode.INTERNAL)
+    context.set_details(str(error))
+
+
 def _has_invalid_fs_chars(path: str) -> bool:
     """Returns True if `path` contains NUL bytes or lone surrogates."""
     if "\x00" in path:
@@ -995,6 +1005,10 @@ def _apply_eval_config(
                 raise _InvalidEvalConfigError(
                     f"YAML resource exceeds {max_bytes} bytes."
                 ) from e
+            except FileNotFoundError as e:
+                message = "Referenced YAML file was not found in the session directory."
+                logging.warning("EvalConfig: %s", message)
+                raise _InvalidEvalConfigError(message) from e
             except (SessionPathConfinementError, OSError) as e:
                 logging.warning("EvalConfig could not read a YAML config file.")
                 raise _InvalidEvalConfigError(
@@ -1563,9 +1577,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             if set_up_ran:
                 await _run_tear_down_script_off_loop(
                     config, session_dir, script_timeout, executor=executor)
-            logging.error("Eval missing confined session context: %s", e)
-            context.set_code(grpc.StatusCode.INTERNAL)
-            context.set_details(str(e))
+            _set_missing_session_context(context, "Eval", e)
             return eval_response_pb2.EvalResponse(session_id=session_id)
         except SlotWaitTimedOut as e:
             if set_up_ran:
@@ -1771,6 +1783,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except SessionConfinementContextError as e:
+            _set_missing_session_context(context, "Interact", e)
+            return
         except secretauth.SecretNotPermittedError as e:
             logging.warning("Interact rejected a secret request: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -1855,6 +1870,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         read_task.cancel()
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
+                        return
+                    except SessionConfinementContextError as e:
+                        read_task.cancel()
+                        try:
+                            await read_task
+                        except asyncio.CancelledError:
+                            logging.debug("Read task cancelled as expected.")
+                        _set_missing_session_context(context, "Interact", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(
@@ -2114,6 +2137,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except SessionConfinementContextError as e:
+            _set_missing_session_context(context, "AgentInteract", e)
+            return
         except secretauth.SecretNotPermittedError as e:
             logging.warning("AgentInteract rejected a secret request: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -2225,6 +2251,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         )
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
+                        return
+                    except SessionConfinementContextError as e:
+                        _set_missing_session_context(context, "AgentInteract", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(
