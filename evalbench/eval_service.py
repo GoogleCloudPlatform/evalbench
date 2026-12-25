@@ -1828,6 +1828,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = get_eval_executor()
 
         queue_entry = (in_queue, out_queue)
+        read_task = None
         try:
             PROXY_QUEUES[session_id] = queue_entry
 
@@ -1871,11 +1872,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         logging.warning(
                             "Interact rejected MCP tools source: %s", e
                         )
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
@@ -1883,11 +1879,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         logging.warning(
                             "Interact rejected invalid MCP tools config: %s", e
                         )
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
                         return
@@ -1899,27 +1890,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             "Interact rejected confined path or resource: %s",
                             e,
                         )
-                        read_task.cancel()
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
                         return
                     except SessionConfinementContextError as e:
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         _set_missing_session_context(context, "Interact", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(
                             "Interact rejected a secret request: %s", e
                         )
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
@@ -1955,6 +1935,8 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 await read_task
             except asyncio.CancelledError:
                 logging.debug("Read task cancelled as expected.")
+
+            read_task = None
 
             # Process final scoring and reporting
             job_id, run_time, results_tf, scores_tf = orchestrator.process()
@@ -2007,10 +1989,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             yield final_request
 
         finally:
-            # Clean up the global registry to prevent memory leaks.
-            if PROXY_QUEUES.get(session_id) is queue_entry:
-                PROXY_QUEUES.pop(session_id, None)
-                logging.info(f"Cleaned up proxy queues for session {session_id}")
+            try:
+                if read_task is not None:
+                    read_task.cancel()
+                    # A reader failure must not replace the stream's RPC status.
+                    await asyncio.gather(read_task, return_exceptions=True)
+            finally:
+                if PROXY_QUEUES.get(session_id) is queue_entry:
+                    PROXY_QUEUES.pop(session_id, None)
+                    logging.info(f"Cleaned up proxy queues for session {session_id}")
 
     async def AgentInteract(
         self,

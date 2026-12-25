@@ -278,7 +278,7 @@ def load_confined_db_setup(
             filenames = []
         else:
             try:
-                filenames = os.listdir(dir_fd)
+                filenames = sorted(os.listdir(dir_fd))
             finally:
                 os.close(dir_fd)
         tables = {}

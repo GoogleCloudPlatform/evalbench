@@ -1,5 +1,6 @@
 """Unit and gRPC integration tests for dataset_config session confinement."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,11 @@ from generators.models.grpc_proxy import PROXY_QUEUES  # noqa: E402
 from util import config as config_mod  # noqa: E402
 from util import get_SessionManager  # noqa: E402
 from util import sessionmgr  # noqa: E402
-from util.safepath import SessionConfinementContextError  # noqa: E402
+from util.safepath import (  # noqa: E402
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+)
 
 
 def _has_error_or_traceback(records) -> bool:
@@ -855,6 +860,65 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT, err.exception.details())
         self.assertEqual(err.exception.details(), "Expected a list in post_setup.json.")
         self.assertNotIn(sid, PROXY_QUEUES)
+
+    async def test_interact_awaits_the_reader_on_confinement_errors(self):
+        for error_type, status in (
+            (SessionPathConfinementError, grpc.StatusCode.INVALID_ARGUMENT),
+            (ConfinedFileTooLargeError, grpc.StatusCode.INVALID_ARGUMENT),
+            (SessionConfinementContextError, grpc.StatusCode.INTERNAL),
+        ):
+            with self.subTest(error=error_type.__name__):
+                sid = self._sid(f"reader_{error_type.__name__}")
+                metadata = [("client-rpc-id", sid)]
+                await self.stub.Connect(
+                    eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+                    metadata=metadata,
+                )
+                await self._eval_config(
+                    sid, {"model_config": "model.yaml"},
+                    resources=[("model.yaml", b"generator: grpc_proxy\n")],
+                )
+                session = get_SessionManager().get_session(sid)
+                reader_started = asyncio.Event()
+                reader_cancelled = asyncio.Event()
+                reader_can_finish = asyncio.Event()
+                reader_finished = asyncio.Event()
+
+                async def request_iterator():
+                    reader_started.set()
+                    try:
+                        await asyncio.Future()
+                        yield eval_request_pb2.EvalInputRequest()
+                    finally:
+                        reader_cancelled.set()
+                        await reader_can_finish.wait()
+                        reader_finished.set()
+
+                context = Mock()
+                executor = Mock()
+                worker = asyncio.get_running_loop().create_future()
+                executor.run.return_value = worker
+                with (
+                    patch.object(eval_service, "get_orchestrator"),
+                    patch.object(eval_service, "get_eval_executor", return_value=executor),
+                ):
+                    stream = eval_service.EvalServicer()._interact_locked(
+                        sid, session, os.path.join(self.session_root, sid), request_iterator(), context,
+                    )
+                    stream_task = asyncio.create_task(anext(stream, None))
+                    try:
+                        await asyncio.wait_for(reader_started.wait(), timeout=5)
+                        worker.set_exception(error_type("Test confinement error"))
+                        await asyncio.wait_for(reader_cancelled.wait(), timeout=5)
+                        self.assertFalse(stream_task.done())
+                    finally:
+                        reader_can_finish.set()
+                        self.assertIsNone(await asyncio.wait_for(stream_task, timeout=5))
+                        await stream.aclose()
+
+                self.assertTrue(reader_finished.is_set())
+                context.set_code.assert_called_once_with(status)
+                self.assertNotIn(sid, PROXY_QUEUES)
 
     def test_setup_upload_skips_non_setup_files_and_symlinks(self):
         setup = Path(self.tmp) / "setup"

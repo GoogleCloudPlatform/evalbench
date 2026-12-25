@@ -118,6 +118,14 @@ class TestConfinedDbSetup(unittest.TestCase):
         self.assertEqual(scripts, ([], ["SELECT 1", "{}"], []))
         self.assertEqual(data, {"test": [["one", "two"]]})
 
+    def test_loads_csv_tables_in_filename_order(self):
+        (self.data / "zebra.csv").write_text("id\n1\n", encoding="utf-8")
+        (self.data / "apple.csv").write_text("id\n2\n", encoding="utf-8")
+        with patch.object(config.os, "listdir", return_value=["zebra.csv", "apple.csv"]):
+            _, data = _get_setup_values(self.config, "test_db", "sqlite")
+        self.assertEqual(list(data), ["apple", "zebra"])
+        self.assertEqual(data["apple"], [["id"], ["2"]])
+
     def test_server_setup_requires_session_context(self):
         token = context.confined_session_dir_var.set(None)
         self.addCleanup(context.confined_session_dir_var.reset, token)
