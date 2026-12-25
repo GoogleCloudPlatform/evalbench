@@ -513,6 +513,10 @@ steps:
         SERVICE=evalbench
         JOBS=(precompute-job recompute-job)
         RUN=(--project=evalbench-dev --region=us-central1 --quiet)
+        # Trim surrounding whitespace so a blank policy omits the flag.
+        shopt -s extglob
+        BINAUTHZ_POLICY="$${BINAUTHZ_POLICY##+([[:space:]])}"
+        BINAUTHZ_POLICY="$${BINAUTHZ_POLICY%%+([[:space:]])}"
         # Keep --binary-authorization out of RUN because describe and
         # update-traffic do not accept it.
         BINAUTHZ=()
