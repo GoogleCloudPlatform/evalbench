@@ -53,6 +53,7 @@ class PrecomputeTrendsTest(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.results_dir = self.temp_dir.name
 
+        self.enterContext(patch('precompute_lease.GUARD_SECONDS', 0))
         patcher = patch.object(
             precompute_trends, "get_results_dir", return_value=self.results_dir
         )
@@ -447,6 +448,7 @@ class CacheCorruptionRecoveryTest(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.results_dir = self.temp_dir.name
 
+        self.enterContext(patch('precompute_lease.GUARD_SECONDS', 0))
         patcher = patch.object(
             precompute_trends, "get_results_dir", return_value=self.results_dir
         )
@@ -552,6 +554,7 @@ class NewestFirstOrderingTest(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.results_dir = self.temp_dir.name
 
+        self.enterContext(patch('precompute_lease.GUARD_SECONDS', 0))
         patcher = patch.object(
             precompute_trends, "get_results_dir", return_value=self.results_dir
         )
@@ -605,6 +608,418 @@ class NewestFirstOrderingTest(unittest.TestCase):
             precompute_trends.precompute()
 
         self.assertEqual(["run-3", "run-2", "run-1", "run-0"], processed_in_order)
+
+
+def _pending_row(job_id, run_time="2026-12-22 10:00:00", product="prod",
+                 requester="req", dataset="ds.json"):
+    row = _row(job_id, product=product, requester=requester, dataset=dataset)
+    row.update({"run_time": run_time, "ai_score": "", "ai_summary": "", "ai_attempts": 0})
+    return row
+
+
+class ParseAiScoreTest(unittest.TestCase):
+
+    def test_parses_first_line_variants_and_rejects_errors(self):
+        cases = [
+            ("General Score: 85\nBody", 85.0),
+            ("General Score: 0\nAll failed", 0.0),
+            ("**General Score: 0**\nBody", 0.0),
+            ("**General Score:** 87.5%\nBody", 87.5),
+            ("`General Score: 72/100`\nBody", 72.0),
+            ("### General Score: 64\nBody", 64.0),
+            ("Error: evals.csv not found", None),
+            ("Error during summarization: General Score: 50", None),
+            ("N/A", None),
+            ("", None),
+            (None, None),
+            ("General Score: 101\nOut of range", None),
+            ("General Score: -5\nNegative", None),
+            ("Summary first\nGeneral Score: 80", None),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(expected, precompute_trends.parse_ai_score(text))
+
+
+class MetricsFirstAndBackfillTest(unittest.TestCase):
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.results_dir = self.temp_dir.name
+        self.enterContext(patch("precompute_lease.GUARD_SECONDS", 0))
+        self.enterContext(
+            patch.object(precompute_trends, "get_results_dir", return_value=self.results_dir)
+        )
+
+    def _path(self, *parts):
+        return os.path.join(self.results_dir, *parts)
+
+    def _make_runs(self, job_ids):
+        for job_id in job_ids:
+            os.makedirs(self._path(job_id), exist_ok=True)
+
+    def _cache(self):
+        return pd.read_csv(self._path("trends_cache.csv"), dtype={"job_id": str})
+
+    def test_core_metrics_persist_before_ai_and_calls_stay_sequential(self):
+        self._make_runs(["run-0", "run-1", "run-2"])
+        seen_core_rows = []
+        seen_timeouts = []
+        active = 0
+        max_active = 0
+
+        def fake_summarize(run_dir, *, timeout_seconds=None):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            seen_timeouts.append(timeout_seconds)
+            seen_core_rows.append(len(self._cache()))
+            try:
+                if os.path.basename(run_dir) == "run-1":
+                    raise RuntimeError("transient model outage")
+                return "General Score: 82\nGood run."
+            finally:
+                active -= 1
+
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "AI_TIMEOUT_SECONDS", 42
+        ), patch.object(
+            precompute_trends, "process_directory", side_effect=lambda d, _: _pending_row(d)
+        ):
+            precompute_trends.precompute()
+
+        self.assertEqual([3, 3, 3], seen_core_rows)
+        self.assertEqual([42, 42, 42], seen_timeouts)
+        self.assertEqual(1, max_active)
+        df = self._cache().set_index("job_id")
+        self.assertEqual(82.0, df.loc["run-0", "ai_score"])
+        self.assertEqual(82.0, df.loc["run-2", "ai_score"])
+        self.assertTrue(pd.isna(df.loc["run-1", "ai_score"]))
+        self.assertEqual(1, df.loc["run-1", "ai_attempts"])
+
+    def test_real_zero_score_persists_and_is_never_retried(self):
+        self._make_runs(["run-0"])
+        calls = []
+
+        def fake_summarize(run_dir, *, timeout_seconds=None):
+            calls.append(os.path.basename(run_dir))
+            return "General Score: 0\nNo criteria met."
+
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "process_directory", side_effect=lambda d, _: _pending_row(d)
+        ):
+            precompute_trends.precompute()
+            precompute_trends.precompute()
+
+        self.assertEqual(["run-0"], calls)
+        df = self._cache().set_index("job_id")
+        self.assertEqual(0.0, df.loc["run-0", "ai_score"])
+        self.assertEqual(1, df.loc["run-0", "ai_attempts"])
+        self.assertIn("General Score: 0", precompute_trends.read_ai_summary(self.results_dir, "run-0"))
+
+    def test_idle_passes_retry_failures_up_to_cap_without_writing_error_sidecars(self):
+        self._make_runs(["run-0"])
+        responses = iter([
+            "Error: evals.csv not found",
+            "Unformatted reply without score",
+            RuntimeError("timeout"),
+        ])
+        calls = []
+
+        def fake_summarize(run_dir, *, timeout_seconds=None):
+            calls.append(os.path.basename(run_dir))
+            outcome = next(responses)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "AI_MAX_ATTEMPTS", 3
+        ), patch.object(
+            precompute_trends, "process_directory", side_effect=lambda d, _: _pending_row(d)
+        ):
+            for _ in range(4):
+                precompute_trends.precompute()
+
+        self.assertEqual(3, len(calls))
+        df = self._cache().set_index("job_id")
+        self.assertTrue(pd.isna(df.loc["run-0", "ai_score"]))
+        self.assertEqual(3, df.loc["run-0", "ai_attempts"])
+        self.assertFalse(os.path.exists(self._path("run-0", precompute_trends.AI_SUMMARY_FILENAME)))
+
+    def test_kill_after_sidecar_reuses_summary_without_extra_model_call(self):
+        self._make_runs(["run-0"])
+        pd.DataFrame([_pending_row("run-0")]).to_csv(self._path("trends_cache.csv"), index=False)
+        with open(self._path("processed_dirs.json"), "w") as f:
+            json.dump(["run-0"], f)
+        precompute_trends.write_ai_summary(self._path("run-0"), "General Score: 0\nSaved before kill.")
+        with open(self._path("run-0", "ai_summary_attempts.json"), "w") as f:
+            json.dump(1, f)
+
+        fake_summarize = unittest.mock.MagicMock(side_effect=AssertionError("should not call model"))
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}):
+            precompute_trends.precompute()
+
+        fake_summarize.assert_not_called()
+        df = self._cache().set_index("job_id")
+        self.assertEqual(0.0, df.loc["run-0", "ai_score"])
+        self.assertEqual(1, df.loc["run-0", "ai_attempts"])
+        self.assertFalse(os.path.exists(self._path("run-0", "ai_summary_attempts.json")))
+
+    def test_repeated_kills_during_model_call_still_hit_attempt_cap(self):
+        self._make_runs(["run-0"])
+        pd.DataFrame([_pending_row("run-0")]).to_csv(self._path("trends_cache.csv"), index=False)
+        with open(self._path("processed_dirs.json"), "w") as f:
+            json.dump(["run-0"], f)
+
+        calls = 0
+
+        def kill_during_call(run_dir, *, timeout_seconds=None):
+            nonlocal calls
+            calls += 1
+            raise BaseException("SIGKILL stand-in")
+
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=kill_during_call)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "AI_MAX_ATTEMPTS", 2
+        ):
+            for _ in range(2):
+                with self.assertRaises(BaseException):
+                    precompute_trends.precompute()
+            # Third pass sees the persisted budget is exhausted and merges without calling again.
+            precompute_trends.precompute()
+
+        self.assertEqual(2, calls)
+        df = self._cache().set_index("job_id")
+        self.assertEqual(2, df.loc["run-0", "ai_attempts"])
+        self.assertTrue(pd.isna(df.loc["run-0", "ai_score"]))
+        self.assertFalse(os.path.exists(self._path("run-0", "ai_summary_attempts.json")))
+
+    def test_fair_backfill_serves_newest_and_oldest_without_starvation(self):
+        initial = [f"run-{i:02d}" for i in range(10)]
+        self._make_runs(initial)
+        times = {f"run-{i:02d}": f"2026-12-{i + 1:02d} 00:00:00" for i in range(14)}
+        batches_seen = []
+        current_pass = []
+
+        def fake_summarize(run_dir, *, timeout_seconds=None):
+            current_pass.append(os.path.basename(run_dir))
+            return "General Score: 90\nDone."
+
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "AI_LIMIT", 4
+        ), patch.object(
+            precompute_trends,
+            "process_directory",
+            side_effect=lambda d, _: _pending_row(d, run_time=times[d]),
+        ):
+            precompute_trends.precompute()
+            batches_seen.append(list(current_pass))
+            current_pass.clear()
+
+            # Fresh arrivals exceed capacity, yet the oldest pending run still advances.
+            self._make_runs([f"run-{i:02d}" for i in range(10, 14)])
+            precompute_trends.precompute()
+            batches_seen.append(list(current_pass))
+
+        self.assertEqual(["run-09", "run-08", "run-07", "run-00"], batches_seen[0])
+        self.assertEqual(["run-13", "run-12", "run-11", "run-01"], batches_seen[1])
+
+    def test_ai_limit_zero_skips_model_calls(self):
+        self._make_runs(["run-0"])
+        fake_summarize = unittest.mock.MagicMock(side_effect=AssertionError("should not run"))
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "AI_LIMIT", 0
+        ), patch.object(
+            precompute_trends, "process_directory", side_effect=lambda d, _: _pending_row(d)
+        ):
+            precompute_trends.precompute()
+
+        fake_summarize.assert_not_called()
+        df = self._cache()
+        self.assertEqual(["run-0"], df["job_id"].tolist())
+        self.assertTrue(pd.isna(df.loc[0, "ai_score"]))
+        self.assertEqual(0, df.loc[0, "ai_attempts"])
+
+    def test_legacy_cache_never_retries_old_rows_and_preserves_numeric_ids(self):
+        self._make_runs(["001", "1", "legacy-zero", "legacy-blank"])
+        legacy_rows = [
+            {**_row("001"), "ai_score": 84.0, "ai_summary": ""},
+            {**_row("1"), "ai_score": 77.0, "ai_summary": ""},
+            {**_row("legacy-zero"), "ai_score": 0.0, "ai_summary": ""},
+            {**_row("legacy-blank"), "ai_score": "", "ai_summary": ""},
+        ]
+        pd.DataFrame(legacy_rows).to_csv(self._path("trends_cache.csv"), index=False)
+        with open(self._path("processed_dirs.json"), "w") as f:
+            json.dump(["001", "1", "legacy-zero", "legacy-blank"], f)
+
+        calls = []
+
+        def fake_summarize(run_dir, *, timeout_seconds=None):
+            calls.append(os.path.basename(run_dir))
+            return "General Score: 65\nNew."
+
+        fake_mod = unittest.mock.MagicMock(summarize_eval_scoring=fake_summarize)
+        with patch.dict(sys.modules, {"summarizer": fake_mod}), patch.object(
+            precompute_trends, "process_directory", side_effect=lambda d, _: _pending_row(d)
+        ):
+            # Idle pass over legacy rows makes zero paid calls.
+            precompute_trends.precompute()
+            self.assertEqual([], calls)
+
+            # New runs migrate header by streaming, leaving legacy ai_attempts blank.
+            self._make_runs(["002", "2"])
+            precompute_trends.precompute()
+
+        self.assertCountEqual(["002", "2"], calls)
+        df = self._cache().set_index("job_id")
+        self.assertCountEqual(["001", "1", "legacy-zero", "legacy-blank", "002", "2"], df.index.tolist())
+        self.assertTrue(pd.isna(df.loc["legacy-zero", "ai_attempts"]))
+        self.assertTrue(pd.isna(df.loc["legacy-blank", "ai_attempts"]))
+        self.assertEqual(0.0, df.loc["legacy-zero", "ai_score"])
+        self.assertEqual(84.0, df.loc["001", "ai_score"])
+        self.assertEqual(65.0, df.loc["002", "ai_score"])
+        self.assertEqual(1, df.loc["002", "ai_attempts"])
+
+    def test_append_ahead_of_json_recovers_exact_ids_and_filters(self):
+        self._make_runs(["001", "1"])
+        pd.DataFrame([
+            _row("001", product="Spanner", requester="ann", dataset="a.json"),
+            _row("1", product="AlloyDB", requester="bob", dataset="b.json"),
+        ]).to_csv(self._path("trends_cache.csv"), index=False)
+        # Simulate kill after CSV append, before processed_dirs.json or filters_cache.json updated.
+        with open(self._path("processed_dirs.json"), "w") as f:
+            json.dump([], f)
+
+        with patch.object(
+            precompute_trends, "process_directory", side_effect=AssertionError("should not reprocess")
+        ):
+            precompute_trends.precompute()
+
+        self.assertCountEqual(["001", "1"], self._cache()["job_id"].tolist())
+        with open(self._path("processed_dirs.json")) as f:
+            self.assertCountEqual(["001", "1"], json.load(f))
+        with open(self._path("filters_cache.json")) as f:
+            filters = json.load(f)
+        self.assertEqual(["AlloyDB", "Spanner"], filters["products"])
+        self.assertEqual(["ann", "bob"], filters["requesters"])
+        self.assertEqual(["a.json", "b.json"], filters["datasets"])
+
+    def test_unreadable_cache_aborts_without_overwriting_existing_file(self):
+        self._make_runs(["run-0"])
+        cache_path = self._path("trends_cache.csv")
+        pd.DataFrame([_row("existing")]).to_csv(cache_path, index=False)
+        before = open(cache_path, "rb").read()
+
+        with patch.object(
+            precompute_trends, "_truncate_torn_row", side_effect=PermissionError("FUSE denied")
+        ):
+            with self.assertRaises(PermissionError):
+                precompute_trends.precompute()
+
+        self.assertEqual(before, open(cache_path, "rb").read())
+
+    def test_failed_sidecar_write_during_trim_keeps_inline_and_existing_sidecars(self):
+        self._make_runs(["run-0", "run-1"])
+        existing_sidecar = self._path("run-0", precompute_trends.AI_SUMMARY_FILENAME)
+        with open(existing_sidecar, "w") as f:
+            f.write("original sidecar")
+
+        cache_path = self._path("trends_cache.csv")
+        pd.DataFrame([
+            {**_row("run-0"), "run_time": "2026-01-01 00:00:00", "ai_summary": "inline-0"},
+            {**_row("run-1"), "run_time": "2026-01-01 00:00:00", "ai_summary": "inline-1"},
+        ]).to_csv(cache_path, index=False)
+
+        with patch.object(
+            precompute_trends, "write_ai_summary", side_effect=OSError("disk full")
+        ):
+            precompute_trends._trim_stale_summaries(self.results_dir, cache_path)
+
+        with open(existing_sidecar) as f:
+            self.assertEqual("original sidecar", f.read())
+        df = self._cache().set_index("job_id")
+        self.assertTrue(pd.isna(df.loc["run-0", "ai_summary"]))
+        self.assertEqual("inline-1", df.loc["run-1", "ai_summary"])
+
+    def test_large_backlog_amortizes_full_json_snapshots(self):
+        existing_ids = [f"old-{i}" for i in range(1000)]
+        with open(self._path("processed_dirs.json"), "w") as f:
+            json.dump(existing_ids, f)
+        self._make_runs([f"new-{i}" for i in range(6)])
+
+        json_writes = []
+        real_write_json = precompute_trends._write_json
+
+        def spy(path, data):
+            if str(path).endswith("processed_dirs.json"):
+                json_writes.append(len(data))
+            return real_write_json(path, data)
+
+        with patch.object(precompute_trends, "BATCH_SIZE", 2), patch.object(
+            precompute_trends, "AI_LIMIT", 0
+        ), patch.object(
+            precompute_trends, "process_directory", side_effect=lambda d, _: _pending_row(d)
+        ), patch.object(precompute_trends, "_write_json", side_effect=spy):
+            precompute_trends.precompute()
+
+        self.assertEqual([1006], json_writes)
+        self.assertEqual(6, len(self._cache()))
+
+
+class LeaseGuardTest(unittest.TestCase):
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.results_dir = self.temp_dir.name
+        self.enterContext(patch("precompute_lease.GUARD_SECONDS", 0))
+        self.enterContext(
+            patch.object(precompute_trends, "get_results_dir", return_value=self.results_dir)
+        )
+
+    def test_clean_and_precompute_skip_when_another_writer_holds_lease(self):
+        cache_path = os.path.join(self.results_dir, "trends_cache.csv")
+        pd.DataFrame([_row("existing")]).to_csv(cache_path, index=False)
+
+        with precompute_trends.PrecomputeLease(self.results_dir, holder_id="other:1") as held:
+            self.assertTrue(held)
+            ran = precompute_trends.precompute(clean=True)
+
+        self.assertFalse(ran)
+        self.assertTrue(os.path.exists(cache_path))
+        self.assertEqual(["existing"], pd.read_csv(cache_path)["job_id"].tolist())
+
+    def test_lease_write_error_fails_closed(self):
+        os.makedirs(os.path.join(self.results_dir, "run-0"))
+        with patch("precompute_lease._write", side_effect=OSError("read-only mount")):
+            ran = precompute_trends.precompute()
+
+        self.assertFalse(ran)
+        self.assertFalse(os.path.exists(os.path.join(self.results_dir, "trends_cache.csv")))
+
+    def test_lost_lease_aborts_before_publishing_checkpoint(self):
+        os.makedirs(os.path.join(self.results_dir, "run-0"))
+        with precompute_trends.PrecomputeLease(self.results_dir, holder_id="writer:1") as lease:
+            self.assertTrue(lease)
+
+            def steal_lease(directory, _):
+                with open(os.path.join(self.results_dir, "precompute.lease"), "w") as f:
+                    f.write("successor:2\n9999999999\n")
+                return _pending_row(directory)
+
+            with patch.object(precompute_trends, "process_directory", side_effect=steal_lease):
+                with self.assertRaises(RuntimeError):
+                    precompute_trends.precompute(lease=lease)
+
+        self.assertFalse(os.path.exists(os.path.join(self.results_dir, "trends_cache.csv")))
 
 
 if __name__ == "__main__":

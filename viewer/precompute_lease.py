@@ -15,6 +15,7 @@ across hosts, where monotonic clocks are meaningless.
 import logging
 import os
 import socket
+import tempfile
 import threading
 import time
 import uuid
@@ -29,7 +30,9 @@ RENEW_INTERVAL_SECONDS = LEASE_TTL_SECONDS / 4
 # Read-back is only meaningful once any competing write has had time to land.
 GUARD_SECONDS = float(os.environ.get("PRECOMPUTE_LEASE_GUARD", "5"))
 
-_HOLDER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+def _new_holder_id():
+    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
 def _lease_path(results_dir):
@@ -47,16 +50,28 @@ def _read(results_dir):
         return None, 0.0
 
 
-def _write(results_dir):
-    with open(_lease_path(results_dir), "w") as f:
-        f.write(f"{_HOLDER_ID}\n{time.time()}\n")
+def _write(results_dir, holder_id):
+    path = _lease_path(results_dir)
+    with tempfile.NamedTemporaryFile(
+        dir=results_dir, mode="w", delete=False
+    ) as tmp:
+        try:
+            tmp.write(f"{holder_id}\n{time.time()}\n")
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            try:
+                os.remove(tmp.name)
+            except OSError:
+                pass
 
 
 class PrecomputeLease:
     """Context manager guarding a precompute pass. Truthy only if held."""
 
-    def __init__(self, results_dir):
+    def __init__(self, results_dir, holder_id=None):
         self.results_dir = results_dir
+        self.holder_id = holder_id or _new_holder_id()
         self.acquired = False
         self._stop = threading.Event()
         self._renewer = None
@@ -65,30 +80,28 @@ class PrecomputeLease:
         holder, timestamp = _read(self.results_dir)
         age = time.time() - timestamp
 
-        if holder and holder != _HOLDER_ID and age < LEASE_TTL_SECONDS:
+        if holder and holder != self.holder_id and age < LEASE_TTL_SECONDS:
             logging.info(
                 "Precompute lease held by %s (renewed %.0fs ago); skipping pass",
                 holder, age,
             )
             return False
-        if holder and holder != _HOLDER_ID:
+        if holder and holder != self.holder_id:
             logging.warning(
                 "Taking over precompute lease from %s, stale for %.0fs", holder, age
             )
 
         try:
-            _write(self.results_dir)
+            _write(self.results_dir, self.holder_id)
         except OSError:
-            # Fail open: a dashboard that silently stops updating is worse than
-            # the duplicated work this lease exists to prevent.
-            logging.exception("Could not write precompute lease; running unguarded")
-            self.acquired = True
-            return True
+            # A second writer can discard rows appended during a cache rewrite.
+            logging.exception("Could not write precompute lease; skipping pass")
+            return False
 
         time.sleep(GUARD_SECONDS)
 
         winner, _ = _read(self.results_dir)
-        if winner != _HOLDER_ID:
+        if winner != self.holder_id:
             logging.info("Lost precompute lease race to %s; skipping pass", winner)
             return False
 
@@ -97,18 +110,26 @@ class PrecomputeLease:
             target=self._renew_loop, name="precompute-lease-renew", daemon=True
         )
         self._renewer.start()
-        logging.info("Acquired precompute lease as %s", _HOLDER_ID)
+        logging.info("Acquired precompute lease as %s", self.holder_id)
         return True
+
+    def check(self):
+        """Stop a stale writer before publishing a checkpoint."""
+        holder, timestamp = _read(self.results_dir)
+        if (not self.acquired or holder != self.holder_id
+                or time.time() - timestamp >= LEASE_TTL_SECONDS):
+            raise RuntimeError("Precompute lease expired or lost")
 
     def _renew_loop(self):
         while not self._stop.wait(RENEW_INTERVAL_SECONDS):
             holder, _ = _read(self.results_dir)
-            if holder and holder != _HOLDER_ID:
+            if holder and holder != self.holder_id:
                 # Stand down rather than fight the successor for the file.
                 logging.warning("Precompute lease taken over by %s; stopping renewal", holder)
+                self.acquired = False
                 return
             try:
-                _write(self.results_dir)
+                _write(self.results_dir, self.holder_id)
             except OSError:
                 logging.warning("Could not renew precompute lease")
 
@@ -122,7 +143,7 @@ class PrecomputeLease:
         self.acquired = False
         # Only clear the file if it is still ours, never a successor's.
         holder, _ = _read(self.results_dir)
-        if holder == _HOLDER_ID:
+        if holder == self.holder_id:
             try:
                 os.remove(_lease_path(self.results_dir))
             except OSError:

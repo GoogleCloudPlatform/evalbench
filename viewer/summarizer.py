@@ -175,8 +175,9 @@ def get_summarizer(results_dir: str = None, dataset_name: str = None, model_conf
     return generator
 
 
-def summarize_eval_scoring(results_dir, dataset_name=None, model_config_path=None):
-    """Reads evals.csv and scores.csv from results_dir and generates a summary using Gemini."""
+def summarize_eval_scoring(results_dir, dataset_name=None, model_config_path=None,
+                           *, timeout_seconds=None):
+    """Summarize a run. A background caller owns its retry budget across passes."""
     evals_path = os.path.join(results_dir, "evals.csv")
     scores_path = os.path.join(results_dir, "scores.csv")
 
@@ -186,7 +187,10 @@ def summarize_eval_scoring(results_dir, dataset_name=None, model_config_path=Non
     try:
         # Only a sample is rendered, so don't parse the rest of the file.
         evals_df = pd.read_csv(evals_path, nrows=EVALS_MAX_ROWS)
-        scores_df = pd.read_csv(scores_path) if os.path.exists(scores_path) else None
+        # The extra row tells us whether the prompt omits part of the file.
+        scores_df = None
+        if os.path.exists(scores_path):
+            scores_df = pd.read_csv(scores_path, nrows=SCORES_MAX_ROWS + 1)
 
         # Read prompt from file
         prompt_file = os.path.join(os.path.dirname(__file__), "analyzer.md")
@@ -204,7 +208,11 @@ def summarize_eval_scoring(results_dir, dataset_name=None, model_config_path=Non
 
         if scores_df is not None:
             prompt += "### Scores Data:\n"
-            prompt += render_scores_for_prompt(scores_df) + "\n\n"
+            prompt += render_scores_for_prompt(scores_df.head(SCORES_MAX_ROWS))
+            if len(scores_df) > SCORES_MAX_ROWS:
+                prompt += "\n... further rows omitted ..."
+            prompt += "\n\n"
+        del evals_df, scores_df
 
         # Get generator or use API key directly
         from google import genai
@@ -226,7 +234,15 @@ def summarize_eval_scoring(results_dir, dataset_name=None, model_config_path=Non
         import time
         from google.genai.errors import ClientError
 
+        config = None
         max_retries = 5
+        if timeout_seconds is not None:
+            # Bound the request itself, not just the caller's wait for a thread.
+            max_retries = 1
+            config = genai.types.GenerateContentConfig(http_options=genai.types.HttpOptions(
+                timeout=max(1, int(timeout_seconds * 1000)),
+                retry_options=genai.types.HttpRetryOptions(attempts=1),
+            ))
         base_delay = 2
 
         for attempt in range(max_retries):
@@ -234,6 +250,7 @@ def summarize_eval_scoring(results_dir, dataset_name=None, model_config_path=Non
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
+                    config=config,
                 )
                 return response.text
             except ClientError as e:
