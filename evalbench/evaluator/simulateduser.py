@@ -1,6 +1,7 @@
 import generators.models as models
 import generators.prompts as prompts
 import threading
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -29,7 +30,7 @@ class SimulatedUser:
             self.model_generator = models.get_generator(
                 global_models, model_config_path, None
             )
-        except SecretNotPermittedError:
+        except (SecretNotPermittedError, *CONFINEMENT_ERRORS):
             raise
         except Exception as e:
             raise RuntimeError(

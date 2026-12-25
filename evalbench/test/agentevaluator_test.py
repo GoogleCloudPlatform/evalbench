@@ -7,6 +7,7 @@ from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import AgentEvaluator
 from generators.models.agent_cli import AgentCliGenerator
 from mp.mprunner import MPRunner
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -35,6 +36,25 @@ class TestAgentEvaluatorShutdown(unittest.TestCase):
                     with self.assertRaises(SecretNotPermittedError) as raised:
                         evaluator.evaluate([item], "job", None)
                     self.assertIs(raised.exception, denial)
+                    shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+
+    def test_worker_preserves_confinement_errors_and_waits_for_shutdown(self):
+        for error_type in CONFINEMENT_ERRORS:
+            with self.subTest(error_type=error_type.__name__):
+                error = error_type("rejected")
+                runner = MPRunner(1)
+                item = EvalGeminiCliRequest("1", '{"id":"1","starting_prompt":"hi"}')
+                with (
+                    patch("evaluator.agentevaluator.get_generator", return_value=MagicMock(spec=AgentCliGenerator)),
+                    patch("evaluator.agentevaluator.SimulatedUser"),
+                    patch("evaluator.agentevaluator.mprunner.MPRunner", return_value=runner),
+                    patch.object(AgentEvaluator, "process_scenario", side_effect=error),
+                    patch.object(runner.executor, "shutdown", wraps=runner.executor.shutdown) as shutdown,
+                ):
+                    evaluator = AgentEvaluator({"model_config": "model.yaml"})
+                    with self.assertRaises(error_type) as raised:
+                        evaluator.evaluate([item], "job", None)
+                    self.assertIs(raised.exception, error)
                     shutdown.assert_called_once_with(wait=True, cancel_futures=True)
 
 

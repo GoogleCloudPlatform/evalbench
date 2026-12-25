@@ -71,6 +71,7 @@ from util.context import (
 )
 from util.eval_executor import size_from_env
 from util.safepath import (
+    CONFINEMENT_ERRORS,
     ConfinedFileTooLargeError,
     SessionConfinementContextError,
     SessionPathConfinementError,
@@ -590,7 +591,7 @@ class ContainerAgentEvaluator:
             index = active_indices[0]
             try:
                 scored[index] = score_one(rows_by_case[index])
-            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                 raise
             except Exception as e:
                 record_error(index, e)
@@ -618,6 +619,7 @@ class ContainerAgentEvaluator:
                 except (
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                 ):
                     abort_fast = True
                     for pending in futures:

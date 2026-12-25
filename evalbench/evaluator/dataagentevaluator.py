@@ -28,6 +28,7 @@ from queue import Queue
 from databases import DB
 from util.interactutil import check_response, print_interact, write_item, read_item
 from util import truncateExecutionOutputs
+from util.safepath import CONFINEMENT_ERRORS
 import logging
 import json
 import base64
@@ -104,7 +105,7 @@ class DataAgentEvaluator:
                 for future in concurrent.futures.as_completed(futures):
                     try:
                         future.result()
-                    except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                    except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                         raise
                     except Exception as exc:
                         print(traceback.format_exc())

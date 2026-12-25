@@ -55,6 +55,7 @@ from scorers.mcp_readability.fingerprint import tool_fingerprints
 from scorers.mcp_readability.registry import SCORER_REGISTRY
 from scorers.mcp_readability.scoring import EndpointContext
 from util.config import REDACTED, load_yaml_config, redact_secrets
+from util.safepath import CONFINEMENT_ERRORS
 
 from evaluator.mcp_readability import exceptions as exceptions_mod
 
@@ -133,7 +134,7 @@ _URL_QUERY_RE = re.compile(r"(://[^\s?#'\"]*)\?[^\s'\"]*")
 # Errors that indicate a bad or disallowed run config rather than an endpoint
 # health issue. Raised from _check_endpoint and re-raised in evaluate() to abort
 # the run without storing partial results.
-_ABORT_ERRORS = (McpToolsNotPermittedError, McpToolsInvalidConfigError)
+_ABORT_ERRORS = (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError)
 
 
 def _redact_text(text: str) -> str:
