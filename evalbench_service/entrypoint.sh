@@ -10,6 +10,10 @@ if [[ -n "$KUBERNETES_SERVICE_HOST" ]]; then
     exec /usr/bin/supervisord -c /evalbench/supervisord_evalbench.conf
 elif [[ "$CLOUD_RUN" == "True" ]]; then
     echo "Cloud Run detected. Starting supervisord for frontend and precompute..."
+    # The updater shares memory with the viewer. Limit concurrent summaries
+    # and checkpoint smaller batches to reduce work lost on restart.
+    export PRECOMPUTE_WORKERS="${PRECOMPUTE_WORKERS:-2}"
+    export PRECOMPUTE_BATCH_SIZE="${PRECOMPUTE_BATCH_SIZE:-8}"
     exec /usr/bin/supervisord -c /evalbench/supervisord_cloudrun.conf
 else
     echo "Nothing detected. Starting combined supervisord for server, frontend, and precompute..."
