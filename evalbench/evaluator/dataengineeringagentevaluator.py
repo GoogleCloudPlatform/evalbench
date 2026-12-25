@@ -20,6 +20,7 @@ from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from work.agentscorework import AgentScoreWork
 from util.config import load_yaml_config
+from util.safepath import CONFINEMENT_ERRORS
 from util.dataform_workspace import (
     DataformWorkspaceManager,
     is_eval_server_process,
@@ -184,6 +185,7 @@ class DataEngineeringAgentEvaluator:
                 except (
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                 ):
                     raise
                 except Exception as e:

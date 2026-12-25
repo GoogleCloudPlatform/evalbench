@@ -6,7 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import grpc
 import yaml
@@ -34,6 +34,7 @@ from generators.models.grpc_proxy import PROXY_QUEUES  # noqa: E402
 from util import config as config_mod  # noqa: E402
 from util import get_SessionManager  # noqa: E402
 from util import sessionmgr  # noqa: E402
+from util.safepath import SessionConfinementContextError  # noqa: E402
 
 
 def _has_error_or_traceback(records) -> bool:
@@ -703,6 +704,83 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_has_error_or_traceback(logs.records), logs.output)
         self.assertNotIn(agent_sid, AGENT_GRPC_PROXY_QUEUES)
 
+    async def test_streaming_rpcs_return_internal_if_session_context_is_missing(self):
+        cases = (
+            ("Interact", "grpc_proxy", PROXY_QUEUES),
+            ("AgentInteract", "agent_grpc_proxy", AGENT_GRPC_PROXY_QUEUES),
+        )
+        message = "A session directory is required to load YAML in server mode."
+        for rpc_name, generator, queues in cases:
+            for phase in ("constructor", "worker"):
+                with self.subTest(rpc=rpc_name, phase=phase):
+                    sid = self._sid(f"{rpc_name}_{phase}_no_context")
+                    metadata = [("client-rpc-id", sid)]
+                    await self.stub.Connect(
+                        eval_connect_pb2.EvalConnectRequest(bidirectional_stream=True),
+                        metadata=metadata,
+                    )
+                    await self._eval_config(
+                        sid,
+                        {"model_config": "model.yaml"},
+                        resources=[("model.yaml", f"generator: {generator}\n".encode())],
+                    )
+                    error = SessionConfinementContextError(message)
+                    orchestrator = Mock()
+                    orchestrator.evaluate.side_effect = error
+                    with (
+                        patch.object(
+                            eval_service,
+                            "get_orchestrator",
+                            return_value=orchestrator,
+                            side_effect=error if phase == "constructor" else None,
+                        ),
+                        self.assertLogs("absl", level="ERROR") as logs,
+                        self.assertRaises(grpc.aio.AioRpcError) as err,
+                    ):
+                        call = getattr(self.stub, rpc_name)(metadata=metadata, timeout=10)
+                        await call.done_writing()
+                        async for _ in call:
+                            self.fail("The RPC must not yield results without session context.")
+                    self.assertEqual(err.exception.code(), grpc.StatusCode.INTERNAL)
+                    self.assertEqual(err.exception.details(), message)
+                    self.assertTrue(any(
+                        f"{rpc_name} missing confined session context" in line
+                        for line in logs.output
+                    ))
+                    self.assertTrue(all(record.exc_info is None for record in logs.records))
+                    self.assertNotIn(sid, queues)
+
+    async def test_eval_client_uploads_shared_model_yaml_once(self):
+        model_path = os.path.join(self.outside, "model.yaml")
+        model_yaml = b"generator: noop\n"
+        with open(model_path, "wb") as f:
+            f.write(model_yaml)
+        run_path = os.path.join(self.outside, "run.yaml")
+        with open(run_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump({
+                "model_config": model_path,
+                "scorers": {"goal_completion": {"model_config": "./model.yaml"}},
+            }, f)
+
+        request = eval_client_mod.build_eval_config_request(run_path)
+
+        self.assertEqual(len(request.resources), 1)
+        upload = request.resources[0]
+        self.assertFalse(os.path.isabs(upload.address))
+        self.assertEqual(upload.content, model_yaml)
+        rewritten = yaml.safe_load(request.yaml_config)
+        self.assertEqual(rewritten["model_config"], upload.address)
+        self.assertEqual(
+            rewritten["scorers"]["goal_completion"]["model_config"], upload.address
+        )
+        sid = self._sid("client_shared_yaml")
+        response = await self.stub.EvalConfig(
+            request, metadata=[("client-rpc-id", sid)]
+        )
+        self.assertEqual(response.response, "ack")
+        session = get_SessionManager().get_session(sid)
+        self.assertEqual(session["model_config"], {"generator": "noop"})
+
     async def test_eval_client_uploads_relative_absolute_and_release_smoke_datasets(self):
         # 1. Release smoke config (relative path from repo root)
         smoke_cfg_path = os.path.join(
@@ -716,7 +794,11 @@ class TestDatasetConfinementGrpc(unittest.IsolatedAsyncioTestCase):
             )
             addresses = [r.address for r in smoke_req.resources]
             self.assertEqual(
-                addresses, [".ci/release/release_smoke.evalset.json"]
+                set(addresses), {
+                    ".ci/release/release_smoke.evalset.json",
+                    "datasets/bat/db_configs/sqlite.yaml",
+                    "datasets/model_configs/gemini_4_neon_model.yaml",
+                }
             )
             with patch.dict(
                 os.environ,

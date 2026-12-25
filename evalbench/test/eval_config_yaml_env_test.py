@@ -17,7 +17,14 @@ for _path in (_EVALBENCH_DIR, _PROTO_DIR):
 
 from container import case_runner  # noqa: E402
 from container import spec as container_spec  # noqa: E402
+from evaluator import streamingorchestrator  # noqa: E402
 from util import config as config_mod  # noqa: E402
+from util import context as ctx_mod  # noqa: E402
+from util.safepath import (  # noqa: E402
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+)
 
 
 async def _start_server():
@@ -104,6 +111,60 @@ class TestLoadYamlConfigSafeLoader(unittest.TestCase):
                     config_mod.load_yaml_config(path)
         finally:
             os.unlink(path)
+
+    def test_server_yaml_reads_require_a_session_context(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as model:
+            model.write("generator: noop\n")
+            model.flush()
+            self.assertEqual(
+                config_mod.load_yaml_config(model.name), {"generator": "noop"}
+            )
+            ctx_mod.enable_server_session_confinement()
+            with self.assertRaises(SessionConfinementContextError):
+                config_mod.load_yaml_config(model.name)
+
+    def test_streaming_model_yaml_errors_propagate(self):
+        config = {"model_config": "model.yaml"}
+        item = unittest.mock.Mock(database="db1", query_type="dql")
+        item.dialects = ["sqlite"]
+        item.copy_for_dialect.return_value = item
+        for error in (
+            ConfinedFileTooLargeError,
+            SessionConfinementContextError,
+            SessionPathConfinementError,
+        ):
+            with (
+                self.subTest(error=error.__name__),
+                unittest.mock.patch.object(streamingorchestrator.databases, "get_database"),
+                unittest.mock.patch.object(streamingorchestrator.prompts, "get_generator"),
+                unittest.mock.patch.object(
+                    streamingorchestrator.models, "get_generator", side_effect=error
+                ),
+            ):
+                orch = streamingorchestrator.StreamingOrchestrator(
+                    config, {"sqlite": [{}]}, {}
+                )
+                with self.assertRaises(error):
+                    orch.evaluate_item(item)
+
+    def test_session_bound_yaml_reads_stay_confined(self):
+        with tempfile.TemporaryDirectory() as root:
+            session_dir = os.path.join(root, "session")
+            os.mkdir(session_dir)
+            path = os.path.join(session_dir, "model.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("generator: noop\n")
+            token = ctx_mod.confined_session_dir_var.set(session_dir)
+            try:
+                self.assertEqual(config_mod.load_yaml_config(path), {"generator": "noop"})
+                with self.assertRaises(SessionPathConfinementError):
+                    config_mod.load_yaml_config(os.path.join(root, "outside.yaml"))
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("model: !ENV ${EVAL_YAML_TEST_SECRET}\n")
+                with self.assertRaises(SessionPathConfinementError):
+                    config_mod.load_yaml_config(path, expand_env=True)
+            finally:
+                ctx_mod.confined_session_dir_var.reset(token)
 
     def test_case_spec_propagates_yaml_env_policy_to_case_runner(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -291,11 +352,15 @@ class TestEvalConfigRejectsEnvTags(unittest.IsolatedAsyncioTestCase):
                         )
                     self.assertEqual(
                         err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
-                    uploaded_path = os.path.join(
-                        self._session_root, session_id, "google3", "sim.txt"
-                    )
-                    with self.assertRaises(yaml.YAMLError):
-                        config_mod.load_yaml_config(uploaded_path)
+                    session_dir = os.path.join(self._session_root, session_id)
+                    uploaded_path = os.path.join(session_dir, "google3", "sim.txt")
+                    token = ctx_mod.confined_session_dir_var.set(session_dir)
+                    try:
+                        with self.assertRaises(SessionPathConfinementError) as load_err:
+                            config_mod.load_yaml_config(uploaded_path)
+                        self.assertIsInstance(load_err.exception.__cause__, yaml.YAMLError)
+                    finally:
+                        ctx_mod.confined_session_dir_var.reset(token)
                 finally:
                     get_SessionManager().delete_session(session_id)
                     get_SessionManager().prune_resource_files(session_id)
@@ -388,6 +453,46 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             any(rec.levelno >= logging.ERROR for rec in records),
             [rec.getMessage() for rec in records],
+        )
+
+    async def test_rejects_invalid_yaml_field_shapes(self):
+        from evalproto import eval_config_pb2
+        from util import get_SessionManager
+
+        cases = (
+            ("database_configs", "db.yaml", "must be a list of paths"),
+            ("model_config", 12, "must contain non-empty file paths"),
+        )
+        for index, (key, invalid_value, message) in enumerate(cases):
+            with self.subTest(field=key):
+                sid = f"invalid-yaml-shape-{index:02}"
+                self.addCleanup(get_SessionManager().delete_session, sid)
+                request = eval_config_pb2.EvalConfigRequest(
+                    yaml_config=yaml.safe_dump({key: invalid_value}).encode("utf-8")
+                )
+                with self.assertRaises(grpc.aio.AioRpcError) as err:
+                    await self.stub.EvalConfig(
+                        request, metadata=[("client-rpc-id", sid)]
+                    )
+                self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertIn(f"{key} {message}", err.exception.details())
+
+    async def test_reports_missing_yaml_file_inside_session(self):
+        from evalproto import eval_config_pb2
+        from util import get_SessionManager
+
+        sid = "missing-yaml-file-01"
+        self.addCleanup(get_SessionManager().delete_session, sid)
+        os.mkdir(os.path.join(self._session_root, sid))
+        request = eval_config_pb2.EvalConfigRequest(
+            yaml_config=b"model_config: google3/missing.yaml\n"
+        )
+        with self.assertRaises(grpc.aio.AioRpcError) as err:
+            await self.stub.EvalConfig(request, metadata=[("client-rpc-id", sid)])
+        self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(
+            err.exception.details(),
+            "Referenced YAML file was not found in the session directory.",
         )
 
     async def test_rejects_session_escapes_and_nul_bytes(self):
@@ -610,7 +715,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                     finally:
                         get_SessionManager().delete_session(own_sid)
 
-            # Bare `datasets/...` under cwd stays allowed.
+            # Uploads can still use a relative resource address.
             ok_sid = "cwd-datasets-ok-00001"
             try:
                 resp = await self.stub.EvalConfig(
@@ -618,6 +723,10 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                         yaml_config=yaml.safe_dump(
                             {"model_config": "datasets/ok.yaml"}
                         ).encode("utf-8"),
+                        resources=[eval_config_pb2.Google3Resources(
+                            address="datasets/ok.yaml",
+                            content=b"model: gemini-2.5-pro\n",
+                        )],
                     ),
                     metadata=[("client-rpc-id", ok_sid)],
                 )
@@ -810,7 +919,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
         finally:
             get_SessionManager().delete_session(bad_sid)
 
-    async def test_accepts_dot_normalized_google3_and_non_container_datasets(
+    async def test_accepts_dot_normalized_upload_and_rejects_server_local_path(
         self,
     ):
         from evalproto import eval_config_pb2
@@ -846,7 +955,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
         finally:
             get_SessionManager().delete_session(sid_upload)
 
-        # Bare relative `datasets/...` remains allowed in non-containerized mode.
+        # Server-local relative paths also fail in non-containerized mode.
         datasets_dir = os.path.join(
             self._outside_tmp.name, "datasets", "model_configs"
         )
@@ -860,22 +969,64 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
         orig_cwd = os.getcwd()
         os.chdir(self._outside_tmp.name)
         try:
-            resp = await self.stub.EvalConfig(
-                eval_config_pb2.EvalConfigRequest(
-                    yaml_config=yaml.safe_dump(
-                        {"model_config": rel_model}
-                    ).encode("utf-8"),
-                ),
-                metadata=[("client-rpc-id", sid_rel)],
-            )
-            self.assertEqual(resp.response, "ack")
-            self.assertEqual(
-                get_SessionManager().get_session(sid_rel)["model_config"],
-                {"model": "gemini-2.5-pro"},
-            )
+            with self.assertRaises(grpc.aio.AioRpcError) as err:
+                await self.stub.EvalConfig(
+                    eval_config_pb2.EvalConfigRequest(
+                        yaml_config=yaml.safe_dump(
+                            {"model_config": rel_model}
+                        ).encode("utf-8"),
+                    ),
+                    metadata=[("client-rpc-id", sid_rel)],
+                )
+            self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         finally:
             os.chdir(orig_cwd)
             get_SessionManager().delete_session(sid_rel)
+
+    async def test_rejected_yaml_preserves_existing_configuration(self):
+        from evalproto import eval_config_pb2
+        from util import get_SessionManager
+
+        sid = "yaml-preserves-config-0001"
+        manager = get_SessionManager()
+        self.addCleanup(manager.delete_session, sid)
+
+        def request(config, address, content):
+            return eval_config_pb2.EvalConfigRequest(
+                yaml_config=yaml.safe_dump(config).encode("utf-8"),
+                resources=[eval_config_pb2.Google3Resources(
+                    address=address, content=content,
+                )],
+            )
+
+        metadata = [("client-rpc-id", sid)]
+        await self.stub.EvalConfig(
+            request({"model_config": "model.yaml"}, "model.yaml",
+                    b"generator: noop\n"),
+            metadata=metadata,
+        )
+        before = dict(manager.get_session(sid)["config"])
+        for label, config, address, content in (
+            ("nested", {"scorers": {"judge": {"model_config": "local.yaml"}}},
+             "unwritten.txt", b"unused"),
+            ("invalid_yaml", {"model_config": "unwritten.yaml"},
+             "unwritten.yaml", b"field: [test-marker\n"),
+            ("invalid_db_shape", {"database_configs": ["unwritten.yaml"]},
+             "unwritten.yaml", b"- not a mapping\n"),
+        ):
+            with self.subTest(case=label):
+                with self.assertLogs(level="WARNING") as logs:
+                    with self.assertRaises(grpc.aio.AioRpcError) as err:
+                        await self.stub.EvalConfig(
+                            request(config, address, content), metadata=metadata
+                        )
+                self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertNotIn("test-marker", err.exception.details())
+                self.assertNotIn("test-marker", "\n".join(logs.output))
+                self.assertEqual(manager.get_session(sid)["config"], before)
+                self.assertFalse(os.path.exists(os.path.join(
+                    self._session_root, sid, address
+                )))
 
     async def test_containerized_rejects_out_of_session_model_before_set_configs(
         self,

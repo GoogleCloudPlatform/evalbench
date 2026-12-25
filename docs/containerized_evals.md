@@ -100,7 +100,7 @@ The eval server Deployment needs the downward-API identity variables (so case Jo
 
 Choose the [Antigravity CLI example](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code example](/datasets/claude-code-tools/example_run_containerized_config.yaml), [Codex CLI example](/datasets/codex-cli-tools/example_run_containerized_config.yaml), or [Gemini CLI example](/datasets/gemini-cli-tools/example_run_containerized_config.yaml). Each case starts with a fresh home directory. All turns in a case share that home and CLI session.
 
-For remote gRPC runs, upload the dataset and both model YAMLs as `EvalConfig` session resources. The stock `evalbench/client/eval_client.py` uploads local datasets but not model YAMLs. For multi-turn scenarios, replace the no-op simulated user in the Antigravity, Codex, and Gemini examples with a user model.
+For remote gRPC runs, upload the dataset and both model YAMLs as `EvalConfig` session resources. The stock `evalbench/client/eval_client.py` uploads these local files automatically. For multi-turn scenarios, replace the no-op simulated user in the Antigravity, Codex, and Gemini examples with a user model.
 
 The Antigravity example asks `agy` to run `echo evalbench-agy-ok` with `run_command`. It needs no MCP server. The trajectory score checks the tool name, not the command output or exit status.
 

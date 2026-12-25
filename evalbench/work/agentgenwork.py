@@ -8,6 +8,7 @@ from generators.models.mcp_tools import (
     McpToolsInvalidConfigError,
     McpToolsNotPermittedError,
 )
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 from work.work import Work
 
@@ -69,6 +70,7 @@ class AgentGenWork(Work):
         except (
             McpToolsNotPermittedError,
             McpToolsInvalidConfigError,
+            *CONFINEMENT_ERRORS,
             SecretNotPermittedError,
         ):
             raise
