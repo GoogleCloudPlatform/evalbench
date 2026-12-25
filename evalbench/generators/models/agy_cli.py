@@ -859,7 +859,13 @@ class AgyCliGenerator(AgentCliGenerator):
           Without an ID, agy starts a new conversation. The harness never
           uses ``--continue`` because it picks the most recent conversation
           in the sandbox, which can belong to another scenario.
+
+        agy reads a prompt that starts with ``-`` (for example ``--version``)
+        as an option, and a ``--`` before the prompt does not change that.
+        So such a prompt gets a space in front, as in gemini_cli.py.
         """
+        if prompt.startswith("-"):
+            prompt = " " + prompt
         command = [cli, "-p", prompt, "--dangerously-skip-permissions"]
         if model:
             command += ["--model", model]
