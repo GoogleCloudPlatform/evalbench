@@ -35,7 +35,7 @@ Used for NL2SQL evaluations (DQL, DML, DDL). See the [NL2SQL dataset format](/do
 | Scorer Key | Type | What it Measures |
 |---|---|---|
 | `exact_match` | Deterministic | Whether the generated query's execution result exactly matches the golden query's result. |
-| `recall_match` | Deterministic | Precision and recall between generated and expected results, ignoring `None` and duplicate values. Defaults to recall-based scoring, order-insensitive. |
+| `recall_match` | Deterministic | Precision and recall between generated and expected results, ignoring `None` and duplicate values. Defaults to recall-based scoring, order-insensitive. Scores 0 if either query had an error. |
 | `set_match` | Deterministic | Execution accuracy comparing golden and generated query results, as defined by the BIRD methodology. |
 | `executable_sql` | Deterministic | Whether the generated query runs at all — 100 if it executes without error, 0 if an error is present. Measures syntactic validity independent of correctness. |
 | `returned_sql` | Deterministic | Whether the generated output contains actual SQL rather than only comments or prose. |
