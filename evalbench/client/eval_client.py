@@ -10,10 +10,11 @@ import secrets
 import argparse
 import google.oauth2.id_token
 import google.auth.transport.requests
-from util.config import iter_yaml_config_fields
+from util.config import SETUP_SCRIPT_FILES, iter_yaml_config_fields
 
 _CLIENT_UPLOAD_PREFIX = "client_uploads"
 _CLIENT_DATASET_DIR_PREFIX = "google3/client_uploads/dataset_directory"
+_CLIENT_SETUP_DIR_PREFIX = "google3/client_uploads/setup_directory"
 # Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py (32 MiB).
 _MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 
@@ -68,6 +69,32 @@ def _read_bounded_bytes(path: str, remaining: int, limit: int) -> bytes:
     return content
 
 
+def iter_local_setup_files(setup_dir: str):
+    """Yields relative addresses and local paths for database setup files."""
+    if not setup_dir:
+        return
+    setup_dir = os.fspath(pathlib.Path(setup_dir))
+    if os.path.islink(setup_dir) or not os.path.isdir(setup_dir):
+        return
+    for database in sorted(os.listdir(setup_dir)):
+        database_dir = os.path.join(setup_dir, database)
+        if os.path.islink(database_dir) or not os.path.isdir(database_dir):
+            continue
+        for group in sorted(os.listdir(database_dir)):
+            group_dir = os.path.join(database_dir, group)
+            if os.path.islink(group_dir) or not os.path.isdir(group_dir):
+                continue
+            for name in sorted(os.listdir(group_dir)):
+                if group == "data":
+                    if not name.endswith(".csv"):
+                        continue
+                elif name not in SETUP_SCRIPT_FILES:
+                    continue
+                path = os.path.join(group_dir, name)
+                if not os.path.islink(path) and os.path.isfile(path):
+                    yield f"{database}/{group}/{name}", path
+
+
 def _collect_config_resources(
     config: dict,
     config_dir: str,
@@ -75,7 +102,7 @@ def _collect_config_resources(
     initial_bytes: int = 0,
     max_upload_bytes: int | None = None,
 ) -> tuple[list[eval_config_pb2.Google3Resources], bool]:
-    """Collects local dataset and YAML config files for upload.
+    """Collects local dataset, YAML config, and database setup files for upload.
 
     Rewrites absolute or parent-traversal paths in `config` to safe relative
     resource addresses so the server confines them inside the session directory.
@@ -175,6 +202,22 @@ def _collect_config_resources(
             if dataset_dir != _CLIENT_DATASET_DIR_PREFIX:
                 config["dataset_directory"] = _CLIENT_DATASET_DIR_PREFIX
                 mutated = True
+
+    setup_dir = config.get("setup_directory")
+    if isinstance(setup_dir, str) and setup_dir.strip():
+        local_setup_dir = _resolve_local_path(setup_dir, config_dir)
+        for relative, path in iter_local_setup_files(local_setup_dir):
+            address = f"{_CLIENT_SETUP_DIR_PREFIX}/{relative}"
+            if address in used_addresses:
+                raise ValueError("Duplicate database setup resource address.")
+            content = _read_bounded_bytes(path, limit - total_bytes, limit)
+            total_bytes += len(content)
+            used_addresses.add(address)
+            resources.append(eval_config_pb2.Google3Resources(
+                address=address, content=content,
+            ))
+            config["setup_directory"] = _CLIENT_SETUP_DIR_PREFIX
+            mutated = True
 
     return resources, mutated
 

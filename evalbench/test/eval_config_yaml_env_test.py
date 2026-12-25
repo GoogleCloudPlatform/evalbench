@@ -983,6 +983,34 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
             os.chdir(orig_cwd)
             get_SessionManager().delete_session(sid_rel)
 
+    async def test_setup_directory_must_be_a_session_directory(self):
+        from evalproto import eval_config_pb2
+        from util import get_SessionManager
+
+        for suffix, path, address in (
+            ("outside", self._outside_tmp.name, "uploaded.txt"),
+            ("relative", "setup", "uploaded.txt"),
+            ("file", "uploaded.txt", "uploaded.txt"),
+            ("parent-file", "google3/setup/child", "google3/setup"),
+        ):
+            sid = f"setup-directory-{suffix}-0001"
+            self.addCleanup(get_SessionManager().delete_session, sid)
+            with self.subTest(suffix=suffix):
+                request = eval_config_pb2.EvalConfigRequest(
+                    yaml_config=yaml.safe_dump({"setup_directory": path}).encode(),
+                    resources=[eval_config_pb2.Google3Resources(
+                        address=address, content=b"unused",
+                    )],
+                )
+                with self.assertRaises(grpc.aio.AioRpcError) as err:
+                    await self.stub.EvalConfig(
+                        request, metadata=[("client-rpc-id", sid)]
+                    )
+                self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertFalse(os.path.exists(os.path.join(
+                    self._session_root, sid, address
+                )))
+
     async def test_rejected_yaml_preserves_existing_configuration(self):
         from evalproto import eval_config_pb2
         from util import get_SessionManager

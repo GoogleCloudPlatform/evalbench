@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from evaluator.dataagentevaluator import DataAgentEvaluator
 from evaluator.dataagentorchestrator import DataAgentOrchestrator
-from evaluator import oneshotorchestrator
+from evaluator import interactorchestrator, oneshotorchestrator
 from evaluator.interactorchestrator import InteractOrchestrator
 from evaluator.mcp_readability.orchestrator import McpReadabilityOrchestrator
 from evaluator.oneshotorchestrator import OneShotOrchestrator
@@ -162,6 +162,36 @@ class WorkerContextPropagationTest(unittest.TestCase):
                 call.thread.join(),
                 call.cleanup(reporter.state, None, None),
             ])
+
+    def test_interact_stops_reporter_when_db_setup_fails(self):
+        reporter = Mock()
+        item = Mock(id=1, dialects=["sqlite"], database="db1", query_type="dql")
+        item.copy.return_value = item
+        error = SessionPathConfinementError("Invalid setup path")
+        orch = InteractOrchestrator(
+            {"model_config": "model.yaml"}, {"sqlite": [{}]}, {"setup_directory": "setup"}
+        )
+        orch.report_progress = True
+        with (
+            patch.object(interactorchestrator, "Manager"),
+            patch.object(interactorchestrator.databases, "get_database"),
+            patch.object(interactorchestrator.prompts, "get_generator"),
+            patch.object(interactorchestrator.models, "get_generator"),
+            patch.object(interactorchestrator, "build_db_queue", side_effect=error),
+            patch.object(
+                interactorchestrator, "setup_progress_reporting",
+                return_value=(reporter.thread, reporter.state, reporter.finished, None, None),
+            ),
+            patch.object(interactorchestrator, "cleanup_progress_reporting", reporter.cleanup),
+        ):
+            with self.assertRaises(SessionPathConfinementError) as raised:
+                orch.evaluate([item])
+        self.assertIs(raised.exception, error)
+        self.assertEqual(reporter.mock_calls, [
+            call.finished.set(),
+            call.thread.join(),
+            call.cleanup(reporter.state, None, None),
+        ])
 
     def test_data_agent_evaluator_propagates_rpc_id_var_to_worker_threads(self):
         observed = []

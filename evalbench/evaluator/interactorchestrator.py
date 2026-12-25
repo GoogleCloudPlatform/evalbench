@@ -178,7 +178,11 @@ class InteractOrchestrator(Orchestrator):
                         min(self.sqlexec_runners, sub_dataset_len),
                     )
                     record_successful_setup(progress_reporting)
-                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                except (
+                    CustomClassNotPermittedError,
+                    SecretNotPermittedError,
+                    *CONFINEMENT_ERRORS,
+                ):
                     raise
                 except Exception as e:
                     logging.error(

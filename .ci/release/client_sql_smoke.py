@@ -32,7 +32,7 @@ for _path in (os.path.join(_REPO, "evalbench"),
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from client.eval_client import EvalbenchClient  # noqa: E402
+from client.eval_client import EvalbenchClient, iter_local_setup_files  # noqa: E402
 from evalproto import eval_config_pb2, eval_connect_pb2  # noqa: E402
 from evalproto import eval_request_pb2  # noqa: E402
 from verify_release_smoke import (  # noqa: E402
@@ -42,6 +42,8 @@ from verify_release_smoke import (  # noqa: E402
 # path of that resource in its session directory.
 ROOT = "release_smoke"
 DIALECT = "sqlite"
+SETUP_SOURCE = "datasets/bat/setup"
+SETUP_ADDRESS = f"google3/{ROOT}/setup"
 # Resource address -> repo file. None means the content is in RESOURCES_TEXT.
 RESOURCES = {
     f"{ROOT}/release_smoke.evalset.json":
@@ -59,7 +61,7 @@ CONFIG = {
     # The orchestrator sends read queries only. DML goldens also write
     # CURRENT_TIMESTAMP, so their scores are not fixed.
     "query_types": ["dql"],
-    "setup_directory": "datasets/bat/setup",
+    "setup_directory": SETUP_ADDRESS,
     "model_config": f"{ROOT}/noop_model.yaml",
     "prompt_generator": "NOOPGenerator",
     "num_trials": 1,
@@ -83,6 +85,9 @@ def config_request():
             with open(os.path.join(_REPO, path), "rb") as f:
                 content = f.read()
         request.resources.add(address=address, content=content)
+    for relative, path in iter_local_setup_files(os.path.join(_REPO, SETUP_SOURCE)):
+        with open(path, "rb") as f:
+            request.resources.add(address=f"{SETUP_ADDRESS}/{relative}", content=f.read())
     return request
 
 

@@ -1,4 +1,5 @@
 import contextvars
+import io
 import json
 import datetime
 import logging
@@ -20,6 +21,7 @@ from .context import (
 from .safepath import (
     SessionConfinementContextError,
     SessionPathConfinementError,
+    open_confined_dir,
     read_confined_text,
 )
 from .sessionmgr import SESSION_RESOURCES_PATH
@@ -32,6 +34,10 @@ _yaml_env_expansion_disabled = False
 
 # Matches the gRPC request limit. Container model configs have a lower limit.
 MAX_YAML_RESOURCE_BYTES = 32 * 1024 * 1024
+MAX_SETUP_FILE_BYTES = 32 * 1024 * 1024
+SETUP_SCRIPT_FILES = frozenset({
+    "pre_setup.sql", "setup.sql", "post_setup.sql", "setup.json", "post_setup.json",
+})
 YAML_CONFIG_KEYS = frozenset({
     "model_config",
     "simulated_user_model_config",
@@ -212,6 +218,82 @@ def load_setup_scripts(setup_scripts_directory_path: str):
                 "post_setup.sql"),
         )
     return (pre_setup, setup, post_setup)
+
+
+def load_confined_db_setup(
+    session_dir: str, setup_dir: str, db_name: str,
+    db_type: str, dialect: Optional[str] = None,
+):
+    """Reads database setup files without leaving the caller's session."""
+    parts = (db_name, db_type) if dialect is None else (db_name, db_type, dialect)
+    for part in parts:
+        if (
+            not isinstance(part, str) or not part.strip()
+            or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part
+        ):
+            raise SessionPathConfinementError("Invalid database setup directory name.")
+    db_dir = os.path.join(setup_dir, db_name)
+    scripts_dir = os.path.join(db_dir, db_type)
+    try:
+        os.close(open_confined_dir(session_dir, setup_dir))
+        if dialect and dialect != db_type:
+            dialect_dir = os.path.join(db_dir, dialect)
+            try:
+                os.close(open_confined_dir(session_dir, dialect_dir))
+                scripts_dir = dialect_dir
+            except FileNotFoundError:
+                pass
+
+        def read_optional(filename):
+            try:
+                return read_confined_text(
+                    session_dir, os.path.join(scripts_dir, filename),
+                    max_bytes=MAX_SETUP_FILE_BYTES,
+                )
+            except FileNotFoundError:
+                return None
+
+        def read_sql(filename):
+            return [cmd.strip() for cmd in (read_optional(filename) or "").split(";")
+                    if cmd.strip()]
+
+        pre_setup = read_sql("pre_setup.sql")
+        setup = read_sql("setup.sql")
+        setup_json = read_optional("setup.json")
+        if setup_json is not None:
+            setup.append(setup_json)
+        post_setup_json = read_optional("post_setup.json")
+        if post_setup_json is None:
+            post_setup = read_sql("post_setup.sql")
+        else:
+            items = json.loads(post_setup_json)
+            if not isinstance(items, list):
+                raise SessionPathConfinementError("Expected a list in post_setup.json.")
+            post_setup = [json.dumps(item) for item in items]
+
+        data_dir = os.path.join(db_dir, "data")
+        try:
+            dir_fd = open_confined_dir(session_dir, data_dir)
+        except FileNotFoundError:
+            filenames = []
+        else:
+            try:
+                filenames = sorted(os.listdir(dir_fd))
+            finally:
+                os.close(dir_fd)
+        tables = {}
+        for filename in filenames:
+            if filename.endswith(".csv"):
+                text = read_confined_text(
+                    session_dir, os.path.join(data_dir, filename),
+                    max_bytes=MAX_SETUP_FILE_BYTES,
+                )
+                tables[filename[:-4]] = list(csv.reader(io.StringIO(text, newline="")))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, csv.Error):
+        raise SessionPathConfinementError(
+            "Cannot read database setup files inside the session directory."
+        ) from None
+    return (pre_setup, setup, post_setup), tables
 
 
 def _load_setup_sql(sql_file_path: str):
