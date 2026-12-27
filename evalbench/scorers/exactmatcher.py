@@ -42,7 +42,8 @@ class ExactMatcher(comparator.Comparator):
         if golden_error or generated_error:
             return 0.0, "Golden or generated query had an error."
         # if eval_query result is present, use eval_query to compare rather than execution
-        if golden_eval_result:
+        # an empty golden result counts too: a correct DELETE may leave no rows to find
+        if golden_eval_result or (golden_eval_result in ([], {}) and generated_eval_result):
             score = 100 if golden_eval_result == generated_eval_result else 0
             return score, "Used eval_query to score."
         else:
