@@ -11,6 +11,7 @@ import pytest
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generators.models import agy_cli
+from generators.models.agent_cli import AgentSetupError
 from generators.models.agy_cli import AgyCliGenerator, CLICommand
 
 
@@ -141,7 +142,7 @@ def test_install_from_repo_local_path_installs_directly(
 
 def test_install_from_repo_git_url_clones_then_installs(mock_run, sandbox):
     """A git URL is cloned first, then the clone dir is plugin-installed."""
-    repo_url = "https://github.com/example/agy-skill-pack.git"
+    repo_url = "https://github.com/example/agy-skill-pack.git#v1"
     generator = AgyCliGenerator({})
     generator._setup_skills(
         [{"action": "install_from_repo", "url": repo_url}]
@@ -152,6 +153,7 @@ def test_install_from_repo_git_url_clones_then_installs(mock_run, sandbox):
         if c.args and list(c.args[0][:2]) == ["git", "clone"]
     ]
     assert len(git_calls) == 1
+    assert git_calls[0].args[0][-5:-1] == ["--branch", "v1", "--", repo_url.split("#")[0]]
     clone_target = git_calls[0].args[0][-1]
     expected_clone = os.path.join(
         generator.app_data_dir, ".skill_clones", "agy-skill-pack"
@@ -175,12 +177,11 @@ def test_clone_skill_repo_clears_stale_dir_before_clone(mock_run, sandbox):
     stale = os.path.join(workdir, "agy-skill-pack")
     os.makedirs(stale)
 
-    result = generator._clone_skill_repo(url, workdir, generator._merged_env())
+    generator._setup_skills([url])
 
-    # git is mocked, so nothing recreates the dir -- its absence is proof the
-    # pre-clone rmtree ran.
+    # The mocked clone does not recreate the directory.
     assert not os.path.exists(stale)
-    assert result == stale
+    assert _install_calls(mock_run)[0].args[0][-1] == stale
     git_calls = [
         c for c in mock_run.call_args_list
         if c.args and list(c.args[0][:2]) == ["git", "clone"]
@@ -188,21 +189,42 @@ def test_clone_skill_repo_clears_stale_dir_before_clone(mock_run, sandbox):
     assert len(git_calls) == 1
 
 
-def test_clone_skill_repo_timeout_returns_none(mock_run, sandbox, caplog):
-    """A clone that exceeds the timeout returns None (skipping the skill)
-    rather than propagating TimeoutExpired, and logs an error."""
-    generator = AgyCliGenerator({})
-    workdir = os.path.join(generator.app_data_dir, ".skill_clones")
-    os.makedirs(workdir, exist_ok=True)
+@pytest.mark.parametrize("failure, reason", [
+    (subprocess.TimeoutExpired("git clone", 120), "clone timed out after 120s"),
+    (subprocess.CompletedProcess([], 128, stderr="private"), "clone failed (exit 128)"),
+    (FileNotFoundError("private"), "FileNotFoundError"),
+])
+def test_clone_failure_stops_before_install(mock_run, sandbox, failure, reason):
+    mock_run.side_effect = [failure]
+    url = "https://example.org/private.git"
+    with pytest.raises(AgentSetupError) as exc:
+        AgyCliGenerator({"setup": {"skills": [url, "next"]}})
 
-    url = "https://github.com/example/agy-skill-pack.git"
-    mock_run.side_effect = subprocess.TimeoutExpired(cmd="git clone", timeout=120)
+    assert reason in str(exc.value)
+    assert "private" not in str(exc.value)
+    assert not _install_calls(mock_run)
 
-    with caplog.at_level(logging.ERROR):
-        result = generator._clone_skill_repo(url, workdir, generator._merged_env())
 
-    assert result is None
-    assert any("timed out" in r.getMessage() for r in caplog.records)
+@pytest.mark.parametrize("failure, reason", [
+    (subprocess.TimeoutExpired("agy", 120), "installation timed out after 120s"),
+    (subprocess.CompletedProcess([], 2, stderr="private"), "installation failed (exit 2)"),
+])
+def test_failed_install_stops_at_first_error(mock_run, sandbox, failure, reason):
+    mock_run.side_effect = [subprocess.CompletedProcess([], 0), failure]
+    with pytest.raises(AgentSetupError) as exc:
+        AgyCliGenerator({"setup": {"skills": ["first", "/private", "next"]}})
+
+    assert "agy_cli setup.skills[1]" in str(exc.value)
+    assert reason in str(exc.value)
+    assert "private" not in str(exc.value)
+    assert len(_install_calls(mock_run)) == 2
+    assert mock_run.call_args.kwargs["timeout"] == 120
+
+
+def test_install_from_repo_requires_target(mock_run, sandbox):
+    with pytest.raises(AgentSetupError, match="requires a URL or path"):
+        AgyCliGenerator({"setup": {"skills": [{"action": "install_from_repo"}]}})
+    mock_run.assert_not_called()
 
 
 def test_unsupported_skill_action_is_logged_not_executed(

@@ -329,9 +329,11 @@ operational differences:
 * For Google APIs, ensure `authProviderType: google_credentials` is set and ADC is active.
 
 ### Skill / Plugin Not Loaded
-* Inspect setup logs for `agy plugin install '<target>' failed` for the exit code
-  and stderr. Ensure the target directory contains a valid manifest (`plugin.json`
-  or `gemini-extension.json`).
+* If a repository clone or `agy plugin install` fails, EvalBench stops before
+  the first agent turn. Each command has a 120-second timeout.
+* Check the `setup.skills` entry in the error message. For example,
+  `setup.skills[0]` identifies the first entry. Verify that the target directory
+  contains a valid `plugin.json` or `gemini-extension.json`.
 * Confirm the plugin registered in
   `<fake_home>/.gemini/config/import_manifest.json`.
 

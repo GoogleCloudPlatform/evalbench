@@ -1,4 +1,4 @@
-from .agent_cli import AgentCliGenerator, write_owner_only_file
+from .agent_cli import AgentCliGenerator, AgentSetupError, write_owner_only_file
 from . import mcp_client
 from .tool_naming import canonicalize_claude_tool_name
 import subprocess
@@ -221,7 +221,8 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
         skills_dir_path = self.setup_config.get("skills_dir")
         if skills_dir_path:
-            self._setup_skills_from_dir(skills_dir_path)
+            with self._plugin_setup("setup.skills_dir"):
+                self._register_marketplace_plugin(os.path.abspath(skills_dir_path))
 
     def _setup_mcp_servers(self, mcp_servers_config):
         """Configures MCP servers for Claude Code.
@@ -285,21 +286,17 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             self.claude_config_dir, "plugins", "marketplaces")
         os.makedirs(marketplaces_dir, exist_ok=True)
 
-        for mcp_config in mcp_servers:
+        for index, mcp_config in enumerate(mcp_servers):
             if not isinstance(mcp_config, dict):
                 logging.warning(f"Unsupported MCP server config: {mcp_config}")
                 continue
             action = mcp_config.get("action")
             url = mcp_config.get("url")
-            if action != "install_from_repo" or not url:
-                logging.warning(
-                    f"Unsupported MCP server config: {mcp_config}. When "
-                    "'mcp_servers' is a list, each entry must use "
-                    "'action: install_from_repo' with 'url'.")
+            if action != "install_from_repo":
+                logging.warning("Unsupported MCP server action: %r", action)
                 continue
-            marketplace_dir = self._clone_marketplace_repo(
-                url, marketplaces_dir, setup_env)
-            if marketplace_dir:
+            with self._plugin_setup(f"setup.mcp_servers[{index}]"):
+                marketplace_dir = self._clone_plugin_repo(url, marketplaces_dir, setup_env)
                 self._register_marketplace_plugin(
                     marketplace_dir,
                     plugin_name=mcp_config.get("plugin"),
@@ -505,58 +502,18 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             self.claude_config_dir, "plugins", "marketplaces")
         os.makedirs(marketplaces_dir, exist_ok=True)
 
-        for skill_config in skills:
+        for index, skill_config in enumerate(skills):
             if not isinstance(skill_config, dict):
                 logging.warning(f"Unsupported skill config: {skill_config}")
                 continue
             action = skill_config.get("action")
             url = skill_config.get("url")
-            if action != "install_from_repo" or not url:
-                logging.warning(
-                    f"Unsupported skill config: {skill_config}. "
-                    "Only 'action: install_from_repo' with 'url' is supported.")
+            if action != "install_from_repo":
+                logging.warning("Unsupported skill action: %r", action)
                 continue
-            marketplace_dir = self._clone_marketplace_repo(
-                url, marketplaces_dir, setup_env)
-            if marketplace_dir:
+            with self._plugin_setup(f"setup.skills[{index}]"):
+                marketplace_dir = self._clone_plugin_repo(url, marketplaces_dir, setup_env)
                 self._register_marketplace_plugin(marketplace_dir, env=setup_env)
-
-    def _setup_skills_from_dir(self, skills_dir_path: str):
-        """Registers a local plugin marketplace directory in settings.json."""
-        if not os.path.isdir(skills_dir_path):
-            logging.warning(f"Skills directory not found: {skills_dir_path}")
-            return
-        self._register_marketplace_plugin(os.path.abspath(skills_dir_path))
-
-    def _clone_marketplace_repo(
-        self, url: str, marketplaces_dir: str, env: dict
-    ) -> str | None:
-        """Clones a plugin marketplace repo. Supports `<url>#<tag>` for version pinning."""
-        clone_url, _, version_tag = url.partition("#")
-        repo_name = re.sub(r"\.git$", "", clone_url.rstrip("/").split("/")[-1])
-        clone_target = os.path.join(marketplaces_dir, repo_name)
-        if os.path.exists(clone_target):
-            shutil.rmtree(clone_target)
-
-        cmd = ["git", "clone", "--depth", "1"]
-        if version_tag:
-            cmd.extend(["--branch", version_tag])
-        cmd.extend([clone_url, clone_target])
-
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, check=False,
-                env=env, timeout=120,
-            )
-            if result.returncode != 0:
-                logging.error(
-                    f"Failed to clone repo '{url}': {result.stderr.strip()}")
-                return None
-            logging.info(f"Cloned plugin marketplace '{url}' to {clone_target}")
-            return clone_target
-        except subprocess.TimeoutExpired:
-            logging.error(f"Cloning repo '{url}' timed out")
-            return None
 
     def _register_marketplace_plugin(
         self, marketplace_dir: str, plugin_name: str | None = None,
@@ -574,40 +531,30 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         """
         marketplace_json_path = os.path.join(
             marketplace_dir, ".claude-plugin", "marketplace.json")
-        if not os.path.exists(marketplace_json_path):
-            logging.warning(
-                f"No .claude-plugin/marketplace.json in {marketplace_dir}; "
-                "cannot register as plugin marketplace.")
-            return
-
         try:
             with open(marketplace_json_path, "r", encoding="utf-8") as f:
                 marketplace_data = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
-            logging.warning(f"Failed to read {marketplace_json_path}: {e}")
-            return
+        except OSError:
+            raise AgentSetupError("Cannot read .claude-plugin/marketplace.json") from None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise AgentSetupError("Invalid JSON in marketplace.json") from None
 
+        if not isinstance(marketplace_data, dict):
+            raise AgentSetupError("Expected a JSON object in marketplace.json")
         marketplace_name = marketplace_data.get("name")
-        plugins = marketplace_data.get("plugins") or []
-        if not marketplace_name or not plugins:
-            logging.warning(
-                f"marketplace.json missing 'name' or 'plugins': {marketplace_json_path}")
-            return
+        plugins = marketplace_data.get("plugins")
+        if not isinstance(marketplace_name, str) or not marketplace_name.strip():
+            raise AgentSetupError("Missing marketplace name in marketplace.json")
+        if not isinstance(plugins, list) or not plugins:
+            raise AgentSetupError("Expected a nonempty plugins list in marketplace.json")
 
-        plugin_names = [
-            (p.get("name") if isinstance(p, dict) else str(p)) for p in plugins
-        ]
-        if plugin_name:
-            if plugin_name not in plugin_names:
-                logging.warning(
-                    f"Plugin '{plugin_name}' not found in {marketplace_json_path}; "
-                    f"available: {plugin_names}")
-                return
-        else:
+        plugin_names = [p.get("name") if isinstance(p, dict) else p for p in plugins]
+        if plugin_name is None:
             plugin_name = plugin_names[0]
-        if not plugin_name:
-            logging.warning(f"First plugin entry has no name in {marketplace_json_path}")
-            return
+        if not isinstance(plugin_name, str) or not plugin_name.strip():
+            raise AgentSetupError("Missing plugin name in marketplace.json")
+        if plugin_name not in plugin_names:
+            raise AgentSetupError("Requested plugin not found in marketplace.json")
 
         settings_path = os.path.join(self.claude_config_dir, "settings.json")
         settings = {}
@@ -658,17 +605,17 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # auth error if credentials are not ready, which is expected).
         init_command = cli_base_cmd + ["-p", "initialize_session"]
         logging.info(f"Initializing Claude Code state: {' '.join(init_command)}")
-        self._execute_cli_command(init_command, env=env)
+        self._execute_cli_command(
+            init_command, env=env, timeout_seconds=self.PLUGIN_SETUP_TIMEOUT_SECONDS
+        )
 
         # Now run the actual install command
         install_command = cli_base_cmd + ["plugins", "install", plugin_id]
-        logging.info(f"Synchronously installing plugin: {' '.join(install_command)}")
-
-        result = self._execute_cli_command(install_command, env=env)
-        if result.returncode != 0:
-            logging.error(f"Failed to install plugin '{plugin_id}': {result.stderr}")
-        else:
-            logging.info(f"Successfully installed plugin '{plugin_id}'")
+        result = self._execute_cli_command(
+            install_command, env=env, timeout_seconds=self.PLUGIN_SETUP_TIMEOUT_SECONDS
+        )
+        self._check_plugin_install(result.returncode)
+        logging.info("Successfully installed plugin '%s'", plugin_id)
 
     def generate_internal(self, cli_cmd, timeout_seconds=None):
         if not isinstance(cli_cmd, CLICommand):

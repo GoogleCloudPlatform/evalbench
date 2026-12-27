@@ -1,4 +1,5 @@
 from abc import abstractmethod
+from contextlib import contextmanager
 import subprocess
 from typing import Optional
 
@@ -85,6 +86,14 @@ def write_owner_only_file(
         os.close(dir_fd)
 
 
+class AgentSetupError(RuntimeError):
+    """A required dependency failed before the first agent turn.
+
+    The Eval RPC returns the message to the caller. Do not include repository
+    URLs, local paths, or subprocess output.
+    """
+
+
 class AgentCliGenerator(QueryGenerator):
     """Shared base for CLI-driven agent generators (gemini_cli, claude_code,
     codex_cli, agy_cli, agent_grpc_proxy).
@@ -96,6 +105,58 @@ class AgentCliGenerator(QueryGenerator):
     Membership in this class is what ``AgentEvaluator`` keys off of, so a new
     CLI generator only needs to subclass this -- no evaluator changes.
     """
+
+    PLUGIN_SETUP_TIMEOUT_SECONDS = 120
+
+    @contextmanager
+    def _plugin_setup(self, source: str):
+        """Identify the failed plugin by its config entry, not its contents."""
+        try:
+            yield
+        except AgentSetupError as e:
+            raise AgentSetupError(f"{self.name} {source}: {e}") from e
+        except OSError as e:
+            raise AgentSetupError(
+                f"{self.name} {source}: plugin setup failed ({type(e).__name__})"
+            ) from None
+
+    def _clone_plugin_repo(self, url: str, workdir: str, env: dict) -> str:
+        """Clone a plugin repository, optionally pinned to a branch or tag."""
+        if not isinstance(url, str) or not url.strip():
+            raise AgentSetupError("install_from_repo requires a URL")
+        clone_url, _, ref = url.partition("#")
+        repo_name = clone_url.rstrip("/").split("/")[-1].removesuffix(".git")
+        if repo_name in ("", ".", ".."):
+            raise AgentSetupError("Invalid plugin repository name")
+        target = os.path.join(workdir, repo_name)
+        if os.path.exists(target):
+            shutil.rmtree(target)
+
+        cmd = ["git", "clone", "--depth", "1"]
+        if ref:
+            cmd.extend(["--branch", ref])
+        cmd.extend(["--", clone_url, target])
+        try:
+            result = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=env, timeout=self.PLUGIN_SETUP_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise AgentSetupError(
+                f"Plugin clone timed out after {self.PLUGIN_SETUP_TIMEOUT_SECONDS}s"
+            ) from None
+        if result.returncode != 0:
+            raise AgentSetupError(f"Plugin clone failed (exit {result.returncode})")
+        return target
+
+    def _check_plugin_install(self, returncode: int) -> None:
+        # Both CLI wrappers translate subprocess.TimeoutExpired to exit 124.
+        if returncode == 124:
+            raise AgentSetupError(
+                f"Plugin installation timed out after {self.PLUGIN_SETUP_TIMEOUT_SECONDS}s"
+            )
+        if returncode != 0:
+            raise AgentSetupError(f"Plugin installation failed (exit {returncode})")
 
     @staticmethod
     def _is_shared_sandbox() -> bool:

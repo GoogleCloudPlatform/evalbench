@@ -8,6 +8,7 @@ import pytest
 # Add parent directory to path so we can import generators
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from generators.models.agent_cli import AgentSetupError
 from generators.models.claude_code import ClaudeCodeGenerator
 
 
@@ -54,7 +55,7 @@ def test_setup_triggers_plugin_install(mock_isdir, mock_copy, mock_makedirs, mon
     with (
         patch('generators.models.claude_code.open', side_effect=mock_open_side_effect),
         patch('generators.models.claude_code.os.path.exists', side_effect=mock_exists_side_effect),
-        patch.object(ClaudeCodeGenerator, '_clone_marketplace_repo', return_value="/fake/real_home/.claude/plugins/marketplaces/repo") as mock_clone,
+        patch.object(ClaudeCodeGenerator, '_clone_plugin_repo', return_value="/fake/real_home/.claude/plugins/marketplaces/repo") as mock_clone,
         patch.object(ClaudeCodeGenerator, '_install_plugin') as mock_install
     ):
         ClaudeCodeGenerator(config)
@@ -75,7 +76,8 @@ def test_install_plugin_runs_init_and_install(mock_open, mock_makedirs, monkeypa
     generator = ClaudeCodeGenerator({"model": "claude-opus-4-6"})
 
     with patch.object(generator, '_execute_cli_command') as mock_execute:
-        mock_execute.return_value = MagicMock(returncode=0)
+        # The initialization probe can fail before authentication is ready.
+        mock_execute.side_effect = [MagicMock(returncode=1), MagicMock(returncode=0)]
 
         generator._install_plugin("my-plugin")
 
@@ -91,6 +93,62 @@ def test_install_plugin_runs_init_and_install(mock_open, mock_makedirs, monkeypa
         assert "plugins" in second_call_args
         assert "install" in second_call_args
         assert "my-plugin" in second_call_args
+
+
+@pytest.fixture
+def marketplace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = tmp_path / "marketplace" / ".claude-plugin"
+    directory.mkdir(parents=True)
+    return directory / "marketplace.json"
+
+
+@pytest.mark.parametrize("code, reason", [
+    (1, "installation failed (exit 1)"),
+    (124, "installation timed out after 120s"),
+])
+def test_local_plugin_failure_stops_setup(marketplace, code, reason):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
+    config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
+    with patch.object(ClaudeCodeGenerator, "_execute_cli_command") as execute:
+        execute.side_effect = [MagicMock(returncode=0), MagicMock(returncode=code, stderr="private")]
+        with pytest.raises(AgentSetupError) as exc:
+            ClaudeCodeGenerator(config)
+
+    assert "claude_code setup.skills_dir" in str(exc.value)
+    assert reason in str(exc.value)
+    assert "private" not in str(exc.value)
+    assert all(call.kwargs["timeout_seconds"] == 120 for call in execute.call_args_list)
+
+
+@pytest.mark.parametrize("content, reason", [
+    (None, "Cannot read"),
+    ("{", "Invalid JSON"),
+    ("[]", "JSON object"),
+    ('{"plugins": ["demo"]}', "Missing marketplace name"),
+    ('{"name": "repo", "plugins": []}', "nonempty plugins list"),
+    ('{"name": "repo", "plugins": [{}]}', "Missing plugin name"),
+])
+def test_invalid_marketplace_stops_before_install(marketplace, content, reason):
+    if content is not None:
+        marketplace.write_text(content)
+    with patch.object(ClaudeCodeGenerator, "_install_plugin") as install:
+        with pytest.raises(AgentSetupError, match=reason):
+            ClaudeCodeGenerator({"setup": {"skills_dir": str(marketplace.parent.parent)}})
+        install.assert_not_called()
+
+
+def test_missing_mcp_plugin_does_not_install_first_plugin(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "other"}]}')
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "plugin": "demo"}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo", return_value=str(marketplace.parent.parent)),
+        patch.object(ClaudeCodeGenerator, "_install_plugin") as install,
+        pytest.raises(AgentSetupError, match=r"setup.mcp_servers\[0\]: Requested plugin not found"),
+    ):
+        ClaudeCodeGenerator({"setup": {"mcp_servers": [entry]}})
+    install.assert_not_called()
 
 
 TOOL_USE_EVENT = {
