@@ -28,6 +28,7 @@ from reporting import get_reporters
 import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import (
+    InvalidContainerModelError,
     allow_yaml_env_var,
     update_google3_relative_paths,
     set_session_configs,
@@ -1700,10 +1701,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except (
+            InvalidContainerModelError,
             gcp_data_engineering_agent.InvalidDeaConfigError,
             gcp_data_engineering_agent.InvalidDeaConfigTypeError,
         ) as e:
-            logging.warning(f"Eval rejected invalid DEA config: {e}")
+            logging.warning(f"Eval rejected invalid generator config: {e}")
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)

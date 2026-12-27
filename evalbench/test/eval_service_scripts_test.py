@@ -87,6 +87,7 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
             (eval_service.class_loader.CustomClassNotPermittedError, status.PERMISSION_DENIED),
             (eval_service.secretauth.SecretNotPermittedError, status.PERMISSION_DENIED),
             (dea.LocalModelEnvNotPermittedError, status.PERMISSION_DENIED),
+            (eval_service.InvalidContainerModelError, status.INVALID_ARGUMENT),
             (dea.InvalidDeaConfigError, status.INVALID_ARGUMENT),
             (dea.InvalidDeaConfigTypeError, status.INVALID_ARGUMENT),
             (eval_service.mcp_tools.McpToolsNotPermittedError, status.PERMISSION_DENIED),

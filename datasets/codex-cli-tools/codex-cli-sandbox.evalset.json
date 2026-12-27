@@ -1,0 +1,10 @@
+{
+  "scenarios": [
+    {
+      "id": "list-sample-instances",
+      "starting_prompt": "Use the cloud-sql MCP server's list_instances tool for project example-project. Return the instance name and state. Do not use the shell or change any resources.",
+      "expected_trajectory": ["cloud-sql__list_instances"],
+      "max_turns": 1
+    }
+  ]
+}

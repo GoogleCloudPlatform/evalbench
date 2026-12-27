@@ -7,10 +7,33 @@ import yaml
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.types import TextContent, Tool, ToolAnnotations
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger(__name__)
+
+
+def _build_tools(server_config: list[dict]) -> list[Tool]:
+    """Builds MCP Tool definitions from configured fake_mcp_tools entries."""
+    tools = []
+    for t in server_config:
+        raw_annotations = t.get("annotations")
+        if raw_annotations is None:
+            annotations = None
+        elif isinstance(raw_annotations, dict):
+            annotations = ToolAnnotations(**raw_annotations)
+        else:
+            raise ValueError(
+                f"Tool '{t.get('name', '<unknown>')}' annotations must be a mapping"
+            )
+        tools.append(Tool(
+            name=t["name"],
+            description=t.get("description", ""),
+            inputSchema=t.get(
+                "parameters", {"type": "object", "properties": {}}),
+            annotations=annotations,
+        ))
+    return tools
 
 
 async def run_server(args):
@@ -26,14 +49,7 @@ async def run_server(args):
         logger.warning(
             f"No fake tools found for server '{args.server_name}' in '{args.config}'")
 
-    tools = []
-    for t in server_config:
-        tools.append(Tool(
-            name=t["name"],
-            description=t.get("description", ""),
-            inputSchema=t.get(
-                "parameters", {"type": "object", "properties": {}})
-        ))
+    tools = _build_tools(server_config)
 
     app = Server(args.server_name)
 
