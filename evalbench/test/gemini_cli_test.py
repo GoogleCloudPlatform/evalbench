@@ -8,6 +8,7 @@ import pytest
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from generators.models.agent_cli import AgentSetupError
 from generators.models.gemini_cli import GeminiCliGenerator
 from util.safepath import SessionPathConfinementError
 
@@ -112,6 +113,7 @@ def test_setup_skill_dict_link(
     mock_exists,
     mock_run,
     monkeypatch,
+    setup_run,
 ):
     real_home = "/fake/real_home"
     mock_exists.return_value = False
@@ -136,8 +138,8 @@ def test_setup_skill_dict_link(
     ):
         GeminiCliGenerator(config)
 
-    assert mock_run.call_count == 3
-    calls = [call[0][0] for call in mock_run.call_args_list]
+    assert mock_run.call_count == 2
+    setup_run.assert_called_once()
 
     expected_cmd = [
         "npm",
@@ -150,7 +152,7 @@ def test_setup_skill_dict_link(
         "/path/to/my-skill",
         "--consent",
     ]
-    assert expected_cmd in calls
+    assert setup_run.call_args.args[0] == expected_cmd
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
@@ -159,6 +161,7 @@ def test_setup_skill_dict_install_by_path(
     mock_exists,
     mock_run,
     monkeypatch,
+    setup_run,
 ):
     real_home = "/fake/real_home"
     mock_exists.return_value = False
@@ -183,8 +186,8 @@ def test_setup_skill_dict_install_by_path(
     ):
         GeminiCliGenerator(config)
 
-    assert mock_run.call_count == 3
-    calls = [call[0][0] for call in mock_run.call_args_list]
+    assert mock_run.call_count == 2
+    setup_run.assert_called_once()
 
     expected_cmd = [
         "npm",
@@ -197,7 +200,7 @@ def test_setup_skill_dict_install_by_path(
         "/path/to/my-skill",
         "--consent",
     ]
-    assert expected_cmd in calls
+    assert setup_run.call_args.args[0] == expected_cmd
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
@@ -206,6 +209,7 @@ def test_setup_skill_dict_install_by_name(
     mock_exists,
     mock_run,
     monkeypatch,
+    setup_run,
 ):
     real_home = "/fake/real_home"
     mock_exists.return_value = False
@@ -230,8 +234,8 @@ def test_setup_skill_dict_install_by_name(
     ):
         GeminiCliGenerator(config)
 
-    assert mock_run.call_count == 3
-    calls = [call[0][0] for call in mock_run.call_args_list]
+    assert mock_run.call_count == 2
+    setup_run.assert_called_once()
 
     expected_cmd = [
         "npm",
@@ -244,7 +248,7 @@ def test_setup_skill_dict_install_by_name(
         "my-skill-package",
         "--consent",
     ]
-    assert expected_cmd in calls
+    assert setup_run.call_args.args[0] == expected_cmd
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
@@ -253,6 +257,7 @@ def test_setup_skill_dict_enable(
     mock_exists,
     mock_run,
     monkeypatch,
+    setup_run,
 ):
     real_home = "/fake/real_home"
     mock_exists.return_value = False
@@ -277,8 +282,8 @@ def test_setup_skill_dict_enable(
     ):
         GeminiCliGenerator(config)
 
-    assert mock_run.call_count == 3
-    calls = [call[0][0] for call in mock_run.call_args_list]
+    assert mock_run.call_count == 2
+    setup_run.assert_called_once()
 
     expected_cmd = [
         "npm",
@@ -290,7 +295,7 @@ def test_setup_skill_dict_enable(
         "enable",
         "my-skill",
     ]
-    assert expected_cmd in calls
+    assert setup_run.call_args.args[0] == expected_cmd
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
@@ -299,6 +304,7 @@ def test_setup_skill_dict_disable(
     mock_exists,
     mock_run,
     monkeypatch,
+    setup_run,
 ):
     real_home = "/fake/real_home"
     mock_exists.return_value = False
@@ -323,8 +329,8 @@ def test_setup_skill_dict_disable(
     ):
         GeminiCliGenerator(config)
 
-    assert mock_run.call_count == 3
-    calls = [call[0][0] for call in mock_run.call_args_list]
+    assert mock_run.call_count == 2
+    setup_run.assert_called_once()
 
     expected_cmd = [
         "npm",
@@ -336,7 +342,7 @@ def test_setup_skill_dict_disable(
         "disable",
         "my-skill",
     ]
-    assert expected_cmd in calls
+    assert setup_run.call_args.args[0] == expected_cmd
 
 
 def _cli_args(tmp_path, monkeypatch, *, resume, session_id, prompt="hello"):
@@ -529,6 +535,126 @@ def _make_skill_test_generator(tmp_path, monkeypatch, work_dir=None, real_home=N
     monkeypatch.setenv("HOME", str(real_home))
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     return GeminiCliGenerator({}), real_home, work_dir / ".venv" / "fake_home" / ".gemini" / "skills"
+
+
+@pytest.fixture
+def setup_run():
+    with patch.object(GeminiCliGenerator, "_run_setup_command") as run:
+        yield run
+
+
+def test_extension_failure_stops_setup_at_original_config_index(
+    tmp_path, monkeypatch, setup_run,
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    config = {
+        "gemini_cli_version": "gemini-cli@0.36.0",
+        "setup": {
+            "extensions": {
+                "https://example.org/z": {},
+                "https://example.org/a-private": {"settings": {"OPTION": "private"}},
+            },
+            "skills": [{"action": "enable", "name": "next"}],
+        },
+    }
+    setup_run.side_effect = AgentSetupError("Extension installation failed (exit 2)")
+    with (
+        patch.object(GeminiCliGenerator, "_setup_npm_auth"),
+        patch("generators.models.gemini_cli.subprocess.run", side_effect=OSError("list failed")),
+        pytest.raises(AgentSetupError) as exc,
+    ):
+        GeminiCliGenerator(config)
+
+    assert str(exc.value) == "gemini_cli setup.extensions[1]: Extension installation failed (exit 2)"
+    setup_run.assert_called_once()
+    cmd, operation, env = setup_run.call_args.args
+    assert cmd[-4:] == ["install", "https://example.org/a-private", "--consent", "--skip-settings"]
+    assert operation == "Extension installation"
+    assert env["OPTION"] == "private"
+    assert setup_run.call_args.kwargs == {"timeout": 300, "input_text": "\n" * 10}
+
+
+@pytest.mark.parametrize("target", [None, " ", "--help", {}])
+def test_extension_requires_a_target_before_cleanup(tmp_path, monkeypatch, setup_run, target):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    with (
+        patch("generators.models.gemini_cli.subprocess.run") as run,
+        pytest.raises(AgentSetupError, match=r"setup.extensions\[1\]: Expected an extension"),
+    ):
+        generator._install_extensions(["first", target])
+    run.assert_not_called()
+    setup_run.assert_not_called()
+
+
+def test_extension_list_skips_installed_and_duplicate_targets(tmp_path, monkeypatch, setup_run):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    generator.gemini_cli_version = "gemini-cli@0.36.0"
+    generator.setup_config = {"extensions": ["https://example.org/widget.git", "new", "new"]}
+    with patch("generators.models.gemini_cli.subprocess.run") as run:
+        run.side_effect = [
+            MagicMock(returncode=0, stdout="✓ widget (1.0)\n✓ old (1.0)"),
+            OSError("cleanup failed"),
+        ]
+        generator._install_extensions(generator.setup_config["extensions"])
+    assert "uninstall" in run.call_args.args[0]
+    setup_run.assert_called_once()
+    assert "new" in setup_run.call_args.args[0]
+    assert generator.create_command("gemini-cli", "hello").prompt == "hello"
+
+
+@pytest.mark.parametrize("skill", [
+    {"action": "install", "name": "private"},
+    {"action": "link", "path": "/private"},
+    {"action": "enable", "name": "private"},
+])
+def test_required_skill_action_stops_at_first_failure(tmp_path, monkeypatch, setup_run, skill):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    other = {"action": "enable", "name": "other"}
+    setup_run.side_effect = [None, AgentSetupError("command failed")]
+    with pytest.raises(AgentSetupError) as exc:
+        generator._setup_skills([other, skill, other])
+
+    assert str(exc.value) == "gemini_cli setup.skills[1]: command failed"
+    assert setup_run.call_count == 2
+    assert setup_run.call_args.args[1] == f"Skill {skill['action']}"
+    assert setup_run.call_args.kwargs["timeout"] == 120
+
+
+@pytest.mark.parametrize("skill", [
+    {"action": "link", "name": "missing-path"},
+    {"action": "install", "path": " "},
+    {"action": "enable", "name": "--help"},
+])
+def test_required_skill_action_needs_a_target(tmp_path, monkeypatch, setup_run, skill):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    with pytest.raises(AgentSetupError, match=r"setup.skills\[0\].*requires"):
+        generator._setup_skills([skill])
+    setup_run.assert_not_called()
+
+
+def test_skill_cleanup_failures_do_not_stop_setup(tmp_path, monkeypatch, setup_run):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    setup_run.side_effect = [AgentSetupError("failed"), AgentSetupError("timed out"), None]
+    generator._setup_skills([
+        {"action": "disable", "name": "old"},
+        {"action": "uninstall", "name": "old"},
+        {"action": "install", "name": "new"},
+    ])
+    assert "new" in setup_run.call_args.args[0]
+
+
+def test_skill_copy_error_stops_setup_without_paths(tmp_path, monkeypatch):
+    generator, real_home, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    (real_home / ".gemini" / "skills" / "private").mkdir(parents=True)
+    with (
+        patch("generators.models.gemini_cli.shutil.copytree", side_effect=OSError("private")),
+        pytest.raises(AgentSetupError) as exc,
+    ):
+        generator._setup_skills(["private"])
+    assert "gemini_cli setup.skills[0]" in str(exc.value)
+    assert "private" not in str(exc.value)
 
 
 @pytest.mark.parametrize("bad_name", [
@@ -839,7 +965,7 @@ def test_setup_skills_allows_internal_file_symlink_and_replaces_existing_dir(
     assert (existing_dest / "scripts" / "bin" / "run").read_text() == "echo ok"
 
 
-def test_setup_skills_replaces_file_skips_same_path_and_ignores_missing(
+def test_setup_skills_replaces_file_skips_same_path_and_fails_on_missing(
     tmp_path, monkeypatch
 ):
     generator, real_home, fake_skills_dir = _make_skill_test_generator(tmp_path, monkeypatch)
@@ -849,7 +975,8 @@ def test_setup_skills_replaces_file_skips_same_path_and_ignores_missing(
 
     dest = fake_skills_dir / "my-skill"
     dest.write_text("not a directory")
-    generator._setup_skills(["my-skill", "nonexistent-skill"])
+    with pytest.raises(AgentSetupError, match=r"setup.skills\[1\]: Requested skill not found"):
+        generator._setup_skills(["my-skill", "nonexistent-skill"])
     assert dest.is_dir()
     assert (dest / "SKILL.md").read_text() == "# Skill"
 

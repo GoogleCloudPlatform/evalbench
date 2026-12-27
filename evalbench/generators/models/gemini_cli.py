@@ -1,5 +1,5 @@
 from . import mcp_client
-from .agent_cli import AgentCliGenerator
+from .agent_cli import AgentCliGenerator, AgentSetupError
 from .tool_naming import canonicalize_gemini_tool_name
 import subprocess
 import os
@@ -395,8 +395,15 @@ class GeminiCliGenerator(AgentCliGenerator):
         setup_env = os.environ.copy()
         setup_env.update(self.env)
 
-        for skill_config in skills:
-            if isinstance(skill_config, str):
+        for index, skill_config in enumerate(skills):
+            with self._plugin_setup(f"setup.skills[{index}]"):
+                if isinstance(skill_config, dict):
+                    self._setup_skill_action(skill_config, setup_env)
+                    continue
+                if not isinstance(skill_config, str):
+                    logging.warning("Unsupported skill config at setup.skills[%d]", index)
+                    continue
+
                 skill_name = skill_config
                 real_skill_path, fake_skill_path = (
                     self._resolve_string_skill_paths(
@@ -407,10 +414,7 @@ class GeminiCliGenerator(AgentCliGenerator):
                 try:
                     real_skill_stat = os.lstat(real_skill_path)
                 except FileNotFoundError:
-                    logging.warning(
-                        f"Requested skill '{skill_name}' not found at {real_skill_path}."
-                    )
-                    continue
+                    raise AgentSetupError("Requested skill not found") from None
                 except OSError as e:
                     raise SessionPathConfinementError(
                         f"Unable to inspect skill path: {skill_name!r}"
@@ -426,106 +430,54 @@ class GeminiCliGenerator(AgentCliGenerator):
 
                 self._validate_skill_tree(real_skill_path)
 
-                logging.info(f"Syncing skill: {skill_name}")
+                logging.info("Copying setup.skills[%d]", index)
                 if os.path.exists(fake_skill_path):
                     if os.path.isdir(fake_skill_path):
                         shutil.rmtree(fake_skill_path)
                     else:
                         os.unlink(fake_skill_path)
-                try:
-                    shutil.copytree(real_skill_path, fake_skill_path)
-                except Exception as e:
-                    logging.error(f"Failed to copy skill {skill_name}: {e}")
+                shutil.copytree(real_skill_path, fake_skill_path)
 
-            elif isinstance(skill_config, dict):
-                action = skill_config.get("action")
-                path = skill_config.get("path")
-                name = skill_config.get("name")
+    def _setup_skill_action(self, skill: dict, env: dict) -> None:
+        action = skill.get("action")
+        if action == "link":
+            target = skill.get("path")
+        elif action == "install":
+            target = skill.get("path") or skill.get("name")
+        elif action in ("enable", "disable", "uninstall"):
+            target = skill.get("name")
+        else:
+            logging.warning("Unsupported skill action")
+            return
 
-                cmd = None
-                if action == "link" and path:
-                    logging.info(f"Linking skill from path: {path}")
-                    cmd = [
-                        "npm",
-                        "exec",
-                        "--yes",
-                        self.gemini_cli_version,
-                        "--",
-                        "skills",
-                        "link",
-                        path,
-                        "--consent",
-                    ]
-                elif action == "install" and (path or name):
-                    target = path if path else name
-                    logging.info(f"Installing skill: {target}")
-                    cmd = [
-                        "npm",
-                        "exec",
-                        "--yes",
-                        self.gemini_cli_version,
-                        "--",
-                        "skills",
-                        "install",
-                        target,
-                        "--consent",
-                    ]
-                elif action == "enable" and name:
-                    logging.info(f"Enabling skill: {name}")
-                    cmd = [
-                        "npm",
-                        "exec",
-                        "--yes",
-                        self.gemini_cli_version,
-                        "--",
-                        "skills",
-                        "enable",
-                        name,
-                    ]
-                elif action == "disable" and name:
-                    logging.info(f"Disabling skill: {name}")
-                    cmd = [
-                        "npm",
-                        "exec",
-                        "--yes",
-                        self.gemini_cli_version,
-                        "--",
-                        "skills",
-                        "disable",
-                        name,
-                    ]
-                elif action == "uninstall" and name:
-                    logging.info(f"Uninstalling skill: {name}")
-                    cmd = [
-                        "npm",
-                        "exec",
-                        "--yes",
-                        self.gemini_cli_version,
-                        "--",
-                        "skills",
-                        "uninstall",
-                        name,
-                    ]
-                else:
-                    logging.warning(
-                        f"Unsupported or malformed skill config: {skill_config}"
-                    )
+        required = action in ("install", "link", "enable")
+        if not self._valid_setup_target(target):
+            if required:
+                raise AgentSetupError(f"Skill {action} requires a valid target")
+            logging.warning("Skipping skill %s without a valid target", action)
+            return
 
-                if cmd:
-                    try:
-                        result = subprocess.run(
-                            cmd,
-                            check=False,
-                            capture_output=True,
-                            text=True,
-                            env=setup_env,
-                        )
-                        if result.returncode != 0:
-                            logging.error(
-                                f"Failed to execute skill action '{action}'. Output: {result.stdout}, Error: {result.stderr}"
-                            )
-                    except Exception as e:
-                        logging.error(f"Failed to execute skill action '{action}': {e}")
+        cmd = [
+            "npm", "exec", "--yes", self.gemini_cli_version, "--", "skills", action, target,
+        ]
+        if action in ("install", "link"):
+            cmd.append("--consent")
+        try:
+            self._run_setup_command(
+                cmd, f"Skill {action}", env, timeout=self.PLUGIN_SETUP_TIMEOUT_SECONDS,
+            )
+        except AgentSetupError:
+            if required:
+                raise
+            logging.warning("Skill %s failed", action)
+
+    @staticmethod
+    def _valid_setup_target(target: object) -> bool:
+        # A CLI flag such as --help can exit successfully without installing anything.
+        return (
+            isinstance(target, str) and bool(target.strip())
+            and not target.startswith("-") and "\x00" not in target
+        )
 
     def _setup_mcp_servers(
         self, mcp_servers_config: dict, settings_path: str, verify_tools: bool = True
@@ -681,10 +633,23 @@ class GeminiCliGenerator(AgentCliGenerator):
 
     def _install_extensions(self, extensions: dict | list):
         """Installs/Syncs specified extensions using gemini-cli."""
-        if isinstance(extensions, list):
-            extensions = {ext: {} for ext in set(extensions)}
+        if not isinstance(extensions, (dict, list)):
+            raise AgentSetupError(f"{self.name} setup.extensions: Expected a mapping or list")
 
-        extension_names = sorted(list(extensions.keys()))
+        # Keep the original config index when sorting and deduplicating requests.
+        requested = {}
+        for index, ext in enumerate(extensions):
+            with self._plugin_setup(f"setup.extensions[{index}]"):
+                if not self._valid_setup_target(ext):
+                    raise AgentSetupError("Expected an extension name, URL or path")
+                config = extensions[ext] if isinstance(extensions, dict) else None
+                if config is not None and not isinstance(config, dict):
+                    raise AgentSetupError("Expected an extension configuration mapping")
+                settings = (config or {}).get("settings", {})
+                if not isinstance(settings, dict):
+                    raise AgentSetupError("Expected a settings mapping")
+                requested.setdefault(ext, (index, settings))
+        extension_names = sorted(requested)
 
         install_env = os.environ.copy()
         install_env.update(self.env)
@@ -793,24 +758,16 @@ class GeminiCliGenerator(AgentCliGenerator):
 
         # Install requested extensions
         for ext in extension_names:
-            already_installed = False
-            for installed in installed_extensions:
-                if installed == ext:
-                    already_installed = True
-                    break
-                if "/" in ext and ext.rstrip("/").rstrip(".git").endswith(installed):
-                    already_installed = True
-                    break
-
-            if already_installed:
-                logging.info(f"Extension '{ext}' appears to be already installed. Skipping.")
+            index, settings = requested[ext]
+            source = f"setup.extensions[{index}]"
+            repo = ext.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            if ext in installed_extensions or repo in installed_extensions:
+                logging.info("Skipping already installed %s", source)
                 continue
 
-            logging.info(f"Installing extension: {ext}")
-
+            logging.info("Installing %s", source)
             current_ext_env = install_env.copy()
-            if extensions[ext] and "settings" in extensions[ext]:
-                current_ext_env.update(extensions[ext]["settings"])
+            current_ext_env.update(settings)
 
             install_cmd = [
                 "npm",
@@ -826,25 +783,14 @@ class GeminiCliGenerator(AgentCliGenerator):
             if self._supports_skip_settings(install_env):
                 install_cmd.append("--skip-settings")
 
-            try:
-                # gemini extensions install <name_or_url> --consent
-                result = subprocess.run(
-                    install_cmd,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    input="\n" * 10,
-                    env=current_ext_env,
-                    timeout=300,
+            with self._plugin_setup(source):
+                self._run_setup_command(
+                    install_cmd, "Extension installation", current_ext_env,
+                    timeout=300, input_text="\n" * 10,
                 )
 
-                if result.returncode != 0:
-                    logging.error(
-                        f"Failed to install extension {ext}. Output: {result.stdout}, Error: {result.stderr}"
-                    )
-                else:
-                    logging.info(f"Successfully installed extension: {ext}")
-
+            # Manifest discovery and optional settings remain best effort.
+            try:
                 search_name = None
                 manifest_path = os.path.join(ext, "gemini-extension.json")
                 if os.path.exists(manifest_path):
@@ -856,9 +802,7 @@ class GeminiCliGenerator(AgentCliGenerator):
                         logging.warning(f"Failed to read local manifest at {manifest_path}: {e}")
 
                 if not search_name:
-                    ext_name_match = re.search(r"([^/]+?)(?:\.git)?$", ext)
-                    if ext_name_match:
-                        search_name = ext_name_match.group(1)
+                    search_name = repo
 
                 if search_name and os.path.exists(self.extensions_dir):
                     for item in os.listdir(self.extensions_dir):
@@ -868,19 +812,11 @@ class GeminiCliGenerator(AgentCliGenerator):
                             # For gemini-cli >= 0.36.0, --skip-settings was used
                             # so we must persist settings explicitly afterwards.
                             if "--skip-settings" in install_cmd:
-                                settings_values = (
-                                    extensions[ext].get("settings", {})
-                                    if extensions[ext]
-                                    else {}
-                                )
                                 self._configure_extension_settings(
-                                    item, ext_dir, settings_values, install_env
+                                    item, ext_dir, settings, install_env
                                 )
-
-            except subprocess.TimeoutExpired:
-                logging.error(f"Installation of extension {ext} timed out.")
             except Exception as e:
-                logging.error(f"Failed to install extension {ext}: {e}")
+                logging.warning("Could not configure %s (%s)", source, type(e).__name__)
 
     def _configure_extension_settings(
         self,
@@ -1323,8 +1259,9 @@ class GeminiCliGenerator(AgentCliGenerator):
     ) -> CLICommand:
         merged_env = self.env.copy()
 
-        if hasattr(self, "setup_config") and "extensions" in self.setup_config:
-            for _, ext_data in self.setup_config["extensions"].items():
+        extensions = getattr(self, "setup_config", {}).get("extensions")
+        if isinstance(extensions, dict):
+            for ext_data in extensions.values():
                 if ext_data and "settings" in ext_data:
                     merged_env.update(ext_data["settings"])
 
