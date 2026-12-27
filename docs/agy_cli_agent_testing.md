@@ -329,8 +329,8 @@ operational differences:
 * For Google APIs, ensure `authProviderType: google_credentials` is set and ADC is active.
 
 ### Skill / Plugin Not Loaded
-* If a repository clone or `agy plugin install` fails, EvalBench stops before
-  the first agent turn. Each command has a 120-second timeout.
+* If a repository clone or `agy plugin install` fails, the affected case stops
+  before its first turn. Each command has a 120-second timeout.
 * Check the `setup.skills` entry in the error message. For example,
   `setup.skills[0]` identifies the first entry. Verify that the target directory
   contains a valid `plugin.json` or `gemini-extension.json`.

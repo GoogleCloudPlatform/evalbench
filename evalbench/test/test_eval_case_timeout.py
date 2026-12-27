@@ -1,4 +1,5 @@
 import concurrent.futures
+import signal
 import subprocess
 import time
 import unittest
@@ -6,10 +7,9 @@ from unittest.mock import MagicMock, patch
 
 from evaluator.agentevaluator import AgentEvaluator
 from evaluator.evaluator import Evaluator, _process_futures_with_timeout
-from generators.models.agent_cli import AgentCliGenerator
+from generators.models.agent_cli import AgentCliGenerator, AgentSetupError
 from generators.models.gemini_cli import GeminiCliGenerator
 from generators.models.codex_cli import CodexCliGenerator
-from generators.models.claude_code import ClaudeCodeGenerator
 from generators.models.agy_cli import AgyCliGenerator
 from util.config import get_eval_case_timeout, parse_timeout_seconds
 from work.agentscorework import AgentScoreWork
@@ -452,17 +452,20 @@ class TestGeneratorsTimeout(unittest.TestCase):
         self.assertIn("TimeoutError", result.stderr)
         mock_proc.kill.assert_called_once()
 
-    @patch("subprocess.run")
-    def test_claude_code_run_timeout(self, mock_subprocess_run):
-        mock_subprocess_run.side_effect = subprocess.TimeoutExpired(
-            cmd=["claude"], timeout=5.0
+    @patch("os.killpg")
+    @patch("subprocess.Popen")
+    def test_plugin_timeout_stops_process_group_without_decoding_output(self, popen, killpg):
+        process = popen.return_value.__enter__.return_value
+        process.communicate.side_effect = subprocess.TimeoutExpired(
+            ["npm", "exec"], timeout=120, stderr=b"\xe2"
         )
-        gen = ClaudeCodeGenerator.__new__(ClaudeCodeGenerator)
-        gen.fake_home = "/tmp/fake_home"
+        with self.assertRaisesRegex(AgentSetupError, "Plugin installation timed out after 120s"):
+            AgentCliGenerator._run_setup_command(["npm", "exec"], "Plugin installation", {})
 
-        result = gen._execute_cli_command(["claude"], timeout_seconds=5.0)
-        self.assertEqual(result.returncode, 124)
-        self.assertIn("TimeoutError", result.stderr)
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        process.communicate.assert_called_once_with(input=None, timeout=120)
+        killpg.assert_called_once_with(process.pid, signal.SIGKILL)
 
     @patch("subprocess.run")
     def test_agy_cli_run_timeout(self, mock_subprocess_run):

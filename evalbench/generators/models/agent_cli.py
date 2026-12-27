@@ -1,5 +1,6 @@
 from abc import abstractmethod
 from contextlib import contextmanager
+import signal
 import subprocess
 from typing import Optional
 
@@ -122,12 +123,13 @@ class AgentCliGenerator(QueryGenerator):
 
     def _clone_plugin_repo(self, url: str, workdir: str, env: dict) -> str:
         """Clone a plugin repository, optionally pinned to a branch or tag."""
-        if not isinstance(url, str) or not url.strip():
+        if not isinstance(url, str) or not url.strip() or "\x00" in url:
             raise AgentSetupError("install_from_repo requires a URL")
         clone_url, _, ref = url.partition("#")
         repo_name = clone_url.rstrip("/").split("/")[-1].removesuffix(".git")
         if repo_name in ("", ".", ".."):
             raise AgentSetupError("Invalid plugin repository name")
+        os.makedirs(workdir, exist_ok=True)
         target = os.path.join(workdir, repo_name)
         if os.path.exists(target):
             shutil.rmtree(target)
@@ -136,27 +138,40 @@ class AgentCliGenerator(QueryGenerator):
         if ref:
             cmd.extend(["--branch", ref])
         cmd.extend(["--", clone_url, target])
-        try:
-            result = subprocess.run(
-                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, env=env, timeout=self.PLUGIN_SETUP_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            raise AgentSetupError(
-                f"Plugin clone timed out after {self.PLUGIN_SETUP_TIMEOUT_SECONDS}s"
-            ) from None
-        if result.returncode != 0:
-            raise AgentSetupError(f"Plugin clone failed (exit {result.returncode})")
+        self._run_setup_command(cmd, "Plugin clone", env)
         return target
 
-    def _check_plugin_install(self, returncode: int) -> None:
-        # Both CLI wrappers translate subprocess.TimeoutExpired to exit 124.
-        if returncode == 124:
-            raise AgentSetupError(
-                f"Plugin installation timed out after {self.PLUGIN_SETUP_TIMEOUT_SECONDS}s"
-            )
-        if returncode != 0:
-            raise AgentSetupError(f"Plugin installation failed (exit {returncode})")
+    @staticmethod
+    def _run_setup_command(
+        cmd: list[str], operation: str, env: dict, *,
+        timeout: int = PLUGIN_SETUP_TIMEOUT_SECONDS,
+        input_text: str | None = None, cwd: str | None = None,
+    ) -> None:
+        """Run a setup command without returning its arguments or output."""
+        try:
+            # A wrapper such as npm can start an installer in a child process.
+            # Stop the whole group before teardown or the next setup command.
+            with subprocess.Popen(
+                cmd, env=env, cwd=cwd, start_new_session=True,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as process:
+                try:
+                    data = input_text.encode() if input_text is not None else None
+                    process.communicate(input=data, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    if hasattr(os, "killpg"):
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass  # The process group already exited.
+                    else:
+                        process.kill()
+                    raise AgentSetupError(f"{operation} timed out after {timeout}s") from None
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError) as e:
+            raise AgentSetupError(f"{operation} failed ({type(e).__name__})") from None
+        if process.returncode != 0:
+            raise AgentSetupError(f"{operation} failed (exit {process.returncode})")
 
     @staticmethod
     def _is_shared_sandbox() -> bool:

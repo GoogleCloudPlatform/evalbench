@@ -646,7 +646,6 @@ class AgyCliGenerator(AgentCliGenerator):
             return
 
         clone_workdir = os.path.join(self.app_data_dir, ".skill_clones")
-        os.makedirs(clone_workdir, exist_ok=True)
 
         setup_env = self._merged_env()
 
@@ -668,17 +667,17 @@ class AgyCliGenerator(AgentCliGenerator):
         """Maps a skills-config entry to an ``agy plugin install`` target.
 
         Returns an install target (local dir or git URL) or an empty
-        string when the entry is unusable.
+        string for an unsupported action. An invalid install target raises.
         """
         if isinstance(skill_config, str):
-            if not skill_config.strip():
+            if not skill_config.strip() or skill_config.startswith("-"):
                 raise AgentSetupError("Expected a plugin URL or path")
             return skill_config
         if isinstance(skill_config, dict):
             action = skill_config.get("action")
             if action == "install_from_repo":
                 target = skill_config.get("url") or skill_config.get("path")
-                if not isinstance(target, str) or not target.strip():
+                if not isinstance(target, str) or not target.strip() or target.startswith("-"):
                     raise AgentSetupError("install_from_repo requires a URL or path")
                 return target
             logging.warning(
@@ -692,10 +691,7 @@ class AgyCliGenerator(AgentCliGenerator):
 
     def _install_agy_plugin(self, target: str, env: dict) -> None:
         cmd = [self.agy_bin, "plugin", "install", target]
-        result = self._execute_cli_command(
-            cmd, env=env, cwd=self.fake_home, timeout_seconds=self.PLUGIN_SETUP_TIMEOUT_SECONDS
-        )
-        self._check_plugin_install(result.returncode)
+        self._run_setup_command(cmd, "Plugin installation", env, cwd=self.fake_home)
 
     def _log_installed_plugins(self):
         """Logs plugin names registered in the agy import manifest."""

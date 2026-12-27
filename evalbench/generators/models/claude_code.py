@@ -204,7 +204,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
            Example: skills_dir: "/path/to/plugin-marketplace"
 
         Both register the marketplace in settings.json as a `directory` source
-        and enable its first plugin via `enabledPlugins`, so Claude Code loads
+        and enable the selected plugin via `enabledPlugins`, so Claude Code loads
         the skills automatically without interactive `/plugin install`.
         """
         mcp_servers_config = self.setup_config.get("mcp_servers", {})
@@ -220,8 +220,11 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             self._setup_skills(skills_config)
 
         skills_dir_path = self.setup_config.get("skills_dir")
-        if skills_dir_path:
+        if skills_dir_path is not None:
             with self._plugin_setup("setup.skills_dir"):
+                if (not isinstance(skills_dir_path, str) or not skills_dir_path.strip()
+                        or "\x00" in skills_dir_path):
+                    raise AgentSetupError("Expected a nonempty marketplace path")
                 self._register_marketplace_plugin(os.path.abspath(skills_dir_path))
 
     def _setup_mcp_servers(self, mcp_servers_config):
@@ -284,7 +287,6 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
         marketplaces_dir = os.path.join(
             self.claude_config_dir, "plugins", "marketplaces")
-        os.makedirs(marketplaces_dir, exist_ok=True)
 
         for index, mcp_config in enumerate(mcp_servers):
             if not isinstance(mcp_config, dict):
@@ -492,15 +494,14 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
         Each skill config: {action: "install_from_repo", url: "<git-url>[#tag]"}.
         Each repo is expected to have `.claude-plugin/marketplace.json`. The
-        marketplace is registered as a `directory` source (no network fetch at
-        Claude Code startup) and the first declared plugin is enabled.
+        marketplace is registered as a `directory` source. The optional `plugin`
+        field selects a plugin. The default is the first marketplace plugin.
         """
         setup_env = os.environ.copy()
         setup_env.update(self.env)
 
         marketplaces_dir = os.path.join(
             self.claude_config_dir, "plugins", "marketplaces")
-        os.makedirs(marketplaces_dir, exist_ok=True)
 
         for index, skill_config in enumerate(skills):
             if not isinstance(skill_config, dict):
@@ -513,7 +514,9 @@ class ClaudeCodeGenerator(AgentCliGenerator):
                 continue
             with self._plugin_setup(f"setup.skills[{index}]"):
                 marketplace_dir = self._clone_plugin_repo(url, marketplaces_dir, setup_env)
-                self._register_marketplace_plugin(marketplace_dir, env=setup_env)
+                self._register_marketplace_plugin(
+                    marketplace_dir, plugin_name=skill_config.get("plugin"), env=setup_env
+                )
 
     def _register_marketplace_plugin(
         self, marketplace_dir: str, plugin_name: str | None = None,
@@ -523,8 +526,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         auto-loads a marketplace plugin at startup.
 
         By default the marketplace's first plugin is enabled; pass
-        ``plugin_name`` to enable a specific plugin instead (used by the
-        MCP-from-repo flow when the MCP-bundling plugin isn't listed first).
+        ``plugin_name`` to enable a specific plugin instead.
         ``plugin_config`` supplies values for the plugin's ``userConfig``,
         written to ``pluginConfigs[<plugin-id>].options`` so ``${user_config.*}``
         placeholders in bundled MCP/hook configs resolve non-interactively.
@@ -553,6 +555,8 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             plugin_name = plugin_names[0]
         if not isinstance(plugin_name, str) or not plugin_name.strip():
             raise AgentSetupError("Missing plugin name in marketplace.json")
+        if plugin_name.startswith("-"):
+            raise AgentSetupError("Invalid plugin name in marketplace.json")
         if plugin_name not in plugin_names:
             raise AgentSetupError("Requested plugin not found in marketplace.json")
 
@@ -576,6 +580,8 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         settings.setdefault("enabledPlugins", {})[plugin_id] = True
 
         if plugin_config:
+            if not isinstance(plugin_config, dict):
+                raise AgentSetupError("Expected a plugin configuration mapping")
             settings.setdefault("pluginConfigs", {}).setdefault(
                 plugin_id, {}).setdefault("options", {}).update(plugin_config)
 
@@ -604,52 +610,20 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # and plugin manager state. Ignore the failure (it will fail with
         # auth error if credentials are not ready, which is expected).
         init_command = cli_base_cmd + ["-p", "initialize_session"]
-        logging.info(f"Initializing Claude Code state: {' '.join(init_command)}")
-        self._execute_cli_command(
-            init_command, env=env, timeout_seconds=self.PLUGIN_SETUP_TIMEOUT_SECONDS
-        )
+        try:
+            self._run_setup_command(init_command, "Claude initialization", env, cwd=self.fake_home)
+        except AgentSetupError:
+            logging.debug("Claude initialization failed. Trying the plugin install.")
 
         # Now run the actual install command
         install_command = cli_base_cmd + ["plugins", "install", plugin_id]
-        result = self._execute_cli_command(
-            install_command, env=env, timeout_seconds=self.PLUGIN_SETUP_TIMEOUT_SECONDS
-        )
-        self._check_plugin_install(result.returncode)
+        self._run_setup_command(install_command, "Plugin installation", env, cwd=self.fake_home)
         logging.info("Successfully installed plugin '%s'", plugin_id)
 
     def generate_internal(self, cli_cmd, timeout_seconds=None):
         if not isinstance(cli_cmd, CLICommand):
             cli_cmd = CLICommand(self.claude_code_version, str(cli_cmd))
         return self._run_claude_code(cli_cmd, timeout_seconds=timeout_seconds)
-
-    def _execute_cli_command(
-        self, command: list[str], env: dict[str, str] | None = None,
-        cwd: str | None = None, timeout_seconds: float | int | None = None,
-    ) -> subprocess.CompletedProcess:
-        try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, check=False, env=env,
-                cwd=cwd if cwd else self.fake_home, stdin=subprocess.DEVNULL,
-                timeout=timeout_seconds,
-            )
-            return result
-        except subprocess.TimeoutExpired as e:
-            stdout_str = e.stdout if isinstance(e.stdout, str) else (e.stdout.decode() if e.stdout else "")
-            stderr_str = f"TimeoutError: Command timed out after {timeout_seconds} seconds"
-            if e.stderr:
-                err_text = e.stderr if isinstance(e.stderr, str) else e.stderr.decode()
-                stderr_str = f"{stderr_str}\n{err_text}"
-            return subprocess.CompletedProcess(
-                command, 124, stdout_str, stderr_str
-            )
-        except FileNotFoundError:
-            return subprocess.CompletedProcess(
-                command, 127, "", f"Error: Command not found: {command[0]}"
-            )
-        except Exception as e:
-            return subprocess.CompletedProcess(
-                command, 1, "", f"An unexpected error occurred: {e}"
-            )
 
     def _execute_cli_streaming(
         self, command: list[str], env: dict[str, str] | None = None,
