@@ -52,13 +52,17 @@ In all server modes (ALTS and `--localhost`):
 
 In server mode (both ALTS and `--localhost`), upload setup and teardown scripts as `EvalConfig` resources. Server-local relative script paths no longer work in server mode. The server checks `set_up_script` and `tear_down_script` paths on both `EvalConfig` and `Eval`. Each path must resolve inside the session directory with no symlinks or `..` traversal, or the RPC fails with `INVALID_ARGUMENT`.
 
-`evalbench/client/eval_client.py` uploads local dataset files, not setup or teardown scripts yet. Configs that set `set_up_script` or `tear_down_script` fail with `INVALID_ARGUMENT` when sent with `eval_client.py`.
+`evalbench/client/eval_client.py` uploads local dataset and YAML config files, not setup or teardown scripts yet. Configs that set `set_up_script` or `tear_down_script` fail with `INVALID_ARGUMENT` when sent with `eval_client.py`.
 
 ## Dataset path rules
 
 In server mode (both ALTS and `--localhost`), upload dataset files as `EvalConfig` resources. Dataset paths (`dataset_config`, `dataset_config.prompts_file`, and `bird-interact-format` `dataset_directory`) must stay inside the session directory with no symlinks or `..` traversal. Dataset files must be regular files up to 32 MiB with no hard links. Server-local or invalid paths fail with `INVALID_ARGUMENT`.
 
 `evalbench/client/eval_client.py` uploads local dataset files from the run config automatically. Local CLI runs (`evalbench.py`) stay unchanged.
+
+### YAML config files
+
+Upload YAML files referenced by the run config, such as `model_config` and `database_configs`, as `EvalConfig` resources. This rule also applies to nested config fields, such as a scorer's `model_config`. Server-local paths fail with `INVALID_ARGUMENT`. The `eval_client.py` client uploads these files automatically. Local CLI runs stay unchanged.
 
 ## Script environment variables
 
@@ -99,4 +103,4 @@ Notes:
 
 ## Local server
 
-A server started with `--localhost` does not use ALTS and skips caller and host-scorer validation. Setup scripts, teardown scripts, and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources), or the RPC fails with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset files, not scripts yet. By default, it accepts connections from the same machine only.
+A server started with `--localhost` does not use ALTS and skips caller and host-scorer validation. Setup scripts, teardown scripts, and dataset files must still live inside the caller's session directory (uploaded as `EvalConfig` resources), or the RPC fails with `INVALID_ARGUMENT`. `evalbench/client/eval_client.py` uploads local dataset and YAML config files, not scripts yet. By default, it accepts connections from the same machine only.

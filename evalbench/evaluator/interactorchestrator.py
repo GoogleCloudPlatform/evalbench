@@ -27,6 +27,7 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -118,20 +119,15 @@ class InteractOrchestrator(Orchestrator):
                         self.total_eval_outputs.extend(eval_outputs)
                         self.total_scoring_results.extend(scoring_results)
 
-                if self.report_progress:
-                    cleanup_progress_reporting(
-                        progress_reporting, tmp_buffer, colab_progress_report
-                    )
-                    if progress_reporting_finished:
-                        progress_reporting_finished.set()
-                    if progress_reporting_thread:
-                        progress_reporting_thread.join()
-            except Exception as e:
+            finally:
+                if progress_reporting_finished:
+                    progress_reporting_finished.set()
+                if progress_reporting_thread:
+                    progress_reporting_thread.join()
                 if progress_reporting:
                     cleanup_progress_reporting(
                         progress_reporting, tmp_buffer, colab_progress_report
                     )
-                raise e
 
     def evaluate_sub_dataset(
         self,
@@ -215,6 +211,7 @@ class InteractOrchestrator(Orchestrator):
                 except (
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                     SecretNotPermittedError,
                 ):
                     raise

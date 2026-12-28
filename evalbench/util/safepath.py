@@ -19,6 +19,13 @@ class ConfinedFileTooLargeError(ValueError):
     """Raised when a confined file exceeds the allowed byte limit."""
 
 
+CONFINEMENT_ERRORS = (
+    SessionPathConfinementError,
+    ConfinedFileTooLargeError,
+    SessionConfinementContextError,
+)
+
+
 _CONFINEMENT_ERRNOS = frozenset(
     code
     for code in (
