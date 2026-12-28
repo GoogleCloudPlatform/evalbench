@@ -1578,25 +1578,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     _finish_eval(setup, worker, completed, teardown))
                 await _wait_for_cleanup(cleanup, rpc_cancelled, completed)
 
-            # A containerized case that produced no result has a row in the
-            # results but no scores, so the summary does not show it. The
-            # results of the other cases are stored, and the run still counts
-            # as failed, as it does on the command line.
-            #
-            # An orchestrator can ask for the same for its own runs with
-            # `fails_rpc_when_incomplete`: MCP readability stores the endpoints
-            # that it could check and fails the run for those it could not.
-            # The comparison is by identity, so that a mock orchestrator in a
-            # test does not read as one that asked.
-            incomplete_reason = getattr(evaluator, "incomplete_reason", None)
-            fails_when_incomplete = containerized or getattr(
-                evaluator, "fails_rpc_when_incomplete", False) is True
-            if fails_when_incomplete and incomplete_reason:
-                logging.error(
-                    f"Eval: job {job_id} is incomplete. {incomplete_reason}")
-                context.set_code(grpc.StatusCode.INTERNAL)
-                context.set_details(
-                    f"Job {job_id} is incomplete. {incomplete_reason}")
+            if _fail_if_incomplete(context, evaluator, job_id, containerized=containerized):
                 return eval_response_pb2.EvalResponse(session_id=session_id)
 
             return eval_response_pb2.EvalResponse(response=response, session_id=session_id)
@@ -2421,6 +2403,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 # Expected when cleaning up inbound reader task upon eval
                 pass
 
+            # Some clients stop reading as soon as they receive a summary.
+            if _fail_if_incomplete(context, orchestrator, job_id):
+                return
+
             if job_id and summary:
                 logging.info(
                     "Finished Agent Evaluation Job ID %s. Summary: %s",
@@ -2451,6 +2437,22 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     "Cleaned up agent proxy queues for session %s",
                     session_id,
                 )
+
+
+def _fail_if_incomplete(context, orchestrator, job_id, *, containerized=False) -> bool:
+    """Sets the terminal RPC error after the job reports its partial results."""
+    # Containerized runs already fail for missing case results. Other
+    # orchestrators must explicitly opt in, not just have a truthy attribute.
+    reason = getattr(orchestrator, "incomplete_reason", None)
+    opted_in = getattr(orchestrator, "fails_rpc_when_incomplete", False) is True
+    if not (reason and (containerized or opted_in)):
+        return False
+
+    details = f"Job {job_id} is incomplete. {reason}"
+    logging.error(details)
+    context.set_code(grpc.StatusCode.INTERNAL)
+    context.set_details(details)
+    return True
 
 
 def _summary_count(value) -> float | int:
