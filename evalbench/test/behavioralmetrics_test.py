@@ -1,8 +1,13 @@
+import datetime
 import json
 import subprocess
 import unittest
 from unittest.mock import patch
+from google.api_core.exceptions import NotFound
 from generators.models.generator import QueryGenerator
+from reporting import analyzer
+from reporting.bqstore import BigQueryReporter
+from reporting.report import STORETYPE
 from scorers import score as score_module
 from scorers.behavioralmetrics import BehavioralMetrics
 from util.rate_limit import ResourceExhaustedError
@@ -19,6 +24,20 @@ def reply(hallucinations, clarifications):
     return (f"Hallucination Count: {hallucinations}\n"
             f"Clarification Count: {clarifications}\n"
             "Reasoning: checked every turn.")
+
+
+def score_rows(scorers):
+    """Returns the rows that score.py makes for one conversation."""
+    item = {
+        "id": "s1", "nl_prompt": "", "golden_sql": "", "query_type": "",
+        "golden_result": "", "golden_error": None,
+        "generated_sql": "skipped", "generated_result": "",
+        "generated_error": None, "dialects": [], "database": "",
+        "job_id": "j1", "eval_results": EVAL_RESULT,
+    }
+    rows = []
+    score_module.compare(item, {"scorers": scorers}, rows, global_models={})
+    return rows
 
 
 class _FakeJudge(QueryGenerator):
@@ -62,19 +81,8 @@ class TestBehavioralMetrics(unittest.TestCase):
         """Returns the row that score.py makes for a judge `response`."""
         self.judge = _FakeJudge(response)
         mock_get_generator.return_value = self.judge
-        item = {
-            "id": "s1", "nl_prompt": "", "golden_sql": "", "query_type": "",
-            "golden_result": "", "golden_error": None,
-            "generated_sql": "skipped", "generated_result": "",
-            "generated_error": None, "dialects": [], "database": "",
-            "job_id": "j1", "eval_results": EVAL_RESULT,
-        }
-        rows = []
-        score_module.compare(
-            item,
-            {"scorers": {
-                "behavioral_metrics": {"model_config": "fake_config"}}},
-            rows, global_models={})
+        rows = score_rows(
+            {"behavioral_metrics": {"model_config": "fake_config"}})
         self.assertEqual(1, len(rows))
         return rows[0]
 
@@ -153,6 +161,54 @@ class TestBehavioralMetrics(unittest.TestCase):
                     (0.0, explanation),
                     self.score(mock_get_generator, reply(0, 0), eval_result))
                 self.assertEqual(0, self.judge.calls)
+
+    @patch('reporting.bqstore.bigquery.Client')
+    @patch('scorers.goalcompletionrate.get_generator')
+    def test_bigquery_score_is_string_if_all_judges_fail_in_the_first_run(
+            self, mock_goal_generator, mock_client, mock_get_generator):
+        """The rows of failed judges hold the int 0, later scores are floats."""
+        scorers = {"goal_completion": {"model_config": "fake_config"},
+                   "behavioral_metrics": {"model_config": "fake_config"}}
+        tables = {}
+
+        def get_table(table_id):
+            if table_id not in tables:
+                raise NotFound("missing")
+            return tables[table_id]
+
+        def create_table(table, exists_ok=False):
+            return tables.setdefault(str(table.reference), table)
+
+        client = mock_client.return_value
+        client.get_table.side_effect = get_table
+        client.create_table.side_effect = create_table
+        client.insert_rows_json.return_value = []
+
+        def run(goal_reply, behavior_reply):
+            """Scores and stores one run, and returns the scores it sent."""
+            mock_goal_generator.return_value = _FakeJudge(goal_reply)
+            mock_get_generator.return_value = _FakeJudge(behavior_reply)
+            scores_df, _ = analyzer.analyze_result(
+                score_rows(scorers),
+                {"orchestrator": "agent", "scorers": scorers}, num_prompts=1)
+            BigQueryReporter(
+                {"gcp_project_id": "p"}, "j1", datetime.datetime(2026, 1, 1)
+            ).store(scores_df, STORETYPE.SCORES)
+            sent = client.insert_rows_json.call_args.args[1]
+            return {row["comparator"]: row["score"] for row in sent}
+
+        goals = json.dumps(
+            {"sub_goals": [{"goal": g, "met": g != "c"} for g in "abc"]})
+
+        self.assertEqual(
+            {"goal_completion": "0", "behavioral_metrics": "0"}, run("", ""))
+        self.assertEqual(
+            {"goal_completion": "66.7", "behavioral_metrics": "80"},
+            run(goals, reply(0, 1)))
+        client.create_table.assert_called_once()
+        schema = {f.name: f.field_type
+                  for f in tables["p.evalbench.scores"].schema}
+        self.assertEqual("STRING", schema["score"])
 
 
 if __name__ == '__main__':
