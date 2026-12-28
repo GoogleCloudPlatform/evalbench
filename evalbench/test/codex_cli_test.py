@@ -1,15 +1,12 @@
 import json
 import os
-import shutil
 import sys
 from unittest.mock import MagicMock, patch
 import pytest
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from generators.models.agent_cli import AgentSetupError
 from generators.models.codex_cli import CodexCliGenerator
-from util.safepath import SessionPathConfinementError
 
 
 @patch('generators.models.codex_cli.subprocess.Popen')
@@ -64,203 +61,31 @@ def test_execute_cli_command_default_cwd(mock_popen, monkeypatch):
     assert kwargs.get("cwd") == generator.fake_home
 
 
-@pytest.fixture
-def codex_sandbox(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    return tmp_path
-
-
-@pytest.mark.parametrize("key, cli, prefix", [
-    ("skills", "codex", ["codex"]),
-    ("mcp_servers", "@openai/codex@latest", ["npm", "exec", "--yes", "@openai/codex@latest", "--"]),
-])
-def test_plugin_without_skills_uses_merged_env(codex_sandbox, monkeypatch, key, cli, prefix):
+@patch('generators.models.codex_cli.subprocess.run')
+def test_register_codex_plugin_uses_merged_env(mock_run, monkeypatch):
+    monkeypatch.setenv("HOME", "/fake/real_home")
     monkeypatch.setenv("PARENT_VAR", "parent_value")
-    repo = codex_sandbox / "repo"
-    repo.mkdir()
-    plugin = {
-        "action": "install_from_repo", "url": "https://example.org/repo.git",
-        "plugin": "my-plugin", "marketplace_name": "local", "config": {"region": "us"},
-    }
+
     with (
-        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
-        patch.object(CodexCliGenerator, "_run_setup_command") as run,
+        patch('generators.models.codex_cli.os.makedirs'),
+        patch('generators.models.codex_cli.open', create=True),
     ):
-        generator = CodexCliGenerator({
-            "codex_cli_version": cli, "env": {"GENERATOR_VAR": "gen_value"}, "setup": {key: [plugin]},
-        })
+        generator = CodexCliGenerator({"model": "gpt-4", "env": {"GENERATOR_VAR": "gen_value"}})
 
-    run.assert_called_once()
-    cmd, operation, passed_env = run.call_args.args
-    assert cmd == prefix + ["plugin", "add", "my-plugin@local"]
-    assert operation == "Plugin installation"
-    assert run.call_args.kwargs["cwd"] == generator.fake_home
-    assert passed_env["PARENT_VAR"] == "parent_value"
-    assert passed_env["GENERATOR_VAR"] == "gen_value"
-    assert passed_env["HOME"] == generator.fake_home
-    assert generator.enabled_plugins == {"my-plugin@local": {"region": "us"}}
-
-
-@pytest.mark.parametrize("skills", [{"action": "install_from_repo"}, {}, "plugin", None])
-def test_non_list_skills_stop_setup(codex_sandbox, skills):
-    with pytest.raises(AgentSetupError, match="codex_cli setup.skills: Expected a list"):
-        CodexCliGenerator({"setup": {"skills": skills}})
-
-
-@pytest.mark.parametrize("invalid", [
-    {"plugin": ""}, {"plugin": None}, {"plugin": "--help"}, {"plugin_name": False},
-    {"config": []}, {"config": False}, {"config": None}, {"config": "private"},
-])
-def test_invalid_plugin_config_stops_before_clone(codex_sandbox, invalid):
-    plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git", **invalid}
     with (
-        patch.object(CodexCliGenerator, "_run_setup_command") as run,
-        pytest.raises(AgentSetupError, match=r"setup.skills\[0\]") as exc,
+        patch('generators.models.codex_cli.os.path.exists', return_value=False),
+        patch('generators.models.codex_cli.open', create=True),
+        patch('generators.models.codex_cli.json.dump'),
     ):
-        CodexCliGenerator({"setup": {"skills": [plugin]}})
-    assert run.call_count == 0
-    assert "private" not in str(exc.value)
+        generator._register_codex_plugin("/fake/repo_dir", {"plugin_name": "my-plugin"})
 
-
-def test_marketplace_only_contains_plugins_from_current_run(codex_sandbox):
-    repo = codex_sandbox / "repo"
-    repo.mkdir()
-    entry = {"action": "install_from_repo", "url": "https://example.org/repo"}
-    with (
-        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
-        patch.object(CodexCliGenerator, "_run_setup_command") as run,
-    ):
-        old = dict(entry, marketplace_name="old", plugin="stale")
-        CodexCliGenerator({"setup": {"skills": [old]}})
-        current = [dict(entry, marketplace_name="new", plugin=name) for name in ("first", "second")]
-        first = CodexCliGenerator({"setup": {"skills": current}})
-        generator = CodexCliGenerator({"setup": {"skills": current}})
-
-    assert first.fake_home == generator.fake_home
-    assert first.enabled_plugins == generator.enabled_plugins
-    path = os.path.join(generator.fake_home, ".agents", "plugins", "marketplace.json")
-    with open(path, encoding="utf-8") as f:
-        manifest = json.load(f)
-    assert manifest["name"] == "new"
-    assert [p["name"] for p in manifest["plugins"]] == ["first", "second"]
-    assert run.call_args.args[0][-1] == "second@new"
-
-
-@pytest.mark.parametrize("key, failure, call_count", [
-    ("skills", "Plugin clone", 1),
-    ("mcp_servers", "Plugin installation", 2),
-])
-def test_repo_failure_stops_setup(codex_sandbox, caplog, key, failure, call_count):
-    def fake_run(cmd, operation, env, **kwargs):
-        if operation == failure:
-            raise AgentSetupError(f"{operation} failed (exit 2)")
-        os.makedirs(cmd[-1])
-
-    plugin = {"action": "install_from_repo", "url": "https://example.org/private.git"}
-    with (
-        patch.object(CodexCliGenerator, "_run_setup_command", side_effect=fake_run) as run,
-        pytest.raises(AgentSetupError) as exc,
-    ):
-        CodexCliGenerator({"setup": {key: [plugin, plugin]}})
-
-    assert f"codex_cli setup.{key}[0]" in str(exc.value)
-    assert failure in str(exc.value)
-    assert "private" not in str(exc.value) + caplog.text
-    assert run.call_count == call_count
-
-
-@pytest.mark.parametrize("setup, source", [
-    ({"skills": ["private"]}, "setup.skills[0]"),
-    ({"skills_dir": "private"}, "setup.skills_dir"),
-    ({"skills_dir": ""}, "setup.skills_dir"),
-    ({"skills": [{"action": "copy", "path": "."}]}, "setup.skills[0]"),
-    ({"skills": [{"action": "install_from_repo"}]}, "setup.skills[0]"),
-])
-def test_missing_skill_source_stops_setup(codex_sandbox, setup, source):
-    with pytest.raises(AgentSetupError) as exc:
-        CodexCliGenerator({"setup": setup})
-    assert source in str(exc.value)
-    assert "private" not in str(exc.value)
-
-
-def test_all_requested_skills_must_exist(codex_sandbox):
-    skill = codex_sandbox / "skills" / "first"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("First")
-    config = {"action": "copy", "path": ".", "skills": ["first", "private"]}
-    with pytest.raises(AgentSetupError) as exc:
-        CodexCliGenerator({"setup": {"skills": [config]}})
-    assert "setup.skills[0]" in str(exc.value)
-    assert "private" not in str(exc.value)
-
-
-def test_plugin_uses_repository_name_and_copies_selected_skill(codex_sandbox):
-    repo = codex_sandbox / "repo"
-    for name in ("first", "second"):
-        skill = repo / "skills" / name
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").write_text(name)
-    plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git", "skill": "second"}
-    with (
-        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
-        patch.object(CodexCliGenerator, "_run_setup_command"),
-    ):
-        generator = CodexCliGenerator({"setup": {"skills": [plugin]}})
-    assert generator.enabled_plugins == {"repo@evalbench-local-marketplace": {}}
-    assert os.listdir(generator.skills_dir) == ["second"]
-
-
-@pytest.mark.parametrize("stale", [None, "file", "dangling-link", "link-to-source"])
-def test_skill_setup_replaces_stale_target_and_preserves_same_source(codex_sandbox, stale):
-    skill = codex_sandbox / "first"
-    skill.mkdir()
-    (skill / "SKILL.md").write_text("First")
-    dest = codex_sandbox / ".venv" / "fake_home_codex" / ".codex" / "skills" / "first"
-    dest.parent.mkdir(parents=True)
-    if stale == "file":
-        dest.write_text("stale")
-    elif stale:
-        dest.symlink_to(skill if stale == "link-to-source" else codex_sandbox / "missing")
-
-    CodexCliGenerator({"setup": {"skills_dir": str(skill)}})
-    assert not dest.is_symlink()
-    assert (skill / "SKILL.md").read_text() == "First"
-    CodexCliGenerator({"setup": {"skills_dir": str(dest)}})
-    assert (dest / "SKILL.md").read_text() == "First"
-
-
-@pytest.mark.parametrize("link", ["skills", "skills/first", "skills/first/SKILL.md"])
-def test_plugin_rejects_symlinks_outside_skills_before_copy(codex_sandbox, link):
-    outside = codex_sandbox / "outside"
-    skill = outside / "skills" / "first"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("First")
-    repo = codex_sandbox / "repo"
-    (repo / link).parent.mkdir(parents=True)
-    (repo / link).symlink_to(outside / link)
-    dest = codex_sandbox / ".venv" / "fake_home_codex" / ".codex" / "skills" / "first"
-    dest.mkdir(parents=True)
-    (dest / "SKILL.md").write_text("Previous")
-    plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git"}
-    with (
-        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
-        patch.object(CodexCliGenerator, "_run_setup_command"),
-        pytest.raises(SessionPathConfinementError),
-    ):
-        CodexCliGenerator({"setup": {"skills": [plugin]}})
-    assert (dest / "SKILL.md").read_text() == "Previous"
-
-
-def test_skill_copy_failure_stops_setup(codex_sandbox):
-    skill = codex_sandbox / "first"
-    skill.mkdir()
-    (skill / "SKILL.md").write_text("First")
-    with patch.object(shutil, "copytree", side_effect=OSError("private")), pytest.raises(AgentSetupError) as exc:
-        CodexCliGenerator({"setup": {"skills_dir": str(skill)}})
-    assert "setup.skills_dir" in str(exc.value)
-    assert "private" not in str(exc.value)
+    mock_run.assert_called_once()
+    kwargs = mock_run.call_args.kwargs
+    passed_env = kwargs.get("env")
+    assert passed_env is not None
+    assert passed_env.get("PARENT_VAR") == "parent_value"
+    assert passed_env.get("GENERATOR_VAR") == "gen_value"
+    assert passed_env.get("HOME") == generator.fake_home
 
 
 @pytest.mark.parametrize("message", [

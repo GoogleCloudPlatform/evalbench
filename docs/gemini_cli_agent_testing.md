@@ -851,22 +851,16 @@ RuntimeError: MCP Server 'cloud-sql' failed verification
 
 ### Extension Installation Fails
 
-If a requested extension fails to install, the affected case stops before its first turn.
-Each installation has a 300-second timeout. `setup.extensions[0]` identifies the first extension.
+- Ensure `npm` is installed and accessible.
+- Check the extension GitHub URL is correct and accessible.
+- Look at logs for "keychain" errors — these are auto-patched, but the extension may have other issues.
+- Run `npm exec --yes @google/gemini-cli -- extensions list` manually to debug.
 
-- Check the exit code or timeout in the error message.
-- Verify that `npm` is available and that you can access the extension URL.
-- To list installed extensions, run `gemini extensions list` with the configured CLI version and the EvalBench sandbox home.
+### Skill Linking Fails
 
-### Skill Setup Fails
-
-If a skill copy, `install`, `link`, or `enable` fails, the affected case stops before its first turn.
-Each skill command has a 120-second timeout. If `disable` or `uninstall` fails, EvalBench continues.
-
-- Check the entry in the error message. For example, `setup.skills[1]` identifies the second skill.
-- For a string entry, verify that `~/.gemini/skills/<name>` exists.
-- For `link`, verify that the absolute path points to a valid skill directory.
-- Check that your Gemini CLI version supports the requested action.
+- Verify the skill path exists and contains a valid skill structure.
+- Ensure the Gemini CLI version supports the `skills link` command.
+- Check that the path is an absolute path.
 
 ### Empty or Missing Results
 
