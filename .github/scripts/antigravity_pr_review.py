@@ -156,11 +156,11 @@ class ReviewOutput(BaseModel):
 
     verdict: str = Field(
         min_length=1,
-        description="One-line merge readiness verdict.",
+        description="One short merge recommendation, e.g. 'Approve pending CI.'",
     )
     classification: str = Field(
         min_length=1,
-        description="Matching row(s) from the skill classification table.",
+        description="Short area names from the skill classification table.",
     )
     key_findings: list[KeyFinding] = Field(
         default_factory=list,
@@ -168,11 +168,11 @@ class ReviewOutput(BaseModel):
     )
     static_checks: list[str] = Field(
         default_factory=list,
-        description="What was verified statically during this review.",
+        description="Summarize the main static checks in up to three short phrases.",
     )
     ci_or_unverified: list[str] = Field(
         default_factory=list,
-        description="Checks delegated to CI or left unverified.",
+        description="Name relevant CI checks and any other unverified areas briefly.",
     )
     inline_comments: list[InlineComment] = Field(
         default_factory=list,
@@ -786,7 +786,12 @@ def build_system_instructions() -> str:
         "environment. Never claim to have run `pytest`, `pycodestyle`, "
         "`docker build`, or `kubectl`. Trace code paths statically, evaluate "
         "test coverage and assertions, check `pyproject.toml`/`uv.lock`/"
-        "manifests, and list runtime checks under `ci_or_unverified`.\n"
+        "manifests, and list relevant runtime checks under `ci_or_unverified`.\n"
+        "- **Review summary:** Keep `verdict` to one sentence of at most 15 "
+        "words. Put actionable issues in findings, not verification notes. "
+        "Use one short phrase per check. Omit file inventories, commands, "
+        "diff statistics, and repeated disclaimers about tests not run. "
+        "Distinguish CI checks from other verification gaps.\n"
         "- **Diff Line Accuracy:** Inline comments MUST target lines present "
         "in the diff hunks (prefer changed `+` lines with `side=\"RIGHT\"` or "
         "`-` lines with `side=\"LEFT\"`). Use the exact `R<num>` / `L<num>` "
@@ -1336,14 +1341,9 @@ def format_review_summary(
 ) -> str:
     """Formats the top-level GitHub pull request review summary Markdown."""
     lines = [
-        "## 📋 EvalBench Review Summary",
+        "## EvalBench review (static only)",
         "",
         f"**Verdict:** {review.verdict.strip()}",
-        (
-            f"**Classification:** {review.classification.strip()} | "
-            f"**Reviewable size:** ~{reviewable_size.total} hand-written lines "
-            f"(+{reviewable_size.additions} / -{reviewable_size.deletions})"
-        ),
     ]
 
     # Include all critical findings plus up to MAX_KEY_FINDINGS non-critical ones.
@@ -1392,23 +1392,27 @@ def format_review_summary(
                 f"\n  {item['body'].replace(chr(10), chr(10) + '  ')}"
             )
 
-    static_checks = (
-        "; ".join(s.strip() for s in review.static_checks if s.strip())
-        or "PR diff, EvalBench architecture contracts, and test coverage."
-    )
-    ci_notes = (
-        "; ".join(s.strip() for s in review.ci_or_unverified if s.strip())
-        or (
-            "Runtime checks (`pycodestyle`, `run-pytest`, `verify-package`, "
-            "`verify-viewer`, Docker build) are delegated to CI."
-        )
-    )
+    # Keep each note on one line and prevent HTML from closing the details block.
+    def detail_text(value: str) -> str:
+        return " ".join(value.split()).replace("<", "&lt;")
+
     lines.extend([
         "",
-        "### Verification & CI Notes",
-        f"- **Static review checked:** {static_checks}",
-        f"- **Delegated to CI / unverified:** {ci_notes}",
+        "<details>",
+        "<summary>Scope and verification</summary>",
+        "",
+        f"- **Areas:** {detail_text(review.classification)}",
+        f"- **Size:** ~{reviewable_size.total} hand-written lines "
+        f"(+{reviewable_size.additions} / -{reviewable_size.deletions})",
     ])
+    for label, notes in (
+        ("Static checks", review.static_checks),
+        ("CI or unverified", review.ci_or_unverified),
+    ):
+        bullets = [f"- {detail_text(note)}" for note in notes if note.strip()]
+        if bullets:
+            lines.extend(["", f"**{label}**", "", *bullets])
+    lines.extend(["", "</details>"])
     return "\n".join(lines)
 
 
