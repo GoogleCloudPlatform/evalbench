@@ -23,7 +23,7 @@ from util.config import get_eval_case_timeout
 from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from evaluator.trialsnapshot import TrialSnapshot, check_resettable
-from util.safepath import contained_path
+from util.safepath import CONFINEMENT_ERRORS, contained_path
 from util.secretauth import SecretNotPermittedError
 from work.agentscorework import AgentScoreWork
 from scorers.score import construction_error_metric_name
@@ -173,7 +173,7 @@ class AgentEvaluator:
                 scoring_results.extend(scores)
 
             return eval_outputs, scoring_results
-        except SecretNotPermittedError:
+        except (SecretNotPermittedError, *CONFINEMENT_ERRORS):
             # Active scenarios share the sandbox. Finish them before RPC teardown.
             wait_for_workers = True
             raise
@@ -253,6 +253,7 @@ class AgentEvaluator:
             except (
                 McpToolsNotPermittedError,
                 McpToolsInvalidConfigError,
+                *CONFINEMENT_ERRORS,
                 SecretNotPermittedError,
             ):
                 raise
@@ -579,7 +580,7 @@ class AgentEvaluator:
                 scoring_results=staged_scenario_scores
             )
             score_work.run()
-        except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+        except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
             raise
         except Exception as exc:
             # Keep the completed execution evidence, but do not publish the

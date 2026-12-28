@@ -1,5 +1,25 @@
 import json
+
+import pytest
+
+from evaluator.simulateduser import SimulatedUser
 from generators.prompts.simulateduser import SimulatedUserPromptGenerator
+from util.context import confined_session_dir_var
+from util.safepath import SessionPathConfinementError
+
+
+def test_simulated_user_preserves_yaml_confinement_error(tmp_path):
+    model_file = tmp_path / "model.yaml"
+    model_file.write_text("generator: noop\n", encoding="utf-8")
+    model_link = tmp_path / "model-link.yaml"
+    model_link.symlink_to(model_file)
+
+    token = confined_session_dir_var.set(str(tmp_path))
+    try:
+        with pytest.raises(SessionPathConfinementError):
+            SimulatedUser({"simulated_user_model_config": str(model_link)})
+    finally:
+        confined_session_dir_var.reset(token)
 
 
 def test_simulated_user_prompt_generator():
