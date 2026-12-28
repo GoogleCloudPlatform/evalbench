@@ -362,6 +362,17 @@ def test_review_summary_preserves_code_spans_but_escapes_html_in_prose():
     assert body.count("</details>") == 1
 
 
+@pytest.mark.parametrize("note, expected", [
+    (r"\\`foo` </details> `bar`", r"\\`foo` &lt;/details> `bar`"),
+    (r"\`` `</details>`", r"\`` `&lt;/details>`"),
+    (r"\\`a < b`", r"\\`a < b`"),
+    (r"\</details>", "&lt;/details>"),
+    (r"`a < b\` </details>", r"`a < b\` &lt;/details>"),
+])
+def test_detail_text_handles_escapes_outside_code_only(note, expected):
+    assert review_mod._detail_text(note) == expected
+
+
 def test_review_summary_omits_empty_checks_and_keeps_findings_visible():
     review = review_mod.ReviewOutput(
         verdict="Request changes.",

@@ -96,9 +96,8 @@ _HUNK_HEADER_RE = re.compile(
 )
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,256}$")
-# Match a complete code span before considering individual '<' characters.
-# The opening and closing runs of backticks must have the same length.
-_CODE_SPAN_OR_LT_RE = re.compile(r"(?<![\\`])(`+)(?!`).*?(?<!`)\1(?!`)|<")
+_DETAIL_TOKEN_RE = re.compile(r"\\[\\`<]|`+|<")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 _LEADING_SEVERITY_PREFIX_RE = re.compile(
     r"^(?:[🔴🟠🟡🟢]\s*)?(?:\*\*\[[a-z-]+\]\*\*\s*)?",
     re.IGNORECASE,
@@ -1335,6 +1334,31 @@ def prepare_review_comments(
     )
 
 
+def _detail_text(value: str) -> str:
+    """Keep a note on one line and escape HTML outside Markdown code spans."""
+    text = " ".join(value.split())
+    parts = []
+    pos = 0
+    while token := _DETAIL_TOKEN_RE.search(text, pos):
+        parts.append(text[pos:token.start()])
+        pos = token.end()
+        literal = token[0]
+        # Consume escapes in pairs. Both '<' and '\<' display as '<' in prose.
+        if literal in ("<", r"\<"):
+            literal = "&lt;"
+        elif literal.startswith("`"):
+            # Inside code, backslashes are literal. Only an equal-length run
+            # closes the span. An unmatched opener leaves the rest as prose.
+            for end in _BACKTICK_RUN_RE.finditer(text, pos):
+                if end[0] == literal:
+                    pos = end.end()
+                    literal = text[token.start():pos]
+                    break
+        parts.append(literal)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def format_review_summary(
     review: ReviewOutput,
     reviewable_size: ReviewableSize,
@@ -1395,19 +1419,12 @@ def format_review_summary(
                 f"\n  {item['body'].replace(chr(10), chr(10) + '  ')}"
             )
 
-    def detail_text(value: str) -> str:
-        # GitHub displays HTML entities literally inside inline code.
-        return _CODE_SPAN_OR_LT_RE.sub(
-            lambda match: match[0] if match[1] else "&lt;",
-            " ".join(value.split()),
-        )
-
     lines.extend([
         "",
         "<details>",
         "<summary>Scope and verification</summary>",
         "",
-        f"- **Areas:** {detail_text(review.classification)}",
+        f"- **Areas:** {_detail_text(review.classification)}",
         f"- **Size:** ~{reviewable_size.total} hand-written lines "
         f"(+{reviewable_size.additions} / -{reviewable_size.deletions})",
     ])
@@ -1415,7 +1432,7 @@ def format_review_summary(
         ("Static checks", review.static_checks),
         ("CI or unverified", review.ci_or_unverified),
     ):
-        bullets = [f"- {detail_text(note)}" for note in notes if note.strip()]
+        bullets = [f"- {_detail_text(note)}" for note in notes if note.strip()]
         if bullets:
             lines.extend(["", f"**{label}**", "", *bullets])
     lines.extend(["", "</details>"])
