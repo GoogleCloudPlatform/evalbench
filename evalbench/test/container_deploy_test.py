@@ -44,6 +44,7 @@ _EXAMPLE_CONFIGS = {
     for generator, directory in (
         ("agy_cli", "agy-cli-tools"),
         ("claude_code", "claude-code-tools"),
+        ("codex_cli", "codex-cli-tools"),
         ("gemini_cli", "gemini-cli-tools"),
     )
 }
@@ -264,18 +265,32 @@ class TestExampleContainerizedConfig(unittest.TestCase):
                 self._check_example(load_yaml_config(path), generator)
 
     def test_gemini_example_scores_the_native_write_file_call(self):
-        self._check_native_tool_score("gemini_cli", "write_file")
+        self._check_tool_score("gemini_cli", "write_file")
 
     def test_agy_example_scores_the_native_run_command_call(self):
-        self._check_native_tool_score("agy_cli", "run_command")
+        self._check_tool_score("agy_cli", "run_command")
 
-    def _check_native_tool_score(self, generator, tool):
+    def test_codex_example_waits_for_the_cloud_sql_mcp_server(self):
+        cfg = load_yaml_config(_EXAMPLE_CONFIGS["codex_cli"])
+        model = load_yaml_config(os.path.join(_REPO_ROOT, cfg["model_config"]))
+        self.assertEqual(model["setup"]["config"]["mcp_optional_startup_grace_ms"], 0)
+        self.assertEqual(model["sandbox_mode"], "read-only")
+        self.assertEqual(model["approval_mode"], "never")
+        self.assertEqual(
+            model["fake_mcp_tools"]["cloud-sql"][0]["annotations"],
+            {"readOnlyHint": True},
+        )
+
+    def test_codex_example_scores_the_cloud_sql_mcp_call(self):
+        self._check_tool_score("codex_cli", "cloud-sql__list_instances")
+
+    def _check_tool_score(self, generator, tool):
         cfg = load_yaml_config(_EXAMPLE_CONFIGS[generator])
         with open(os.path.join(_REPO_ROOT, cfg["dataset_config"]), encoding="utf-8") as f:
             scenario, = json.load(f)["scenarios"]
 
-        # The default filter drops native tools from both trajectories, so
-        # even a missing call would look like a perfect match.
+        # Check the negative case too: filtering out the expected tool can
+        # otherwise turn two empty trajectories into a perfect match.
         for tools, expected in (([], 0), ([tool], 100)):
             with self.subTest(tools=tools):
                 row = {

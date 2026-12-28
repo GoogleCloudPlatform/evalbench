@@ -1,0 +1,20 @@
+# Each case gets a fresh Codex home. See docs/containerized_evals.md.
+dataset_config: datasets/codex-cli-tools/codex-cli-sandbox.evalset.json
+dataset_format: agent-format
+orchestrator: agent
+containerization: true
+eval_case_timeout: 30m
+
+# Set the secret reference in the model config before uploading both YAMLs.
+model_config: datasets/model_configs/codex_cli_sandbox_model.yaml
+simulated_user_model_config: datasets/model_configs/noop_agent_model.yaml
+
+scorers:
+  trajectory_matcher: {}
+  turn_count: {}
+  end_to_end_latency: {}
+  token_consumption: {}
+
+reporting:
+  csv:
+    output_directory: results

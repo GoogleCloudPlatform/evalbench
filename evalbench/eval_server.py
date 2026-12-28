@@ -54,6 +54,7 @@ from util import callerauth
 from util import health
 from util import secretauth
 from util.config import disable_yaml_env_expansion
+from util.dataform_workspace import enforce_dynamic_dataform_repositories
 from util.netguard import restrict_mcp_tools
 from evalproto import eval_service_pb2_grpc
 
@@ -87,6 +88,7 @@ async def _serve():
     disable_yaml_env_expansion()
     restrict_mcp_tools()
     enable_server_session_confinement()
+    enforce_dynamic_dataform_repositories()
 
     # Only ALTS gives the identity of a caller, so only the ALTS server has a
     # caller policy. Settings that give no usable policy stop the start here.

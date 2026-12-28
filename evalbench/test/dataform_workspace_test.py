@@ -211,7 +211,7 @@ def test_download_and_zip_success(
     mock_file_response.file_contents = b"SELECT 1 as value"
     mock_client.read_file.return_value = mock_file_response
 
-    zip_bytes = helper.download_and_zip(WORKSPACE_URI)
+    zip_bytes = helper.download_and_zip(WORKSPACE_URI, "job-123")
 
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zip_file:
         assert zip_file.namelist() == ["definitions/my_view.sqlx"]
@@ -219,6 +219,107 @@ def test_download_and_zip_success(
             zip_file.read("definitions/my_view.sqlx")
             == b"SELECT 1 as value"
         )
+
+
+@pytest.mark.parametrize("workspace_uri", [
+    "projects/my-project/locations/us-central1/invalid/repo-id/workspaces/default",
+    f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/evalbench-job-123/workspaces/..",
+    f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/evalbench-job-123/workspaces/a/b",
+    f"{WORKSPACE_URI}\n",
+])
+def test_download_and_zip_invalid_uri(
+    mock_client: MagicMock, helper: DataformWorkspaceManager, workspace_uri
+):
+    with pytest.raises(ValueError, match="Invalid workspace URI"):
+        helper.download_and_zip(workspace_uri, "job-123")
+    mock_client.search_files.assert_not_called()
+    mock_client.read_file.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_job_id", ["", "../other", "job-123\n"])
+def test_download_and_zip_invalid_job_id(
+    mock_client: MagicMock, helper: DataformWorkspaceManager, bad_job_id
+):
+    with pytest.raises(ValueError, match="Invalid job ID"):
+        helper.download_and_zip(WORKSPACE_URI, bad_job_id)
+    mock_client.search_files.assert_not_called()
+
+
+def test_download_and_zip_allows_trusted_static_repository(
+    mock_client: MagicMock, helper: DataformWorkspaceManager
+):
+    static_uri = (
+        f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/"
+        "team-static-repo/workspaces/dev"
+    )
+    mock_client.search_files.return_value = []
+
+    zip_bytes = helper.download_and_zip(
+        static_uri, "job-123", allowed_repository_id="team-static-repo"
+    )
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zip_file:
+        assert zip_file.namelist() == []
+    mock_client.search_files.assert_called_once_with(
+        request={"workspace": static_uri}
+    )
+
+
+@pytest.mark.parametrize("workspace_uri", [
+    # Dynamic job repo must be rejected when pinned to a static repo.
+    WORKSPACE_URI,
+    # Different project with matching repo ID.
+    "projects/corp-prod/locations/us-west4/repositories/"
+    "team-static-repo/workspaces/dev",
+    # Different location with matching repo ID.
+    f"projects/{PROJECT_ID}/locations/us-central1/repositories/"
+    "team-static-repo/workspaces/dev",
+    # Foreign repository in same project/location.
+    f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/"
+    "finance-etl/workspaces/dev",
+])
+def test_download_and_zip_static_repo_rejects_mismatched_uri(
+    mock_client: MagicMock, helper: DataformWorkspaceManager, workspace_uri
+):
+    with pytest.raises(ValueError, match="is not the repository of job"):
+        helper.download_and_zip(
+            workspace_uri, "job-123", allowed_repository_id="team-static-repo"
+        )
+    mock_client.search_files.assert_not_called()
+    mock_client.read_file.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_repo_id", ["", "../other", "repo\n"])
+def test_download_and_zip_rejects_invalid_allowed_repository_id(
+    mock_client: MagicMock, helper: DataformWorkspaceManager, bad_repo_id
+):
+    with pytest.raises(ValueError, match="Invalid repository ID"):
+        helper.download_and_zip(
+            WORKSPACE_URI, "job-123", allowed_repository_id=bad_repo_id
+        )
+    mock_client.search_files.assert_not_called()
+
+
+@pytest.mark.parametrize("workspace_uri", [
+    # Another project.
+    "projects/corp-prod/locations/us-west4/repositories/"
+    "evalbench-job-123/workspaces/default",
+    # Another location.
+    f"projects/{PROJECT_ID}/locations/us-central1/repositories/"
+    "evalbench-job-123/workspaces/default",
+    # Another repository in the same project/location.
+    f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/"
+    "finance-etl/workspaces/prod",
+    # Another job's repository.
+    f"projects/{PROJECT_ID}/locations/{LOCATION}/repositories/"
+    "evalbench-other-job/workspaces/default",
+])
+def test_download_and_zip_rejects_other_repository(
+    mock_client: MagicMock, helper: DataformWorkspaceManager, workspace_uri
+):
+    with pytest.raises(ValueError, match="is not the repository of job"):
+        helper.download_and_zip(workspace_uri, "job-123")
+    mock_client.search_files.assert_not_called()
+    mock_client.read_file.assert_not_called()
 
 
 def test_teardown_workspace_success(
