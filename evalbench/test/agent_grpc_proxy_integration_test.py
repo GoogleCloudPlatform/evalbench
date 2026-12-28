@@ -119,8 +119,8 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         self.run_config = {
             "experiment_name": "test_agent_grpc_proxy_integration",
             "orchestrator": "agent",
-            "model_config": self.model_config_path,
-            "simulated_user_model_config": self.simulated_user_config_path,
+            "model_config": "model_config.yaml",
+            "simulated_user_model_config": "simulated_user.yaml",
             "dataset_format": "agent-format",
             "dataset_config": "scenarios.json",
             "scorers": {
@@ -147,8 +147,8 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         self.multi_scenario_run_config = {
             "experiment_name": "test_multi_scenario_concurrency",
             "orchestrator": "agent",
-            "model_config": self.model_config_path,
-            "simulated_user_model_config": self.simulated_user_config_path,
+            "model_config": "model_config.yaml",
+            "simulated_user_model_config": "simulated_user.yaml",
             "dataset_format": "agent-format",
             "dataset_config": "multi_scenarios.json",
             "runners": {
@@ -201,11 +201,17 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
             patcher.stop()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def _dataset_resource(self, address: str, local_path: str):
+    def _resource(self, address: str, local_path: str):
         with open(local_path, "rb") as f:
             return eval_config_pb2.Google3Resources(
                 address=address, content=f.read()
             )
+
+    def _model_resources(self):
+        return [
+            self._resource("model_config.yaml", self.model_config_path),
+            self._resource("simulated_user.yaml", self.simulated_user_config_path),
+        ]
 
     async def _run_client_session(self, session_id: str, run_config: dict, skill_name: str = "dataform_best_practices"):
         metadata = [("client-rpc-id", session_id)]
@@ -224,7 +230,8 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         cfg_req = eval_config_pb2.EvalConfigRequest(
             yaml_config=yaml_bytes,
             resources=[
-                self._dataset_resource("scenarios.json", self.scenarios_path)
+                *self._model_resources(),
+                self._resource("scenarios.json", self.scenarios_path)
             ],
         )
         cfg_resp = await self.stub.EvalConfig(cfg_req, metadata=metadata)
@@ -386,7 +393,8 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
             eval_config_pb2.EvalConfigRequest(
                 yaml_config=yaml_bytes,
                 resources=[
-                    self._dataset_resource(
+                    *self._model_resources(),
+                    self._resource(
                         "multi_scenarios.json", self.multi_scenarios_path
                     )
                 ],
