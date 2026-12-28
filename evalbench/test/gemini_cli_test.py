@@ -543,6 +543,14 @@ def setup_run():
         yield run
 
 
+@pytest.mark.parametrize("skills", [{"action": "install"}, {}, "plugin", None])
+def test_non_list_skills_stop_setup(tmp_path, monkeypatch, setup_run, skills):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    with pytest.raises(AgentSetupError, match="gemini_cli setup.skills: Expected a list"):
+        generator._setup_skills(skills)
+    setup_run.assert_not_called()
+
+
 def test_extension_failure_stops_setup_at_original_config_index(
     tmp_path, monkeypatch, setup_run,
 ):
@@ -586,6 +594,41 @@ def test_extension_requires_a_target_before_cleanup(tmp_path, monkeypatch, setup
         generator._install_extensions(["first", target])
     run.assert_not_called()
     setup_run.assert_not_called()
+
+
+def test_extension_setup_reuses_exact_names_in_the_same_sandbox(tmp_path, monkeypatch, setup_run):
+    local = tmp_path / "local-folder"
+    local.mkdir()
+    (local / "gemini-extension.json").write_text('{"name": "local-tool"}')
+    targets = {
+        "https://example.org/cloud-sql-postgresql.git#0.4.0": "cloud-sql-postgresql",
+        "https://example.org/gemini-cli-cloud-sql": "cloud-sql",
+        str(local): "local-tool",
+    }
+    # Neither a substring nor the directory name overrides an exact manifest name.
+    installed = {"sql", "local-folder"}
+
+    def fake_cli(cmd, **kwargs):
+        if cmd[-1] == "list":
+            return MagicMock(returncode=0, stdout="\n".join(f"✓ {name} (1.0)" for name in installed))
+        assert cmd[-2] == "uninstall"
+        installed.remove(cmd[-1])
+        return MagicMock(returncode=0)
+
+    def install(cmd, *args, **kwargs):
+        name = targets[cmd[cmd.index("install") + 1]]
+        if name in installed:
+            raise AgentSetupError("Duplicate installation")
+        installed.add(name)
+
+    setup_run.side_effect = install
+    with patch("generators.models.gemini_cli.subprocess.run", side_effect=fake_cli):
+        for _ in range(2):
+            generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+            generator.gemini_cli_version = "gemini-cli@0.36.0"
+            generator._install_extensions(list(targets))
+            assert installed == set(targets.values())
+    assert setup_run.call_count == len(targets)
 
 
 def test_extension_list_skips_installed_and_duplicate_targets(tmp_path, monkeypatch, setup_run):

@@ -671,7 +671,8 @@ class TestCodexCliSecretGuards(unittest.TestCase):
             if cmd[0] == "git":
                 os.makedirs(cmd[-1])
             auth_path = os.path.join(env["CODEX_HOME"], "auth.json")
-            events.append((cmd[0], "OPENAI_API_KEY" in env, os.path.exists(auth_path)))
+            has_key = "OPENAI_API_KEY" in env or "CODEX_API_KEY" in env
+            events.append((cmd[0], has_key, os.path.exists(auth_path)))
 
         return patch.object(CodexCliGenerator, "_run_setup_command", side_effect=_fake_run)
 
@@ -744,7 +745,7 @@ class TestCodexCliSecretGuards(unittest.TestCase):
         with (
             patch.dict(
                 os.environ,
-                {"HOME": self.tmp, "OPENAI_API_KEY": "local-dev-key"},
+                {"HOME": self.tmp, "OPENAI_API_KEY": "local-dev-key", "CODEX_API_KEY": "host-codex-key"},
                 clear=False,
             ),
             self._capture_plugin_setup(events),
@@ -895,8 +896,8 @@ class TestCodexCliSecretGuards(unittest.TestCase):
         self.assertNotIn("[mcp_servers.evil]", toml_text)
         self.assertIn("[mcp_servers.good]", toml_text)
 
-    def test_plugin_and_mcp_repo_setup_strip_openai_api_key(self):
-        gen = self._make_generator({"model": "gpt-5"})
+    def test_plugin_and_mcp_repo_setup_strip_api_keys(self):
+        gen = self._make_generator({"model": "gpt-5", "env": {"CODEX_API_KEY": "configured-key"}})
         gen.env["OPENAI_API_KEY"] = "should-not-leak"
 
         events = []

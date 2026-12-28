@@ -346,56 +346,14 @@ class GeminiCliGenerator(AgentCliGenerator):
 
         return real_skill_path, fake_skill_path
 
-    @staticmethod
-    def _validate_skill_tree(skill_root: str) -> None:
-        """Ensures a skill directory contains only regular files, directories,
-        and internal regular-file symlinks."""
-        real_root = os.path.realpath(skill_root)
-
-        def _on_walk_error(err: OSError) -> None:
-            raise SessionPathConfinementError(
-                "Unable to inspect skill directory"
-            ) from err
-
-        for dirpath, dirnames, filenames in os.walk(
-            real_root, followlinks=False, onerror=_on_walk_error
-        ):
-            for entry in (*dirnames, *filenames):
-                entry_path = os.path.join(dirpath, entry)
-                rel_path = os.path.relpath(entry_path, real_root)
-                try:
-                    st = os.lstat(entry_path)
-                except OSError as e:
-                    raise SessionPathConfinementError(
-                        f"Unable to inspect skill entry: {rel_path!r}"
-                    ) from e
-                if stat.S_ISLNK(st.st_mode):
-                    try:
-                        target_path = contained_path(real_root, rel_path)
-                    except ValueError as e:
-                        raise SessionPathConfinementError(
-                            f"Skill directory contains escaping symlink: {rel_path!r}"
-                        ) from e
-                    if not os.path.isfile(target_path):
-                        raise SessionPathConfinementError(
-                            f"Skill directory contains non-file symlink target: {rel_path!r}"
-                        )
-                elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-                    raise SessionPathConfinementError(
-                        f"Skill directory contains unsupported entry: {rel_path!r}"
-                    )
-
     def _setup_skills(self, skills: list):
         """Sets up skills by copying them or performing specified actions."""
-        if not skills:
-            return
-
         real_skills_dir = os.path.join(self.real_home, ".gemini", "skills")
 
         setup_env = os.environ.copy()
         setup_env.update(self.env)
 
-        for index, skill_config in enumerate(skills):
+        for index, skill_config in self._skill_entries(skills):
             with self._plugin_setup(f"setup.skills[{index}]"):
                 if isinstance(skill_config, dict):
                     self._setup_skill_action(skill_config, setup_env)
@@ -631,6 +589,24 @@ class GeminiCliGenerator(AgentCliGenerator):
             logging.error(f"Failed to verify MCP server {server_name}: {e}")
             return False
 
+    @staticmethod
+    def _extension_names(target: str) -> set[str]:
+        """Return the exact names Gemini CLI can report for this target."""
+        manifest_path = os.path.join(target, "gemini-extension.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, encoding="utf-8") as f:
+                    manifest = json.load(f)
+                name = manifest.get("name") if isinstance(manifest, dict) else None
+                if isinstance(name, str) and name.strip():
+                    return {name}
+            except (OSError, ValueError):
+                logging.warning("Could not read the local extension manifest")
+
+        repo = target.partition("#")[0].rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        # Some repositories use gemini-cli-<name> for an extension named <name>.
+        return {target, repo, repo.removeprefix("gemini-cli-")} - {""}
+
     def _install_extensions(self, extensions: dict | list):
         """Installs/Syncs specified extensions using gemini-cli."""
         if not isinstance(extensions, (dict, list)):
@@ -649,7 +625,7 @@ class GeminiCliGenerator(AgentCliGenerator):
                 if not isinstance(settings, dict):
                     raise AgentSetupError("Expected a settings mapping")
                 requested.setdefault(ext, (index, settings))
-        extension_names = sorted(requested)
+        names = {ext: self._extension_names(ext) for ext in requested}
 
         install_env = os.environ.copy()
         install_env.update(self.env)
@@ -723,16 +699,8 @@ class GeminiCliGenerator(AgentCliGenerator):
         except Exception as e:
             logging.warning(f"Failed to list extensions: {e}")
 
-        # Uninstall extraneous extensions
-        to_uninstall = []
-        for ext_name in installed_extensions:
-            keep = False
-            for req in extension_names:
-                if ext_name in req:
-                    keep = True
-                    break
-            if not keep:
-                to_uninstall.append(ext_name)
+        # Use the same names for cleanup and installation on a reused sandbox.
+        to_uninstall = sorted(installed_extensions.difference(*names.values()))
 
         if to_uninstall:
             logging.info(f"Uninstalling extraneous extensions: {to_uninstall}")
@@ -757,11 +725,10 @@ class GeminiCliGenerator(AgentCliGenerator):
                     logging.warning(f"Failed to uninstall extension {ext}: {e}")
 
         # Install requested extensions
-        for ext in extension_names:
+        for ext in sorted(requested):
             index, settings = requested[ext]
             source = f"setup.extensions[{index}]"
-            repo = ext.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
-            if ext in installed_extensions or repo in installed_extensions:
+            if names[ext] & installed_extensions:
                 logging.info("Skipping already installed %s", source)
                 continue
 
@@ -791,22 +758,9 @@ class GeminiCliGenerator(AgentCliGenerator):
 
             # Manifest discovery and optional settings remain best effort.
             try:
-                search_name = None
-                manifest_path = os.path.join(ext, "gemini-extension.json")
-                if os.path.exists(manifest_path):
-                    try:
-                        with open(manifest_path, "r") as f:
-                            manifest = json.load(f)
-                            search_name = manifest.get("name")
-                    except Exception as e:
-                        logging.warning(f"Failed to read local manifest at {manifest_path}: {e}")
-
-                if not search_name:
-                    search_name = repo
-
-                if search_name and os.path.exists(self.extensions_dir):
+                if os.path.exists(self.extensions_dir):
                     for item in os.listdir(self.extensions_dir):
-                        if search_name in item:
+                        if item in names[ext]:
                             ext_dir = os.path.join(self.extensions_dir, item)
                             self._patch_manifest_sensitive(ext_dir)
                             # For gemini-cli >= 0.36.0, --skip-settings was used
