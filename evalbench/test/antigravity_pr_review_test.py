@@ -345,6 +345,23 @@ def test_review_summary_collapses_scope_and_lists_checks_separately():
     assert details.endswith("\n\n</details>")
 
 
+def test_review_summary_preserves_code_spans_but_escapes_html_in_prose():
+    review = review_mod.ReviewOutput(
+        verdict="Approve pending CI.",
+        classification="`datasets/<name>/run_config.yaml`",
+        static_checks=["Compare `list<T>` and `` `<name>` `` before </details>"],
+        ci_or_unverified=["Unmatched ` before </details>", r"Escaped \`</details>`"],
+    )
+    size = review_mod.ReviewableSize(additions=1, deletions=0, excluded_files=())
+    body = review_mod.format_review_summary(review, size)
+
+    assert "`datasets/<name>/run_config.yaml`" in body
+    assert "Compare `list<T>` and `` `<name>` `` before &lt;/details>" in body
+    assert "Unmatched ` before &lt;/details>" in body
+    assert r"Escaped \`&lt;/details>`" in body
+    assert body.count("</details>") == 1
+
+
 def test_review_summary_omits_empty_checks_and_keeps_findings_visible():
     review = review_mod.ReviewOutput(
         verdict="Request changes.",

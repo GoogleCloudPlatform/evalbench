@@ -96,6 +96,9 @@ _HUNK_HEADER_RE = re.compile(
 )
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,256}$")
+# Match a complete code span before considering individual '<' characters.
+# The opening and closing runs of backticks must have the same length.
+_CODE_SPAN_OR_LT_RE = re.compile(r"(?<![\\`])(`+)(?!`).*?(?<!`)\1(?!`)|<")
 _LEADING_SEVERITY_PREFIX_RE = re.compile(
     r"^(?:[🔴🟠🟡🟢]\s*)?(?:\*\*\[[a-z-]+\]\*\*\s*)?",
     re.IGNORECASE,
@@ -1392,9 +1395,12 @@ def format_review_summary(
                 f"\n  {item['body'].replace(chr(10), chr(10) + '  ')}"
             )
 
-    # Keep each note on one line and prevent HTML from closing the details block.
     def detail_text(value: str) -> str:
-        return " ".join(value.split()).replace("<", "&lt;")
+        # GitHub displays HTML entities literally inside inline code.
+        return _CODE_SPAN_OR_LT_RE.sub(
+            lambda match: match[0] if match[1] else "&lt;",
+            " ".join(value.split()),
+        )
 
     lines.extend([
         "",
