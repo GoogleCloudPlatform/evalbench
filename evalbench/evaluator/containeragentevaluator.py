@@ -54,17 +54,24 @@ from container.spec import (
 )
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from evaluator.agentevaluator import _check_num_trials
+from generators.models import codex_cli
 from generators.models.mcp_tools import (
     McpToolsInvalidConfigError,
     McpToolsNotPermittedError,
 )
-from util.config import get_eval_case_timeout, load_yaml_config
+from util.config import (
+    InvalidContainerModelError,
+    get_eval_case_timeout,
+    load_yaml_config,
+    load_yaml_text,
+)
 from util.context import (
     confined_session_dir_var,
     is_server_session_confinement_enabled,
 )
 from util.eval_executor import size_from_env
 from util.safepath import (
+    CONFINEMENT_ERRORS,
     ConfinedFileTooLargeError,
     SessionConfinementContextError,
     SessionPathConfinementError,
@@ -72,7 +79,7 @@ from util.safepath import (
 )
 from work.agentscorework import AgentScoreWork
 
-SUPPORTED_GENERATORS = frozenset({"agy_cli", "claude_code", "gemini_cli"})
+SUPPORTED_GENERATORS = frozenset({"agy_cli", "claude_code", "codex_cli", "gemini_cli"})
 
 # Max concurrent threads for server-side scoring of completed case rows.
 _SERVER_SCORING_MAX_WORKERS = 10
@@ -139,6 +146,19 @@ class ContainerAgentEvaluator:
         self.generator_name = self._validate_generator(
             config, allowed_root=self._confined_session_dir()
         )
+        if self.generator_name == "codex_cli":
+            # Job env is visible to readers of the Kubernetes Job definition.
+            run_env = config.get("env", {})
+            codex_cli.validate_container_env(run_env)
+            for env in (
+                self.containerization.env,
+                self.containerization.inherit_env,
+                run_env,
+            ):
+                if codex_cli.API_KEY_ENV_VARS.intersection(env):
+                    raise InvalidContainerModelError(
+                        "Do not pass Codex API keys in the Job environment."
+                    )
         self.num_trials = _check_num_trials(
             config.get("num_trials", 1), "the run config")
         # Slots are process-wide: the server runs many eval sessions at once
@@ -262,6 +282,8 @@ class ContainerAgentEvaluator:
                 f"generator {generator!r}. Set `containerization.enabled: false` "
                 f"to run it in-process."
             )
+        if generator == "codex_cli":
+            codex_cli.validate_container_model(model_config)
         return generator
 
     @property
@@ -569,7 +591,7 @@ class ContainerAgentEvaluator:
             index = active_indices[0]
             try:
                 scored[index] = score_one(rows_by_case[index])
-            except (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                 raise
             except Exception as e:
                 record_error(index, e)
@@ -597,6 +619,7 @@ class ContainerAgentEvaluator:
                 except (
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                 ):
                     abort_fast = True
                     for pending in futures:
@@ -1019,7 +1042,7 @@ class ContainerAgentEvaluator:
             confined_root if confined_root is not None else self._session_dir()
         )
         run_time_iso = run_time.isoformat()
-        return [
+        specs = [
             EvalCaseSpec.build(
                 scenario=scenario,
                 config=self.config,
@@ -1030,6 +1053,54 @@ class ContainerAgentEvaluator:
             )
             for scenario in scenarios
         ]
+        # Packaging rereads the model. Check the bytes destined for the
+        # ConfigMap, once per distinct model rather than once per trial.
+        checked = set()
+        for spec in specs:
+            agent_path = spec.config["model_config"]
+            agent_file = os.path.basename(agent_path)
+            if agent_file not in spec.model_files:
+                raise InvalidContainerModelError("Missing case model config.")
+            for name, text in spec.model_files.items():
+                agent = name == agent_file
+                if not agent and self.generator_name != "codex_cli":
+                    continue
+                if (agent, text) not in checked:
+                    self._validate_packaged_model(text, spec.allow_yaml_env, agent)
+                    checked.add((agent, text))
+            if self.generator_name == "codex_cli":
+                self._validate_codex_scenario(spec)
+        return specs
+
+    def _validate_packaged_model(self, text: str, expand_env: bool, agent: bool) -> None:
+        try:
+            model = load_yaml_text(text, expand_env=expand_env)
+        except yaml.YAMLError:
+            raise InvalidContainerModelError("Invalid case model YAML.") from None
+        if not isinstance(model, dict):
+            raise InvalidContainerModelError("Expected a case model mapping.")
+        if agent and (model.get("generator") != self.generator_name or model.get("generator_class")):
+            raise InvalidContainerModelError("Case model changed during packaging.")
+        if self.generator_name == "codex_cli":
+            codex_cli.validate_container_model(model, agent=agent)
+
+    @staticmethod
+    def _validate_codex_scenario(spec: EvalCaseSpec) -> None:
+        if spec.config.get("simulated_user_model_config") == spec.config["model_config"]:
+            raise InvalidContainerModelError("A simulated user cannot share the Codex home.")
+        # Scenario settings are applied after the worker creates its auth file.
+        env = spec.scenario.get("env", {})
+        codex_cli.validate_container_env(env)
+        reserved = codex_cli.API_KEY_ENV_VARS | {"HOME", "CODEX_HOME"}
+        if reserved.intersection(env):
+            raise InvalidContainerModelError(
+                "Codex scenarios cannot override API keys or sandbox paths."
+            )
+        for path in spec.env_files:
+            if os.path.normpath(path) == ".codex/auth.json":
+                raise InvalidContainerModelError(
+                    "Codex env_files cannot replace .codex/auth.json."
+                )
 
     def _session_dir(self) -> Optional[str]:
         """Where this run's `env_files/` live, mirroring the CLI generators.

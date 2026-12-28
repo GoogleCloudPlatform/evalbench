@@ -130,11 +130,13 @@ EvalBench runs each script as `bash <script> <directory>`. It writes the script 
 | --- | --- | --- |
 | Directory | `<output_directory>/<job_id>` of the `csv` reporter (default `results/<job_id>`) | `/tmp_sessions/<session_id>` |
 | `set_up_script` exits with a non-zero code or reaches `script_timeout` | EvalBench logs the error and runs the evaluation. | The run fails with `FAILED_PRECONDITION`. The evaluation and `tear_down_script` do not run. |
-| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish (before `incomplete_reason` checks), or on `SlotWaitTimedOut` if `set_up_script` ran. |
+| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish, before the incomplete-result check. If setup succeeds, the server also attempts teardown on errors, cancellation, or an RPC deadline. |
 
 In both modes:
  - If a script file does not exist, EvalBench logs an error and continues.
  - The exit code of `tear_down_script` does not change the result of the run.
+
+If the caller cancels `Eval` or its deadline expires, the server signals case cancellation. It waits for submitted work before teardown. If cleanup takes more than 5 seconds, it continues in the background with the session locked. The 8-hour active-session limit still applies. Server termination can interrupt cleanup.
 
 In gRPC service mode, the scripts do not run with the `grpc_proxy` and `agent_grpc_proxy` generators.
 
@@ -200,7 +202,7 @@ The `reporting` section specifies how and where the evaluation results will be r
 
 For batch `agent` or `geminicli` runs, set `containerization: true` (or `containerization: {enabled: true}`). Each scenario or trial runs in a separate Kubernetes Job on GKE. The default is `false`.
 
-Choose a run config for your generator: [Antigravity CLI](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml), or [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml).
+Choose a run config for your generator: [Antigravity CLI](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml), [Codex CLI](/datasets/codex-cli-tools/example_run_containerized_config.yaml), or [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml).
 
 In a remote run config, you can only enable or disable `containerization`. You can also set `eval_case_timeout` at the top level. The eval server controls worker pools, concurrency, resources, Job timeouts, image, namespace, and service account. See [containerized eval cases](/docs/containerized_evals.md) for cluster setup and limits.
 

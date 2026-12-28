@@ -13,6 +13,7 @@ from generators.models.mcp_tools import (
     McpToolsNotPermittedError,
 )
 from util.config import load_yaml_config
+from util.safepath import CONFINEMENT_ERRORS
 from mp import mprunner
 from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
@@ -78,6 +79,7 @@ class CortadoEvaluator:
                 except (
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                 ):
                     raise
                 except Exception as e:

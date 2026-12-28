@@ -22,6 +22,7 @@ from generators.models.mcp_tools import (
 )
 from mp import mprunner
 from util import truncateExecutionOutputs
+from util.safepath import CONFINEMENT_ERRORS
 from work import multi_trial_scorework
 from work import promptgenwork
 from work import scorework
@@ -273,6 +274,7 @@ class Evaluator:
                     except (
                         McpToolsNotPermittedError,
                         McpToolsInvalidConfigError,
+                        *CONFINEMENT_ERRORS,
                     ):
                         raise
                     except Exception as e:
@@ -326,6 +328,7 @@ class Evaluator:
                         except (
                             McpToolsNotPermittedError,
                             McpToolsInvalidConfigError,
+                            *CONFINEMENT_ERRORS,
                         ):
                             raise
                         except Exception as e:

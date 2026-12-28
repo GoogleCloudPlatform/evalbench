@@ -582,16 +582,16 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self._model_paths = {}
+        session_root = os.path.join(self.tmp, "sessions")
+        for module in ("util.sessionmgr", "util.config", "eval_service"):
+            self.enterContext(patch(f"{module}.SESSION_RESOURCES_PATH", session_root))
+        self._models = {}
         for name, generator in (
             ("eval", "agy_cli"),
             ("interact", "grpc_proxy"),
             ("agent", "agent_grpc_proxy"),
         ):
-            path = os.path.join(self.tmp, f"{name}_model.yaml")
-            with open(path, "w", encoding="utf-8") as handle:
-                yaml.safe_dump({"generator": generator}, handle)
-            self._model_paths[name] = path
+            self._models[f"{name}_model.yaml"] = f"generator: {generator}\n".encode()
 
         self.server = grpc.aio.server(
             interceptors=[SessionManagerInterceptor("SessionManagerInterceptor")]
@@ -622,7 +622,11 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn_resp.response, "ack")
         cfg_resp = await self.stub.EvalConfig(
             eval_config_pb2.EvalConfigRequest(
-                yaml_config=yaml.safe_dump(config).encode("utf-8")
+                yaml_config=yaml.safe_dump(config).encode("utf-8"),
+                resources=[eval_config_pb2.Google3Resources(
+                    address=config["model_config"],
+                    content=self._models[config["model_config"]],
+                )],
             ),
             metadata=metadata,
         )
@@ -651,7 +655,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
                 )
                 config = {
                     "orchestrator": "geminicli",
-                    "model_config": self._model_paths["eval"],
+                    "model_config": "eval_model.yaml",
                     "scorers": {"goal_completion": {}},
                     "summary_in_response": summary_in_response,
                     "reporting": {
@@ -693,7 +697,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_no_summary,
             {
                 "orchestrator": "geminicli",
-                "model_config": self._model_paths["eval"],
+                "model_config": "eval_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "ignore_reporting_errors": True,
                 "reporting": {
@@ -729,7 +733,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_with_summary,
             {
                 "orchestrator": "geminicli",
-                "model_config": self._model_paths["eval"],
+                "model_config": "eval_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "summary_in_response": True,
                 "ignore_reporting_errors": True,
@@ -769,7 +773,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata,
             {
                 "orchestrator": "geminicli",
-                "model_config": self._model_paths["eval"],
+                "model_config": "eval_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": ["bigquery"],
             },
@@ -794,7 +798,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_fail,
             {
                 "orchestrator": "interact",
-                "model_config": self._model_paths["interact"],
+                "model_config": "interact_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": {
                     "bigquery": {},
@@ -829,7 +833,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_bad,
             {
                 "orchestrator": "interact",
-                "model_config": self._model_paths["interact"],
+                "model_config": "interact_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": ["bigquery"],
             },
@@ -857,7 +861,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_opt_in,
             {
                 "orchestrator": "interact",
-                "model_config": self._model_paths["interact"],
+                "model_config": "interact_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "ignore_reporting_errors": True,
                 "reporting": {
@@ -902,7 +906,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_fail,
             {
                 "orchestrator": "agent",
-                "model_config": self._model_paths["agent"],
+                "model_config": "agent_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": {
                     "bigquery": {},
@@ -937,7 +941,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_bad,
             {
                 "orchestrator": "agent",
-                "model_config": self._model_paths["agent"],
+                "model_config": "agent_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": ["bigquery"],
             },
@@ -965,7 +969,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_opt_in,
             {
                 "orchestrator": "agent",
-                "model_config": self._model_paths["agent"],
+                "model_config": "agent_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "ignore_reporting_errors": True,
                 "reporting": {

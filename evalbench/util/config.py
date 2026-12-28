@@ -1,4 +1,5 @@
 import contextvars
+import io
 import json
 import datetime
 import logging
@@ -13,6 +14,16 @@ from typing import List, Optional
 from pyaml_env import parse_config
 import pandas as pd
 import yaml
+from .context import (
+    confined_session_dir_var,
+    is_server_session_confinement_enabled,
+)
+from .safepath import (
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+    open_confined_dir,
+    read_confined_text,
+)
 from .sessionmgr import SESSION_RESOURCES_PATH
 from google.protobuf import text_format
 
@@ -20,6 +31,41 @@ logging.getLogger().setLevel(logging.INFO)
 
 allow_yaml_env_var = contextvars.ContextVar("allow_yaml_env", default=True)
 _yaml_env_expansion_disabled = False
+
+# Matches the gRPC request limit. Container model configs have a lower limit.
+MAX_YAML_RESOURCE_BYTES = 32 * 1024 * 1024
+MAX_SETUP_FILE_BYTES = 32 * 1024 * 1024
+SETUP_SCRIPT_FILES = frozenset({
+    "pre_setup.sql", "setup.sql", "post_setup.sql", "setup.json", "post_setup.json",
+})
+YAML_CONFIG_KEYS = frozenset({
+    "model_config",
+    "simulated_user_model_config",
+    "vuser_model_config",
+    "tools_generator_config",
+    "database_configs",
+    "endpoints_config",
+    "exceptions_config",
+})
+
+
+def iter_yaml_config_fields(config):
+    """Yields the mapping and key for each YAML path field in a run config."""
+    seen = set()
+    pending = [config]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in YAML_CONFIG_KEYS:
+                    yield node, key
+                else:
+                    pending.append(value)
+        else:
+            pending.extend(node)
 
 
 def disable_yaml_env_expansion() -> None:
@@ -60,7 +106,33 @@ def _make_env_safe_loader():
     return _EnvSafeLoader
 
 
+class InvalidContainerModelError(ValueError):
+    """Model settings that cannot be sent to a case container."""
+
+
+def load_yaml_text(text: str, *, expand_env: bool):
+    """Parses a packaged config without changing the original YAML text."""
+    if expand_env and is_yaml_env_expansion_enabled() and text:
+        return parse_config(data=text, loader=_make_env_safe_loader())
+    return yaml.safe_load(text)
+
+
 def load_yaml_config(yaml_file, expand_env: Optional[bool] = None):
+    """Loads YAML from the bound session directory or from the local CLI."""
+    session_dir = confined_session_dir_var.get()
+    if session_dir is not None:
+        try:
+            return yaml.safe_load(read_confined_text(
+                session_dir, yaml_file, max_bytes=MAX_YAML_RESOURCE_BYTES
+            ))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as e:
+            raise SessionPathConfinementError(
+                "Cannot load a valid YAML file inside the session directory."
+            ) from e
+    if is_server_session_confinement_enabled():
+        raise SessionConfinementContextError(
+            "A session directory is required to load YAML in server mode."
+        )
     current_directory = os.getcwd()
     path = os.path.join(current_directory, yaml_file)
     should_expand = (
@@ -146,6 +218,82 @@ def load_setup_scripts(setup_scripts_directory_path: str):
                 "post_setup.sql"),
         )
     return (pre_setup, setup, post_setup)
+
+
+def load_confined_db_setup(
+    session_dir: str, setup_dir: str, db_name: str,
+    db_type: str, dialect: Optional[str] = None,
+):
+    """Reads database setup files without leaving the caller's session."""
+    parts = (db_name, db_type) if dialect is None else (db_name, db_type, dialect)
+    for part in parts:
+        if (
+            not isinstance(part, str) or not part.strip()
+            or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part
+        ):
+            raise SessionPathConfinementError("Invalid database setup directory name.")
+    db_dir = os.path.join(setup_dir, db_name)
+    scripts_dir = os.path.join(db_dir, db_type)
+    try:
+        os.close(open_confined_dir(session_dir, setup_dir))
+        if dialect and dialect != db_type:
+            dialect_dir = os.path.join(db_dir, dialect)
+            try:
+                os.close(open_confined_dir(session_dir, dialect_dir))
+                scripts_dir = dialect_dir
+            except FileNotFoundError:
+                pass
+
+        def read_optional(filename):
+            try:
+                return read_confined_text(
+                    session_dir, os.path.join(scripts_dir, filename),
+                    max_bytes=MAX_SETUP_FILE_BYTES,
+                )
+            except FileNotFoundError:
+                return None
+
+        def read_sql(filename):
+            return [cmd.strip() for cmd in (read_optional(filename) or "").split(";")
+                    if cmd.strip()]
+
+        pre_setup = read_sql("pre_setup.sql")
+        setup = read_sql("setup.sql")
+        setup_json = read_optional("setup.json")
+        if setup_json is not None:
+            setup.append(setup_json)
+        post_setup_json = read_optional("post_setup.json")
+        if post_setup_json is None:
+            post_setup = read_sql("post_setup.sql")
+        else:
+            items = json.loads(post_setup_json)
+            if not isinstance(items, list):
+                raise SessionPathConfinementError("Expected a list in post_setup.json.")
+            post_setup = [json.dumps(item) for item in items]
+
+        data_dir = os.path.join(db_dir, "data")
+        try:
+            dir_fd = open_confined_dir(session_dir, data_dir)
+        except FileNotFoundError:
+            filenames = []
+        else:
+            try:
+                filenames = sorted(os.listdir(dir_fd))
+            finally:
+                os.close(dir_fd)
+        tables = {}
+        for filename in filenames:
+            if filename.endswith(".csv"):
+                text = read_confined_text(
+                    session_dir, os.path.join(data_dir, filename),
+                    max_bytes=MAX_SETUP_FILE_BYTES,
+                )
+                tables[filename[:-4]] = list(csv.reader(io.StringIO(text, newline="")))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, csv.Error):
+        raise SessionPathConfinementError(
+            "Cannot read database setup files inside the session directory."
+        ) from None
+    return (pre_setup, setup, post_setup), tables
 
 
 def _load_setup_sql(sql_file_path: str):
@@ -295,44 +443,22 @@ def with_containerization_override(
 def update_google3_relative_paths(
     experiment_config: dict, session_id: str, resource_map: dict
 ):
-    if isinstance(experiment_config, dict):
-        for key, value in experiment_config.items():
-            if isinstance(value, dict):
-                update_google3_relative_paths(value, session_id, resource_map)
-            elif isinstance(value, list):
-                values = []
-                for sub_value in value:
-                    if isinstance(sub_value,
-                                  str) and sub_value.startswith("google3/"):
-                        values.append(get_google3_relative_path(
-                            sub_value, session_id))
-                    elif isinstance(sub_value, str) and sub_value in resource_map:
-                        values.append(
-                            os.path.join(
-                                SESSION_RESOURCES_PATH,
-                                session_id,
-                                resource_map[sub_value],
-                            )
-                        )
-                    elif isinstance(sub_value, dict):
-                        for k, v in sub_value.items():
-                            if isinstance(v, str) and v.startswith("google3/"):
-                                sub_value[k] = get_google3_relative_path(
-                                    v, session_id
-                                )
-                        values.append(sub_value)
-                    else:
-                        values.append(sub_value)
-                experiment_config[key] = values
+    pending = [experiment_config]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        items = node.items() if isinstance(node, dict) else enumerate(node)
+        for key, value in items:
+            if isinstance(value, (dict, list)):
+                pending.append(value)
             elif isinstance(value, str) and value.startswith("google3/"):
-                experiment_config[key] = get_google3_relative_path(
-                    experiment_config[key], session_id
-                )
+                node[key] = get_google3_relative_path(value, session_id)
             elif isinstance(value, str) and value in resource_map:
-                experiment_config[key] = os.path.join(
-                    SESSION_RESOURCES_PATH,
-                    session_id,
-                    resource_map[value],
+                node[key] = get_google3_relative_path(
+                    resource_map[value], session_id
                 )
 
 
@@ -345,7 +471,8 @@ def get_google3_relative_path(value, session_id):
 
 
 def set_session_configs(
-    session, experiment_config: dict, expand_env: Optional[bool] = None
+    session, experiment_config: dict, expand_env: Optional[bool] = None,
+    *, yaml_configs: Optional[dict] = None,
 ):
     session["config"] = experiment_config
     # Always set dataset_config so callers can subscript it unconditionally. Some
@@ -366,13 +493,17 @@ def set_session_configs(
         and len(experiment_config["database_configs"])
     ):
         session["db_configs"] = breakdown_db_configs_by_dialect(
-            experiment_config["database_configs"], expand_env=expand_env
+            experiment_config["database_configs"], expand_env=expand_env,
+            yaml_configs=yaml_configs,
         )
     else:
         session["db_configs"] = []
     if "model_config" in experiment_config and experiment_config["model_config"]:
-        session["model_config"] = load_yaml_config(
-            experiment_config["model_config"], expand_env=expand_env)
+        model_path = experiment_config["model_config"]
+        session["model_config"] = (
+            yaml_configs[model_path] if yaml_configs is not None
+            else load_yaml_config(model_path, expand_env=expand_env)
+        )
     session["setup_config"] = {}
     if "setup_directory" in experiment_config and experiment_config["setup_directory"]:
         session["setup_config"]["setup_directory"] = experiment_config[
@@ -388,11 +519,15 @@ def generate_key(length=12):
 
 
 def breakdown_db_configs_by_dialect(
-    db_configs: list[dict], expand_env: Optional[bool] = None
+    db_configs: list[dict], expand_env: Optional[bool] = None,
+    *, yaml_configs: Optional[dict] = None,
 ):
     db_configs_by_dialect = {}
     for db_config_yaml in db_configs:
-        db_config = load_yaml_config(db_config_yaml, expand_env=expand_env)
+        db_config = (
+            yaml_configs[db_config_yaml] if yaml_configs is not None
+            else load_yaml_config(db_config_yaml, expand_env=expand_env)
+        )
         if not db_config:
             continue
         dialect = db_config.get("dialect")
