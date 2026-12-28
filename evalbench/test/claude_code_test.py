@@ -72,6 +72,19 @@ def test_invalid_marketplace_stops_before_install(marketplace, content, reason):
 
 
 @pytest.mark.parametrize("section", ["skills", "mcp_servers"])
+@pytest.mark.parametrize("plugin", ["", "  ", 42, None, "--help"])
+def test_invalid_plugin_reports_config_error_before_clone(marketplace, section, plugin):
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "plugin": plugin}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo") as clone,
+        pytest.raises(AgentSetupError) as exc,
+    ):
+        ClaudeCodeGenerator({"setup": {section: [entry]}})
+    assert f"setup.{section}[0]: install_from_repo: 'plugin'" in str(exc.value)
+    clone.assert_not_called()
+
+
+@pytest.mark.parametrize("section", ["skills", "mcp_servers"])
 def test_missing_plugin_does_not_install_first_plugin(marketplace, section):
     marketplace.write_text('{"name": "repo", "plugins": [{"name": "other"}]}')
     entry = {"action": "install_from_repo", "url": "https://example.org/repo", "plugin": "demo"}
