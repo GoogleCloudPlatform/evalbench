@@ -452,6 +452,25 @@ class TestGeneratorsTimeout(unittest.TestCase):
         self.assertIn("TimeoutError", result.stderr)
         mock_proc.kill.assert_called_once()
 
+    @patch("subprocess.Popen")
+    def test_failed_setup_logs_redacted_tail_only(self, popen):
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 2
+        process.communicate.return_value = (None, (
+            b"discard this prefix" + b"x" * 2000 + b"\n"
+            b"https://user:private@example.org/repo?token=private\n"
+            b"Authorization: Bearer private\nAPI_KEY=private\n"
+            b"bad env-value\xff\nmissing manifest"))
+        with self.assertLogs(level="ERROR") as logs, self.assertRaises(AgentSetupError) as exc:
+            AgentCliGenerator._run_setup_command(
+                ["install"], "Plugin installation", {"API_KEY": "env-value"})
+        self.assertEqual(str(exc.exception), "Plugin installation failed (exit 2)")
+        message = logs.records[0].getMessage()
+        self.assertLessEqual(len(message), 1024 + len("Plugin installation failed (exit 2): "))
+        self.assertIn("missing manifest", message)
+        for text in ("private", "env-value", "discard this prefix"):
+            self.assertNotIn(text, message)
+
     @patch("os.killpg")
     @patch("subprocess.Popen")
     def test_plugin_timeout_stops_process_group_without_decoding_output(self, popen, killpg):
@@ -463,7 +482,7 @@ class TestGeneratorsTimeout(unittest.TestCase):
             AgentCliGenerator._run_setup_command(["npm", "exec"], "Plugin installation", {})
 
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
-        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.PIPE)
         process.communicate.assert_called_once_with(input=None, timeout=120)
         killpg.assert_called_once_with(process.pid, signal.SIGKILL)
 

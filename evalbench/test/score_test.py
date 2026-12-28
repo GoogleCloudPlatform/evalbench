@@ -1,6 +1,9 @@
 """Tests for score.py module and DEFAULT_SCORERS registration."""
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +12,8 @@ from scorers.namedscorer import NamedScorer
 from scorers.exactmatcher import ExactMatcher
 from scorers.pythonscorer import PythonScorer
 from scorers.turncount import TurnCount
+from util.context import confined_session_dir_var
+from util.safepath import CONFINEMENT_ERRORS, SessionPathConfinementError
 
 
 class TestScoreModule(unittest.TestCase):
@@ -228,6 +233,43 @@ class TestScoreModule(unittest.TestCase):
         self.assertIn("rubric_pass_fail", results_by_comp)
         self.assertEqual(results_by_comp["exact_match"]["score"], 100)
         self.assertEqual(results_by_comp["rubric_pass_fail"]["score"], 100.0)
+
+    def test_compare_preserves_model_yaml_confinement_error(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        model_file = root / "model.yaml"
+        model_file.write_text("generator: noop\n", encoding="utf-8")
+        model_link = root / "model-link.yaml"
+        model_link.symlink_to(model_file)
+        token = confined_session_dir_var.set(str(root))
+        self.addCleanup(confined_session_dir_var.reset, token)
+        config = {"scorers": {"binary_rubric_scorer": {"model_config": str(model_link)}}}
+        item = {
+            "id": 1, "generated_sql": "SELECT 1", "generated_error": None,
+            "dialects": ["sqlite"], "database": "db", "job_id": "test-job",
+            "eval_results": {"scenario": {"binary_rubric": ["Correct answer"]}},
+        }
+        results = []
+        with self.assertRaises(SessionPathConfinementError):
+            score.compare(item, config, results, {"lock": threading.Lock(), "registered_models": {}})
+        self.assertEqual(results, [])
+
+    def test_compare_preserves_errors_from_scorer_execution(self):
+        item = {
+            "id": 1, "nl_prompt": "prompt", "golden_sql": "SELECT 1",
+            "query_type": "DQL", "golden_result": None, "golden_error": None,
+            "generated_sql": "SELECT 1", "generated_result": None, "generated_error": None,
+            "dialects": ["sqlite"], "database": "db", "job_id": "test-job",
+        }
+        config = {"scorers": {"exact_match": {}}}
+        for error_type in CONFINEMENT_ERRORS:
+            with self.subTest(error_type=error_type.__name__):
+                results = []
+                error = error_type("rejected")
+                with patch.object(ExactMatcher, "compare", side_effect=error):
+                    with self.assertRaises(error_type) as raised:
+                        score.compare(item, config, results, {})
+                self.assertIs(raised.exception, error)
+                self.assertEqual(results, [])
 
     def test_get_scorer_instance_none_and_bool_config(self):
         """Verify get_scorer_instance accepts None and bool configs without error."""

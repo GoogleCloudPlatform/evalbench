@@ -1,5 +1,6 @@
 from abc import abstractmethod
 from contextlib import contextmanager
+import re
 import signal
 import subprocess
 from typing import Optional
@@ -14,7 +15,9 @@ import os
 import shutil
 import stat
 import sys
+from util.config import REDACTED, redact_secrets
 from util.context import rpc_id_var
+from util.redaction import redact_text
 from util.sessionmgr import validate_session_id
 
 
@@ -87,6 +90,22 @@ def write_owner_only_file(
         os.close(dir_fd)
 
 
+def _setup_stderr_tail(stderr: bytes, env: dict) -> str:
+    """Redact before truncation so the cut cannot split a secret from its label."""
+    text = stderr.decode("utf-8", errors="replace")
+    for key, value in redact_secrets(env).items():
+        if value == REDACTED and isinstance(env[key], str) and env[key]:
+            text = text.replace(env[key], REDACTED)
+    text = redact_text(text)
+    # Git URLs can contain credentials in userinfo, query strings or fragments.
+    text = re.sub(r"\b\w+://\S+", REDACTED, text)
+    text = re.sub(
+        r"(?im)^.*(?:password|passwd|token|api[_-]?key|secret|authorization|cookie)"
+        r"['\"]?\s*[:=].*$", REDACTED, text,
+    )
+    return " ".join(text.split())[-1024:]
+
+
 class AgentSetupError(RuntimeError):
     """A required dependency failed before the first agent turn.
 
@@ -121,6 +140,19 @@ class AgentCliGenerator(QueryGenerator):
                 f"{self.name} {source}: plugin setup failed ({type(e).__name__})"
             ) from None
 
+    def _skill_entries(self, skills: object):
+        if not isinstance(skills, list):
+            raise AgentSetupError(f"{self.name} setup.skills: Expected a list")
+        return enumerate(skills)
+
+    @staticmethod
+    def _remove_setup_target(target: str) -> None:
+        """Remove stale setup files without following links to directories."""
+        if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
+            os.unlink(target)
+        elif os.path.isdir(target):
+            shutil.rmtree(target)
+
     def _clone_plugin_repo(self, url: str, workdir: str, env: dict) -> str:
         """Clone a plugin repository, optionally pinned to a branch or tag."""
         if not isinstance(url, str) or not url.strip() or "\x00" in url:
@@ -131,8 +163,7 @@ class AgentCliGenerator(QueryGenerator):
             raise AgentSetupError("Invalid plugin repository name")
         os.makedirs(workdir, exist_ok=True)
         target = os.path.join(workdir, repo_name)
-        if os.path.exists(target):
-            shutil.rmtree(target)
+        self._remove_setup_target(target)
 
         cmd = ["git", "clone", "--depth", "1"]
         if ref:
@@ -146,6 +177,7 @@ class AgentCliGenerator(QueryGenerator):
         cmd: list[str], operation: str, env: dict, *,
         timeout: int = PLUGIN_SETUP_TIMEOUT_SECONDS,
         input_text: str | None = None, cwd: str | None = None,
+        log_failure: bool = True,
     ) -> None:
         """Run a setup command without returning its arguments or output."""
         try:
@@ -154,11 +186,11 @@ class AgentCliGenerator(QueryGenerator):
             with subprocess.Popen(
                 cmd, env=env, cwd=cwd, start_new_session=True,
                 stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             ) as process:
                 try:
                     data = input_text.encode() if input_text is not None else None
-                    process.communicate(input=data, timeout=timeout)
+                    _, stderr = process.communicate(input=data, timeout=timeout)
                 except subprocess.TimeoutExpired:
                     if hasattr(os, "killpg"):
                         try:
@@ -171,6 +203,9 @@ class AgentCliGenerator(QueryGenerator):
         except (OSError, TypeError, ValueError, subprocess.SubprocessError) as e:
             raise AgentSetupError(f"{operation} failed ({type(e).__name__})") from None
         if process.returncode != 0:
+            if log_failure and stderr:
+                logging.error("%s failed (exit %d): %s", operation, process.returncode,
+                              _setup_stderr_tail(stderr, env))
             raise AgentSetupError(f"{operation} failed (exit {process.returncode})")
 
     @staticmethod
