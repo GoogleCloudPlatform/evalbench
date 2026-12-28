@@ -42,11 +42,43 @@ def test_invalid_skills_dir_stops_setup(marketplace, path):
         ClaudeCodeGenerator({"setup": {"skills_dir": path}})
 
 
+@pytest.mark.parametrize("skills", [{"action": "install_from_repo"}, {}, "plugin", None])
+def test_rejects_non_list_skills(marketplace, skills):
+    with pytest.raises(AgentSetupError, match="claude_code setup.skills: Expected a list"):
+        ClaudeCodeGenerator({"setup": {"skills": skills}})
+
+
+@pytest.mark.parametrize("options", [[], "", False, 0])
+def test_invalid_plugin_options_stop_before_clone(marketplace, options):
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "config": options}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo") as clone,
+        pytest.raises(AgentSetupError, match="Expected a plugin configuration mapping"),
+    ):
+        ClaudeCodeGenerator({"setup": {"mcp_servers": [entry]}})
+    clone.assert_not_called()
+
+
+def test_repeated_plugin_setup_reuses_marketplace(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
+    config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
+    with patch.object(ClaudeCodeGenerator, "_run_setup_command") as command:
+        first = ClaudeCodeGenerator(config)
+        second = ClaudeCodeGenerator(config)
+    assert first.fake_home == second.fake_home
+    assert [c.args[0][-1] for c in command.call_args_list if c.args[1] == "Plugin installation"] == [
+        "demo@repo", "demo@repo"]
+    with open(os.path.join(second.claude_config_dir, "settings.json")) as f:
+        assert json.load(f)["enabledPlugins"] == {"demo@repo": True}
+
+
 def test_local_plugin_failure_stops_setup(marketplace):
     marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
     config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
     with patch("subprocess.Popen") as popen:
-        popen.return_value.__enter__.return_value.returncode = 1
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 1
+        process.communicate.return_value = (None, b"install failed")
         with pytest.raises(AgentSetupError) as exc:
             ClaudeCodeGenerator(config)
 

@@ -110,6 +110,13 @@ def _install_calls(setup_command):
     ]
 
 
+@pytest.mark.parametrize("skills", [{"action": "install_from_repo"}, {}, "plugin", None])
+def test_rejects_non_list_skills_before_install(setup_command, sandbox, skills):
+    with pytest.raises(AgentSetupError, match="agy_cli setup.skills: Expected a list"):
+        AgyCliGenerator({"setup": {"skills": skills}})
+    setup_command.assert_not_called()
+
+
 def test_setup_skills_string_runs_plugin_install(setup_command, sandbox):
     """String entries are passed straight to ``agy plugin install``."""
     generator = AgyCliGenerator({"setup": {"skills": ["plugin-A", "plugin-B"]}})
@@ -195,11 +202,33 @@ def test_clone_skill_repo_clears_stale_dir_before_clone(setup_command, sandbox):
     assert len(git_calls) == 1
 
 
+@pytest.mark.parametrize("stale", ["file", "link", "dangling"])
+def test_reused_clone_target_does_not_follow_links(setup_command, sandbox, tmp_path, stale):
+    config = {"setup": {"skills": ["https://example.org/repo.git"]}}
+    first = AgyCliGenerator(config)
+    target = os.path.join(first.app_data_dir, ".skill_clones", "repo")
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "marker").write_text("keep")
+    if stale == "file":
+        with open(target, "w"):
+            pass
+    else:
+        os.symlink(keep if stale == "link" else tmp_path / "missing", target)
+
+    second = AgyCliGenerator(config)
+    assert first.fake_home == second.fake_home
+    assert len(_install_calls(setup_command)) == 2
+    assert not os.path.lexists(target)  # The mock does not populate the clone.
+    assert (keep / "marker").read_text() == "keep"
+
+
 def test_clone_failure_stops_before_install(sandbox):
     url = "https://example.org/private.git"
     with patch("subprocess.Popen") as popen:
         process = popen.return_value.__enter__.return_value
         process.returncode = 128
+        process.communicate.return_value = (None, b"clone failed")
         with pytest.raises(AgentSetupError) as exc:
             AgyCliGenerator({"setup": {"skills": [url, "next"]}})
 

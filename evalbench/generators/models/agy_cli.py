@@ -642,15 +642,12 @@ class AgyCliGenerator(AgentCliGenerator):
         A ``plugin@marketplace`` spec is not a reliable target; use a git
         URL or local directory. See docs/agy_cli_agent_testing.md.
         """
-        if not skills:
-            return
-
         clone_workdir = os.path.join(self.app_data_dir, ".skill_clones")
 
         setup_env = self._merged_env()
 
         installed_any = False
-        for index, skill_config in enumerate(skills):
+        for index, skill_config in self._skill_entries(skills):
             with self._plugin_setup(f"setup.skills[{index}]"):
                 target = self._resolve_skill_target(skill_config)
                 if not target:

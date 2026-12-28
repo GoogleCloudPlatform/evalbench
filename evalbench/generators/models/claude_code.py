@@ -216,8 +216,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             self._setup_settings(settings_config)
 
         skills_config = self.setup_config.get("skills", [])
-        if skills_config:
-            self._setup_skills(skills_config)
+        self._setup_skills(skills_config)
 
         skills_dir_path = self.setup_config.get("skills_dir")
         if skills_dir_path is not None:
@@ -299,11 +298,14 @@ class ClaudeCodeGenerator(AgentCliGenerator):
                 continue
             with self._plugin_setup(f"setup.mcp_servers[{index}]"):
                 plugin_name = self._requested_plugin(mcp_config)
+                plugin_config = mcp_config.get("config")
+                if plugin_config is not None and not isinstance(plugin_config, dict):
+                    raise AgentSetupError("Expected a plugin configuration mapping")
                 marketplace_dir = self._clone_plugin_repo(url, marketplaces_dir, setup_env)
                 self._register_marketplace_plugin(
                     marketplace_dir,
                     plugin_name=plugin_name,
-                    plugin_config=mcp_config.get("config"),
+                    plugin_config=plugin_config,
                     env=setup_env,
                 )
 
@@ -504,7 +506,7 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         marketplaces_dir = os.path.join(
             self.claude_config_dir, "plugins", "marketplaces")
 
-        for index, skill_config in enumerate(skills):
+        for index, skill_config in self._skill_entries(skills):
             if not isinstance(skill_config, dict):
                 logging.warning(f"Unsupported skill config: {skill_config}")
                 continue
@@ -593,8 +595,6 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         settings.setdefault("enabledPlugins", {})[plugin_id] = True
 
         if plugin_config:
-            if not isinstance(plugin_config, dict):
-                raise AgentSetupError("Expected a plugin configuration mapping")
             settings.setdefault("pluginConfigs", {}).setdefault(
                 plugin_id, {}).setdefault("options", {}).update(plugin_config)
 
@@ -624,7 +624,9 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # auth error if credentials are not ready, which is expected).
         init_command = cli_base_cmd + ["-p", "initialize_session"]
         try:
-            self._run_setup_command(init_command, "Claude initialization", env, cwd=self.fake_home)
+            self._run_setup_command(
+                init_command, "Claude initialization", env, cwd=self.fake_home, log_failure=False
+            )
         except AgentSetupError:
             logging.debug("Claude initialization failed. Trying the plugin install.")
 
