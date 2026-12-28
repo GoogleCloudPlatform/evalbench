@@ -665,27 +665,26 @@ class TestCodexCliSecretGuards(unittest.TestCase):
         self.assertIn("HOME", gen.env)
         self.assertIn("CODEX_HOME", gen.env)
 
+    @staticmethod
+    def _capture_plugin_setup(events):
+        def _fake_run(cmd, operation, env, **kwargs):
+            if cmd[0] == "git":
+                os.makedirs(cmd[-1])
+            auth_path = os.path.join(env["CODEX_HOME"], "auth.json")
+            has_key = "OPENAI_API_KEY" in env or "CODEX_API_KEY" in env
+            events.append((cmd[0], has_key, os.path.exists(auth_path)))
+
+        return patch.object(CodexCliGenerator, "_run_setup_command", side_effect=_fake_run)
+
     def test_resolves_secret_and_writes_auth_json_after_setup(self):
         events = []
-
-        def _fake_clone(self_gen, url, plugins_dir, env):
-            auth_path = os.path.join(self_gen.codex_config_dir, "auth.json")
-            events.append((
-                "clone",
-                "OPENAI_API_KEY" in env,
-                os.path.exists(auth_path),
-            ))
-            return None
-
         with (
             patch.dict(
                 os.environ,
                 {"HOME": self.tmp, "OPENAI_API_KEY": "host-leak-key"},
                 clear=False,
             ),
-            patch.object(
-                CodexCliGenerator, "_clone_extension_repo", _fake_clone
-            ),
+            self._capture_plugin_setup(events),
             patch(
                 "databases.util.get_db_secret", return_value="resolved-sm-key"
             ) as mock_secret,
@@ -705,7 +704,7 @@ class TestCodexCliSecretGuards(unittest.TestCase):
                 },
             })
 
-        self.assertEqual(events, [("clone", False, False)])
+        self.assertEqual(events, [("git", False, False), ("codex", False, False)])
         mock_secret.assert_called_once_with(
             "projects/my-proj/secrets/openai-key/versions/1",
             purpose=PURPOSE_MODEL,
@@ -742,21 +741,14 @@ class TestCodexCliSecretGuards(unittest.TestCase):
             self.assertNotIn("OPENAI_API_KEY", captured_env)
 
     def test_unrestricted_local_cli_keeps_shell_openai_api_key_except_in_setup(self):
-        setup_envs = []
-
-        def _fake_clone(self_gen, url, plugins_dir, env):
-            setup_envs.append(dict(env))
-            return None
-
+        events = []
         with (
             patch.dict(
                 os.environ,
-                {"HOME": self.tmp, "OPENAI_API_KEY": "local-dev-key"},
+                {"HOME": self.tmp, "OPENAI_API_KEY": "local-dev-key", "CODEX_API_KEY": "host-codex-key"},
                 clear=False,
             ),
-            patch.object(
-                CodexCliGenerator, "_clone_extension_repo", _fake_clone
-            ),
+            self._capture_plugin_setup(events),
         ):
             gen = self._make_generator({
                 "model": "gpt-5",
@@ -770,8 +762,7 @@ class TestCodexCliSecretGuards(unittest.TestCase):
                 },
             })
 
-        self.assertEqual(len(setup_envs), 1)
-        self.assertNotIn("OPENAI_API_KEY", setup_envs[0])
+        self.assertEqual(events, [("git", False, False), ("codex", False, False)])
         self.assertEqual(gen.env.get("OPENAI_API_KEY"), "local-dev-key")
 
     def test_reraises_secret_not_permitted_error(self):
@@ -905,31 +896,16 @@ class TestCodexCliSecretGuards(unittest.TestCase):
         self.assertNotIn("[mcp_servers.evil]", toml_text)
         self.assertIn("[mcp_servers.good]", toml_text)
 
-    def test_plugin_and_mcp_repo_setup_strip_openai_api_key(self):
-        gen = self._make_generator({"model": "gpt-5"})
+    def test_plugin_and_mcp_repo_setup_strip_api_keys(self):
+        gen = self._make_generator({"model": "gpt-5", "env": {"CODEX_API_KEY": "configured-key"}})
         gen.env["OPENAI_API_KEY"] = "should-not-leak"
 
+        events = []
         with (
             patch.dict(
                 os.environ, {"OPENAI_API_KEY": "host-leak-key"}, clear=False
             ),
-            patch("generators.models.codex_cli.subprocess.run") as mock_run,
-        ):
-            mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
-            gen._register_codex_plugin(self.tmp, {"plugin_name": "p1"})
-            self.assertNotIn("OPENAI_API_KEY", mock_run.call_args.kwargs["env"])
-
-        clone_envs = []
-
-        def _capture_clone(url, plugins_dir, env):
-            clone_envs.append(dict(env))
-            return None
-
-        with (
-            patch.dict(
-                os.environ, {"OPENAI_API_KEY": "host-leak-key"}, clear=False
-            ),
-            patch.object(gen, "_clone_extension_repo", side_effect=_capture_clone),
+            self._capture_plugin_setup(events),
         ):
             gen._install_mcp_servers_from_repo([
                 {
@@ -937,8 +913,7 @@ class TestCodexCliSecretGuards(unittest.TestCase):
                     "url": "https://example.com/mcp.git",
                 }
             ])
-        self.assertEqual(len(clone_envs), 1)
-        self.assertNotIn("OPENAI_API_KEY", clone_envs[0])
+        self.assertEqual([(cmd, has_key) for cmd, has_key, _ in events], [("git", False), ("codex", False)])
 
     def test_codex_extra_blocked_setup_keys_and_json_flag_validation(self):
         with patch.dict(os.environ, {}, clear=False):
