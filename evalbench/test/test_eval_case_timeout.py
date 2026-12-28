@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from evaluator.agentevaluator import AgentEvaluator
 from evaluator.evaluator import Evaluator, _process_futures_with_timeout
-from generators.models.agent_cli import AgentCliGenerator, AgentSetupError
+from generators.models.agent_cli import AgentCliGenerator, AgentSetupError, _setup_stderr_tail
 from generators.models.gemini_cli import GeminiCliGenerator
 from generators.models.codex_cli import CodexCliGenerator
 from generators.models.agy_cli import AgyCliGenerator
@@ -470,6 +470,22 @@ class TestGeneratorsTimeout(unittest.TestCase):
         self.assertIn("missing manifest", message)
         for text in ("private", "env-value", "discard this prefix"):
             self.assertNotIn(text, message)
+
+    def test_setup_redacts_urls_and_labels_before_environment_values(self):
+        stderr = b"clone https://user:example-pass@example.org/repo\ntoken=example-value\nfailed"
+        env = {"PWD": "/", "FOO_TOKEN": "token"}
+        self.assertEqual(_setup_stderr_tail(stderr, env), "clone [REDACTED] [REDACTED] failed")
+
+    def test_setup_redacts_longest_value_without_changing_markers_or_paths(self):
+        env = {
+            "PWD": "/work", "A_TOKEN": "prefix", "B_TOKEN": "prefix-extra",
+            "C_TOKEN": "REDAC", "D_TOKEN": "err",
+        }
+        stderr = b"error /work: prefix-extra prefix [REDACTED_TOKEN]"
+        self.assertEqual(
+            _setup_stderr_tail(stderr, env),
+            "error /work: [REDACTED] [REDACTED] [REDACTED_TOKEN]",
+        )
 
     @patch("os.killpg")
     @patch("subprocess.Popen")

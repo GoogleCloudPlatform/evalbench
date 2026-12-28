@@ -17,7 +17,7 @@ import stat
 import sys
 from util.config import REDACTED, redact_secrets
 from util.context import rpc_id_var
-from util.redaction import redact_text
+from util.redaction import REDACTED_PRIVATE_KEY, REDACTED_TOKEN, redact_text
 from util.sessionmgr import validate_session_id
 
 
@@ -92,17 +92,26 @@ def write_owner_only_file(
 
 def _setup_stderr_tail(stderr: bytes, env: dict) -> str:
     """Redact before truncation so the cut cannot split a secret from its label."""
-    text = stderr.decode("utf-8", errors="replace")
-    for key, value in redact_secrets(env).items():
-        if value == REDACTED and isinstance(env[key], str) and env[key]:
-            text = text.replace(env[key], REDACTED)
-    text = redact_text(text)
+    # Match URLs and labels before literal values can break their syntax.
+    text = redact_text(stderr.decode("utf-8", errors="replace"))
     # Git URLs can contain credentials in userinfo, query strings or fragments.
     text = re.sub(r"\b\w+://\S+", REDACTED, text)
     text = re.sub(
         r"(?im)^.*(?:password|passwd|token|api[_-]?key|secret|authorization|cookie)"
         r"['\"]?\s*[:=].*$", REDACTED, text,
     )
+    # PWD is the working directory, not a password. Avoid partial replacements
+    # of longer secrets and of the markers inserted by the redactors above.
+    markers = (REDACTED, REDACTED_TOKEN, REDACTED_PRIVATE_KEY)
+    secrets = set()
+    for key, masked in redact_secrets(env).items():
+        value = env[key]
+        if key == "PWD" or masked != REDACTED or not isinstance(value, str):
+            continue
+        if len(value) >= 4 and not any(value in marker for marker in markers):
+            secrets.add(value)
+    for value in sorted(secrets, key=len, reverse=True):
+        text = text.replace(value, REDACTED)
     return " ".join(text.split())[-1024:]
 
 
