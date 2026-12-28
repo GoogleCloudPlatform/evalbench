@@ -207,7 +207,10 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
                 address=address, content=f.read()
             )
 
-    async def _run_client_session(self, session_id: str, run_config: dict, skill_name: str = "dataform_best_practices"):
+    async def _run_client_session(
+        self, session_id: str, run_config: dict,
+        skill_name: str = "dataform_best_practices", *, reports: dict | None = None,
+    ):
         metadata = [("client-rpc-id", session_id)]
 
         # 1. Ping
@@ -316,6 +319,9 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
                     await send_queue.put(reply)
 
                 elif payload_type == "reporting_request":
+                    if reports is not None:
+                        context = msg.reporting_request.context
+                        reports[context.store_type] = context
                     rep_spec = msg.reporting_request.reporter
                     rep_res = eval_agent_pb2.ReporterResult(
                         reporter_name=rep_spec.reporter_name,
@@ -353,6 +359,32 @@ class TestAgentGrpcProxyIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["scores"]["trajectory_matcher"], 1)
         self.assertEqual(summary["scores"]["skills_trajectory"], 1)
         self.assertEqual(summary["scores"]["dataform_compile"], 1)
+
+    async def test_reset_failure_ends_stream_without_success_summary(self):
+        session_id = uuid.uuid4().hex
+        config = {**self.run_config, "num_trials": 2}
+        reports = {}
+        # The client stops at the first session_summary. It must see the
+        # terminal error instead, after the delegated reports finish.
+        with (
+            patch("evaluator.agentevaluator.TrialSnapshot.restore",
+                  side_effect=OSError("disk full: /private/path")),
+            self.assertRaises(grpc.aio.AioRpcError) as raised,
+        ):
+            await self._run_client_session(session_id, config, reports=reports)
+
+        job_id = reports["EVALS"].job_id
+        self.assertTrue(job_id)
+        self.assertEqual(reports["SCORES"].job_id, job_id)
+        for table, key in (("EVALS", "eval_id"), ("SCORES", "id")):
+            rows = json.loads(reports[table].results_json)
+            self.assertEqual({row[key] for row in rows}, {"scenario_multiturn_01_trial_0"})
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertEqual(
+            raised.exception.details(),
+            f"Job {job_id} is incomplete. The workspace reset failed "
+            "before trial 2 of 2. The remaining trials did not run.")
+        self.assertNotIn(session_id, eval_service.AGENT_GRPC_PROXY_QUEUES)
 
     async def test_concurrent_sessions_e2e(self):
         """Tests multiple concurrent evaluation sessions running simultaneously on the server."""

@@ -1,3 +1,4 @@
+import csv
 import datetime
 import json
 import os
@@ -24,6 +25,7 @@ from eval_service import (
 from evalproto import (
     eval_config_pb2,
     eval_connect_pb2,
+    eval_request_pb2,
     eval_service_pb2_grpc,
 )
 from reporting.report import STORETYPE
@@ -585,6 +587,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         self._model_paths = {}
         for name, generator in (
             ("eval", "agy_cli"),
+            ("noop", "noop_agent"),
             ("interact", "grpc_proxy"),
             ("agent", "agent_grpc_proxy"),
         ):
@@ -641,6 +644,45 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             return []
 
         return bq_reporter, csv_reporter, _fake_get_reporters
+
+    async def test_agent_reset_failure_reports_finished_trials_then_fails_eval(self):
+        request = eval_request_pb2.EvalInputRequest(
+            id=1, payload=json.dumps({"id": "a", "starting_prompt": "hello"}))
+        for orchestrator, summary in (("agent", True), ("geminicli", False)):
+            with self.subTest(orchestrator=orchestrator, summary=summary):
+                metadata = self._new_metadata()
+                output = pathlib.Path(self.tmp, orchestrator)
+                await self._configure(metadata, {
+                    "orchestrator": orchestrator,
+                    "num_trials": 5,
+                    "model_config": self._model_paths["noop"],
+                    "simulated_user_model_config": self._model_paths["noop"],
+                    "scorers": {"turn_count": {}},
+                    "reporting": {"csv": {"output_directory": str(output)}},
+                    "summary_in_response": summary,
+                })
+                with (
+                    patch("evaluator.agentevaluator.TrialSnapshot.restore",
+                          side_effect=[None, OSError("disk full: /private/path")]),
+                    self.assertRaises(grpc.aio.AioRpcError) as raised,
+                ):
+                    await self.stub.Eval(iter([request]), metadata=metadata)
+
+                job, = output.iterdir()
+                self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+                self.assertEqual(
+                    raised.exception.details(),
+                    f"Job {job.name} is incomplete. The workspace reset failed "
+                    "before trial 3 of 5. The remaining trials did not run.")
+                for name, key in (("evals.csv", "eval_id"), ("scores.csv", "id")):
+                    with (job / name).open(encoding="utf-8") as f:
+                        self.assertEqual([row[key] for row in csv.DictReader(f)],
+                                         ["a_trial_0", "a_trial_1"])
+                with (job / "run_stats.csv").open(encoding="utf-8") as f:
+                    stats, = csv.DictReader(f)
+                self.assertEqual(stats["scored_trials"], "2")
+                self.assertEqual(stats["unscored_trials"], "3")
+                self.assertEqual(stats["status"], "ERROR")
 
     async def test_eval_rpc_default_reporting_failure_returns_internal(self):
         for summary_in_response in (False, True):

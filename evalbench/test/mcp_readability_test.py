@@ -1278,7 +1278,7 @@ def test_output_order_does_not_depend_on_which_endpoint_finishes_first():
     assert outputs[1:] == [outputs[0]] * 3
 
 
-def test_only_mcp_readability_asks_the_eval_rpc_to_fail_an_incomplete_run():
+def test_mcp_readability_asks_the_eval_rpc_to_fail_an_incomplete_run():
     """The flag is read from the real classes, by the name the Eval RPC uses.
 
     eval_service_incomplete_test.py covers what the RPC does with it.

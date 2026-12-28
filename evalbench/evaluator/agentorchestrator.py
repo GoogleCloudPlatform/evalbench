@@ -14,6 +14,9 @@ from reporting.runstats import check_pass_thresholds
 
 
 class AgentOrchestrator(Orchestrator):
+    # A failed reset stops the job, even if every completed trial passed.
+    fails_rpc_when_incomplete = True
+
     def __init__(
         self,
         config,
