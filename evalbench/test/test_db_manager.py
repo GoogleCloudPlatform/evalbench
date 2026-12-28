@@ -151,6 +151,16 @@ class TestConfinedDbSetup(unittest.TestCase):
                 with self.assertRaises(SessionPathConfinementError):
                     _get_setup_values(self.config, "test_db", "sqlite")
 
+    def test_rejects_post_setup_json_recursion_errors(self):
+        (self.scripts / "post_setup.json").write_text('[{"table": "example"}]', encoding="utf-8")
+        for operation in ("loads", "dumps"):
+            with self.subTest(operation=operation):
+                with patch.object(config.json, operation, side_effect=RecursionError):
+                    with self.assertRaisesRegex(
+                        SessionPathConfinementError, "Cannot read database setup files"
+                    ):
+                        _get_setup_values(self.config, "test_db", "sqlite")
+
     def test_rejects_oversized_setup_files(self):
         (self.scripts / "setup.sql").write_text("SELECT 1;", encoding="utf-8")
         with patch.object(config, "MAX_SETUP_FILE_BYTES", 8):

@@ -289,7 +289,7 @@ def load_confined_db_setup(
                     max_bytes=MAX_SETUP_FILE_BYTES,
                 )
                 tables[filename[:-4]] = list(csv.reader(io.StringIO(text, newline="")))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, csv.Error):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, csv.Error):
         raise SessionPathConfinementError(
             "Cannot read database setup files inside the session directory."
         ) from None
