@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import nullcontext
 import contextvars
 import datetime
 import json
@@ -70,7 +71,7 @@ class OneShotOrchestrator(Orchestrator):
         tmp_buffer = None
         colab_progress_report = None
 
-        with get_context("spawn").Manager() as manager:
+        with get_context("spawn").Manager() if self.report_progress else nullcontext() as manager:
             sub_datasets, total_dataset_len, total_db_len = breakdown_datasets(
                 dataset
             )

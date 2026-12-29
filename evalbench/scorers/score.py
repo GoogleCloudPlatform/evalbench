@@ -39,6 +39,7 @@ from scorers import turncount
 from scorers.dataset_quality.scorer import DatasetQualityScorer
 from scorers.remote_scorer import RemoteScorerProxy
 from util.callerauth import HOST_EXECUTED_SCORERS
+from util.class_loader import CustomClassNotPermittedError
 from util.context import rpc_id_var
 from util.safepath import CONFINEMENT_ERRORS
 
@@ -145,7 +146,7 @@ def _build_instances(
                     )
                     for i, c in enumerate(rubric)
                 ]
-        except CONFINEMENT_ERRORS:
+        except (*CONFINEMENT_ERRORS, CustomClassNotPermittedError):
             raise
         except Exception:
             pass
@@ -337,7 +338,7 @@ def compare(
                 scorer_name, config, experiment_config,
                 eval_output_item, global_models,
             )
-        except CONFINEMENT_ERRORS:
+        except (*CONFINEMENT_ERRORS, CustomClassNotPermittedError):
             raise
         except Exception as exc:
             logging.exception("Could not construct scorer %s", scorer_name)
@@ -377,7 +378,7 @@ def compare(
                         else:
                             score, logs = result
                             rows = [(comp.name, score, logs, None)]
-                except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
+                except (*CONFINEMENT_ERRORS, CustomClassNotPermittedError, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                     raise
                 except Exception as exc:
                     # Preserve the existing comparison-error convention.
@@ -402,7 +403,7 @@ def compare(
                         "job_id": eval_output_item["job_id"],
                     })
                     staged.append(record)
-            except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            except (*CONFINEMENT_ERRORS, CustomClassNotPermittedError, McpToolsNotPermittedError, McpToolsInvalidConfigError):
                 raise
             except Exception as exc:
                 logging.exception("Scorer %s could not serialize result", comp.name)

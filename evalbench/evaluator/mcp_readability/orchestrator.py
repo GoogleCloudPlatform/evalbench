@@ -402,10 +402,7 @@ class McpReadabilityOrchestrator(Orchestrator):
                 failures, len(endpoints)
             )
             logging.error("mcp_readability: %s", self.incomplete_reason)
-        if self.report_progress:
-            logging.info(
-                "mcp_readability: checked %d endpoints.", len(self.rows)
-            )
+        logging.info("mcp_readability: checked %d endpoints.", len(self.rows))
 
     def _error_score_rows(self, failure: _EndpointFailure) -> list[dict]:
         """Build one error score row per configured scorer for a failed endpoint."""
