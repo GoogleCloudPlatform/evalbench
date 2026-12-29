@@ -562,10 +562,13 @@ class CodexCliGenerator(AgentCliGenerator):
 
     def _register_codex_plugin(self, repo_dir: str, skill_config: dict) -> str:
         """Registers a local Codex plugin marketplace entry for cloned repos."""
-        plugin_name = skill_config.get("plugin_name", skill_config.get("plugin"))
-        if plugin_name is None:
+        if "plugin_name" in skill_config:
+            plugin_name = skill_config["plugin_name"]
+        elif "plugin" in skill_config:
+            plugin_name = skill_config["plugin"]
+        else:
             plugin_name = self._read_codex_plugin_name(repo_dir) or os.path.basename(os.path.abspath(repo_dir))
-            self._validate_plugin_name(plugin_name)
+        self._validate_plugin_name(plugin_name)
 
         marketplace_name = skill_config.get(
             "marketplace_name", "evalbench-local-marketplace")

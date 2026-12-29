@@ -124,6 +124,16 @@ def test_invalid_plugin_config_stops_before_clone(codex_sandbox, invalid):
     assert "private" not in str(exc.value)
 
 
+@pytest.mark.parametrize("config", [{"plugin_name": ""}, {"plugin": "--help"}, {"plugin": None}])
+def test_register_rejects_invalid_explicit_plugin_names(codex_sandbox, config):
+    generator = CodexCliGenerator({})
+    with patch.object(generator, "_run_setup_command") as run:
+        with pytest.raises(AgentSetupError, match="Invalid Codex plugin name"):
+            generator._register_codex_plugin(str(codex_sandbox), config)
+    run.assert_not_called()
+    assert not generator._marketplace_plugins
+
+
 def test_marketplace_only_contains_plugins_from_current_run(codex_sandbox):
     repo = codex_sandbox / "repo"
     repo.mkdir()
