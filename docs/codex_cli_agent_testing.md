@@ -16,6 +16,7 @@ The Codex CLI generator mirrors the Gemini CLI and Claude Code generators in thi
   - [Run Configuration](#1-run-configuration)
   - [Model Configuration](#2-model-configuration)
   - [Evaluation Dataset (Evalset)](#3-evaluation-dataset-evalset)
+- [Containerized cases on GKE](#containerized-cases-on-gke)
 - [Authentication](#authentication)
 - [MCP Servers](#mcp-servers)
 - [Sandbox & Approval Modes](#sandbox--approval-modes)
@@ -157,7 +158,8 @@ The top-level config that ties everything together. **Identical** to the other a
 | `model_config` | Yes | Path to the Codex CLI model config YAML |
 | `simulated_user_model_config` | Yes | Path to the model config for the simulated user LLM |
 | `scorers` | Yes | Dictionary of scorer configurations |
-| `runners.agent_runners` | Optional | Concurrency (default `10`). Set to `1` for sequential runs — recommended for Codex because all scenarios share the same sandboxed `~/.codex` store. |
+| `containerization` | Optional | Set to `true` for a separate Kubernetes Job per scenario or trial. Defaults to `false`. |
+| `runners.agent_runners` | Optional | In-process concurrency (default `10`). Set to `1` to avoid sharing the Codex store across concurrent scenarios. Containerized runs ignore this setting. |
 | `reporting` | Optional | CSV and/or BigQuery output options |
 
 **Example** ([example_run_config.yaml](../datasets/codex-cli-tools/example_run_config.yaml)):
@@ -209,13 +211,13 @@ The model config defines the Codex CLI version, model, auth, sandbox/approval po
 | `openai_api_key_secret` | Optional | Google Secret Manager resource path for the API key. Bare form `projects/.../secrets/.../versions/<N>` or `secret_manager://projects/.../secrets/.../versions/<N>` URL form. **Numeric version required — `latest` not supported.** |
 | `env.OPENAI_API_KEY` | Optional | Direct API key. Also accepts a Secret Manager path here (auto-detected and resolved). Prefer `openai_api_key_secret` or shell env over hardcoding. |
 | `sandbox_mode` | Optional | `"danger-full-access"` (default — passes `--dangerously-bypass-approvals-and-sandbox`), or any value Codex's `--sandbox` flag accepts (e.g., `"workspace-write"`, `"read-only"`) |
-| `approval_mode` | Optional | Forwarded to `--ask-for-approval` when `sandbox_mode != "danger-full-access"`. Default `"never"`. |
+| `approval_mode` | Optional | Sets `approval_policy` when `sandbox_mode != "danger-full-access"`. Default `"never"`. |
 | `profile` | Optional | Codex profile name (forwarded as `--profile <name>`) |
 | `json_flag` | Optional | `"--json"` (default, newer Codex versions) or `"--experimental-json"` (older versions). Codex requires NDJSON for the eval pipeline to extract tool calls and tokens. |
 | `pricing` | Optional | Per-model rates used to compute `cost_usd` per turn. See [Pricing & Cost Tracking](#pricing--cost-tracking). |
 | `env` | Optional | Environment variables passed to the CLI process (e.g., `GOOGLE_CLOUD_PROJECT` for Cloud SQL MCP) |
 | `setup.mcp_servers` | Optional | MCP server configurations (see [MCP Servers](#mcp-servers)) |
-| `setup.config` | Optional | Free-form key/value pairs written to the top of `~/.codex/config.toml`. Merged on top of the default `forced_login_method = "api"`. |
+| `setup.config` | Optional | Top-level settings in `~/.codex/config.toml` with `forced_login_method = "api"` as the default. Keys must match `[A-Za-z0-9_-]+`. EvalBench rejects provider, profile, and base URL overrides, plus `mcp_servers`, `plugins`, `otel`, and `projects`. Use `setup.mcp_servers` for MCP servers. |
 
 **Example** ([codex_cli_model.yaml](../datasets/model_configs/codex_cli_model.yaml)):
 
@@ -270,12 +272,36 @@ Minimal example ([codex-cli.evalset.json](../datasets/codex-cli-tools/codex-cli.
 
 ---
 
+## Containerized cases on GKE
+
+Start with the [containerized run config](../datasets/codex-cli-tools/example_run_containerized_config.yaml). Each case gets a fresh `HOME` and `CODEX_HOME`. Turns within a case reuse the thread ID through `codex exec resume`.
+
+1. In the [model config](../datasets/model_configs/codex_cli_sandbox_model.yaml), replace `openai_api_key_secret` with `projects/PROJECT/secrets/NAME/versions/N`. Use a numeric version, not `latest`. The worker fetches the key at startup. Do not send keys in YAML or scenario environment variables: the server packages these files in a Kubernetes ConfigMap.
+2. Use a trusted worker deployment. Grant the case service account Secret Accessor on that secret only. Every workload using that identity can access the secret. Do not grant access to a shared identity that runs untrusted cases. Workers also need network access to npm, Secret Manager, and OpenAI.
+3. If `EVALBENCH_SECRET_CHECK=enforce`, include the model's secret path in `EVALBENCH_ALLOWED_MODEL_SECRETS` on the eval server. Workers inherit the [Secret Manager policy](eval_server.md#limit-secret-manager-access). Use the same project ID or number in both paths.
+4. The standard worker image includes npm, not a global `codex` binary. Use an npm package version as in the example. For remote runs, upload the dataset and both model YAMLs as `EvalConfig` resources. See [containerized eval cases](containerized_evals.md#run-config-reference) for cluster setup and limits.
+
+The fake MCP server reads synthetic data from the worker image and does not contact Cloud SQL. The Codex model call still uses OpenAI quota. Replace the no-op simulated user for multi-turn scenarios.
+
+The example sets `mcp_optional_startup_grace_ms: 0` so Codex waits for the Python server to start, up to the server's startup timeout. This affects tool discovery only.
+
+The example marks `list_instances` with `annotations.readOnlyHint: true`. Codex runs this read-only tool without prompting under `sandbox_mode: read-only` and `approval_mode: never`.
+
+Check the tool status and returned data. `trajectory_matcher` can give full credit for a denied call if the tool name matches. If Codex requires approval, EvalBench reports `status: "error"` and `error_code: "approval_required"`.
+
+Use strings for environment variable names and values. For example, write `PORT: "8080"` so YAML does not parse the port as an integer. EvalBench rejects non-string entries and unsupported `json_flag` values before creating Jobs.
+
+The worker owns `HOME`, `CODEX_HOME`, and `.codex/auth.json`. Do not override them in a scenario. If the server disables containerization, in-process runs use the server identity, not the case identity.
+
 ## Authentication
 
-Codex CLI uses an OpenAI API key. The generator resolves it in this order, then writes it to `~/.codex/auth.json` (the same file `codex login --api-key` produces) so `codex exec` picks it up:
+For in-process runs, Codex CLI uses an OpenAI API key. The generator resolves it in this order, then writes it to `~/.codex/auth.json` (the same file `codex login --api-key` produces) so `codex exec` picks it up:
 
 1. **`openai_api_key_secret`** in the model config — a Google Secret Manager resource path. Bare form `projects/<num>/secrets/<NAME>/versions/<N>` or `secret_manager://projects/...` URL form. Requires a numeric version (no `latest`).
-2. **`env.OPENAI_API_KEY`** in the model config, or **`OPENAI_API_KEY`** in the shell env. If the value itself looks like a Secret Manager path, it's resolved transparently.
+2. **`env.OPENAI_API_KEY`** in the model config. EvalBench resolves Secret Manager paths in this field automatically.
+3. **`OPENAI_API_KEY`** in the shell environment for local CLI runs only. The eval server does not use the host key.
+
+If Secret Manager supplies the key, EvalBench rejects model and scenario overrides for `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`. This restriction also applies in [log mode](eval_server.md#limit-secret-manager-access).
 
 ```yaml
 # Option 1: Secret Manager (recommended for shared / CI environments)
@@ -358,7 +384,7 @@ args = ["evalbench/util/fake_mcp_server.py", "--server-name", "cloud-sql", "--co
 1. `CodexCliGenerator._setup` writes the translated config to `<fake_home>/.codex/config.toml`
 2. `_write_codex_auth_json` writes the API key to `<fake_home>/.codex/auth.json`
 3. The CLI is invoked with `HOME=<fake_home>` so it loads only the configured servers (no host-machine pollution)
-4. Each scenario runs in a sandboxed `HOME` (`.venv/fake_home_codex/` locally, `/tmp_sessions/<session_id>/fake_home` in gRPC mode)
+4. Local runs and case workers use `.venv/fake_home_codex/`. In-process gRPC runs use `/tmp_sessions/<session_id>/fake_home`.
 
 ---
 
@@ -393,10 +419,10 @@ Codex CLI sandboxes file/network access by default and prompts for approval befo
 | `sandbox_mode` value | Behavior | Resulting flags |
 |---|---|---|
 | `"danger-full-access"` (default) | Fully bypass sandbox + approvals | `--dangerously-bypass-approvals-and-sandbox` |
-| `"workspace-write"` | Allow writes only inside the working tree | `--sandbox workspace-write --ask-for-approval <approval_mode>` |
-| `"read-only"` | No writes anywhere | `--sandbox read-only --ask-for-approval <approval_mode>` |
+| `"workspace-write"` | Allow writes only inside the working tree | `--sandbox workspace-write -c approval_policy=<approval_mode>` |
+| `"read-only"` | No writes anywhere | `--sandbox read-only -c approval_policy=<approval_mode>` |
 
-`approval_mode` (default `"never"`) is forwarded as `--ask-for-approval <mode>` whenever `sandbox_mode` is not `danger-full-access`. Use `"never"` for unattended runs; any prompt-driven mode will hang the evaluator.
+`approval_mode` (default `"never"`) sets the `approval_policy` config override for `codex exec` whenever `sandbox_mode` is not `danger-full-access`. Use `"never"` for unattended runs. If a tool needs interactive approval, `codex exec` can cancel the call because it cannot prompt.
 
 ```yaml
 # Default (most permissive — recommended for CI)
@@ -551,7 +577,7 @@ export EVAL_CONFIG=datasets/codex-cli-tools/example_run_config.yaml
 
 Codex fell back to ChatGPT-OAuth because no API key was found. Check:
 - `openai_api_key_secret` resolves successfully (look for `Failed to fetch OPENAI_API_KEY from Secret Manager` in logs)
-- Or `OPENAI_API_KEY` is set in your shell / model config `env`
+- Or set `env.OPENAI_API_KEY` in the model config. For local CLI runs only, you can set `OPENAI_API_KEY` in your shell.
 - The generator logs `Codex API key resolved (length=N) and written to .../auth.json` on a successful resolve. If you see `Codex API key could not be resolved`, fix that first.
 
 ### `error: unexpected argument '--json' found` (or similar)
@@ -563,6 +589,8 @@ json_flag: "--experimental-json"
 ```
 
 ### `Error: command not found: codex` / `npm: command not found`
+
+If the CLI cannot start (exit 126 or 127 with no output on stdout), EvalBench records an infrastructure error. The trial does not count as a pass or a failure.
 
 - For pinned versions (`@openai/codex@...`): make sure `node` and `npm` are on `PATH`. `npm exec --yes` will download Codex on first use.
 - For `codex_cli_version: "codex"`: install globally with `npm install -g @openai/codex`.
@@ -616,7 +644,7 @@ Either no `pricing` block was provided, or it's malformed. Check the model-confi
 
 ### Scenarios appear to run in interleaved order
 
-This is **expected** when `agent_runners > 1`. Codex shares one `~/.codex/config.toml` and one `auth.json` across the runner pool, so concurrent scenarios are safe **but** their NDJSON streams will interleave in the eval logs. To force sequential execution:
+In-process runs share `~/.codex/config.toml` and `auth.json` across the runner pool. When `agent_runners > 1`, the NDJSON streams can interleave in the logs. To run in-process scenarios sequentially:
 
 ```yaml
 runners:

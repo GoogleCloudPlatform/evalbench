@@ -6,7 +6,9 @@ import pytest
 
 from util import class_loader
 from util import context
+from util import dataform_workspace
 from util import netguard
+from util import secretauth
 
 _DEA_MODULE = "generators.models.gcp_data_engineering_agent"
 
@@ -32,6 +34,30 @@ def _restore_mcp_tools_restriction():
     restricted = netguard._mcp_tools_restricted
     yield
     netguard._mcp_tools_restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_secret_access_restriction():
+    """Resets the Secret Manager allowlist restriction after each test.
+
+    eval_server, EvalServicer, and the container case runner turn this
+    restriction on for the process.
+    """
+    restricted = secretauth._restricted
+    yield
+    secretauth._restricted = restricted
+
+
+@pytest.fixture(autouse=True)
+def _restore_dynamic_dataform_repositories():
+    """Resets the Dataform per-job repository lock after each test.
+
+    eval_server, EvalServicer, and the container case runner turn this
+    restriction on for the process.
+    """
+    enforced = dataform_workspace._ENFORCE_DYNAMIC_REPOSITORIES
+    yield
+    dataform_workspace._ENFORCE_DYNAMIC_REPOSITORIES = enforced
 
 
 @pytest.fixture(autouse=True)

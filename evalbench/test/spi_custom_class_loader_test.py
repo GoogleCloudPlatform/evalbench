@@ -4,13 +4,14 @@ import tempfile
 import threading
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 import databases
 import generators.models
 from databases import get_database
 from generators.models import get_generator
 from util.class_loader import load_custom_class
+from util.secretauth import SecretNotPermittedError
 
 
 class DummyCustomConnector:
@@ -173,6 +174,30 @@ class TestSPICustomClassLoader(unittest.TestCase):
         db = get_database(config, "test_db")
         self.assertIsInstance(db, DummyCustomConnector)
         self.assertEqual(db.config["database_name"], "test_db")
+
+    @patch("databases._load_custom_class")
+    def test_custom_connector_rejects_secret_path_before_load(self, load_class):
+        for password in (None, sentinel.password):
+            with self.subTest(password=password):
+                config = {
+                    "db_type": "custom",
+                    "connector_class": "virtual_custom_engine_pkg:BareMinimumConnector",
+                    "secret_manager_path": "projects/example/secrets/test/versions/1",
+                    "password": password,
+                }
+                with self.assertRaises(SecretNotPermittedError):
+                    get_database(config, "test_db")
+                load_class.assert_not_called()
+
+    def test_custom_connector_accepts_empty_secret_path(self):
+        config = {
+            "db_type": "custom",
+            "connector_class": "virtual_custom_engine_pkg:BareMinimumConnector",
+            "secret_manager_path": "",
+            "password": sentinel.password,
+        }
+        db = get_database(config, "test_db")
+        self.assertIs(db.config["password"], sentinel.password)
 
     def test_get_database_custom_missing_connector_class(self):
         config = {

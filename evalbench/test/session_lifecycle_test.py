@@ -64,13 +64,6 @@ class _BlockingOrchestrator:
         return ("job-1", 0.1, None, None, None)
 
 
-class _BlockingInteractOrchestrator(_BlockingOrchestrator):
-    """Matches the 4-tuple process() contract expected by Interact()."""
-
-    def process(self):
-        return ("job-1", 0.1, None, None)
-
-
 class TestSessionIdValidation(unittest.TestCase):
 
     def test_accepts_length_16_to_128(self):
@@ -213,6 +206,19 @@ class TestActiveSessionReaping(unittest.TestCase):
         self.assertFalse(os.path.exists(exec_dir))
         self.assertFalse(os.path.exists(cfg_dir))
         self.assertEqual(mgr.sessions, {})
+
+    def test_deferred_unlock_does_not_release_a_reused_session_id(self):
+        mgr = self._new_manager()
+        sid, _ = self._make_expired_session(mgr)
+        original = mgr.acquire_execution_lock(sid)
+        original["lock_ts"] = time.time() - mgr.max_active_ttl - 1
+        self.assertEqual(mgr.reap_expired(), [sid])
+        mgr.create_session(sid)
+        replacement = mgr.acquire_execution_lock(sid)
+        mgr.release_execution_lock(sid, expected=original)
+        self.assertTrue(replacement["active"])
+        mgr.release_execution_lock(sid, expected=replacement)
+        self.assertFalse(replacement["active"])
 
     def test_reap_expired_blocks_lock_acquisition_during_prune(self):
         mgr = self._new_manager()
@@ -706,7 +712,7 @@ class TestSessionLifecycleLocalhost(_LifecycleServerTestCase):
         )
         self.assertEqual(await cfg.code(), grpc.StatusCode.OK)
 
-        orch = _BlockingInteractOrchestrator()
+        orch = _BlockingOrchestrator()
         with (
             patch.object(
                 eval_service, "_load_client_dataset", return_value={}

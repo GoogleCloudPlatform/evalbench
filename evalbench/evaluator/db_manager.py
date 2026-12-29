@@ -1,12 +1,74 @@
-from queue import Queue
+from contextlib import contextmanager
+from queue import Empty, Queue
 from copy import deepcopy
 import os
 from databases import DB, get_database
-from util.config import load_db_data_from_csvs, load_setup_scripts
+from util.config import (
+    load_confined_db_setup,
+    load_db_data_from_csvs,
+    load_setup_scripts,
+)
+from util.context import (
+    confined_session_dir_var,
+    is_server_session_confinement_enabled,
+)
+from util.safepath import SessionConfinementContextError
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Optional
 import logging
+
+
+@contextmanager
+def managed_core_db(core_db: DB):
+    """Runs both optional cleanup hooks without masking a batch failure."""
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        first_error = None
+        for name in ("clean_tmp_creations", "close_connections"):
+            try:
+                hook = getattr(core_db, name, None)
+                if hook is not None:
+                    hook()
+            except Exception as exc:
+                logging.warning("Database cleanup failed in %s", name)
+                if first_error is None:
+                    first_error = exc
+        if completed and first_error is not None:
+            raise first_error
+
+
+def close_db_queue(db_queue: Optional[Queue[DB]], *, raise_on_error: bool = False) -> None:
+    """Closes each queued connector once, optionally raising the first failure."""
+    if db_queue is None:
+        return
+    # DQL and DML can enqueue the same connector more than once.
+    seen = set()
+    first_error = None
+    while True:
+        try:
+            db = db_queue.get(block=False)
+        except Empty:
+            break
+        except Exception as exc:
+            logging.warning("Failed to drain the database queue")
+            if first_error is None:
+                first_error = exc
+            break
+        if id(db) in seen:
+            continue
+        seen.add(id(db))
+        try:
+            db.close_connections()
+        except Exception as exc:
+            logging.warning("Failed to close a queued database connection")
+            if first_error is None:
+                first_error = exc
+    if raise_on_error and first_error is not None:
+        raise first_error
 
 
 def build_db_queue(
@@ -126,6 +188,15 @@ def _get_setup_values(
     setup_config, db_name: str, db_type: str,
     dialect: Optional[str] = None
 ):
+    session_dir = confined_session_dir_var.get()
+    if session_dir is not None or is_server_session_confinement_enabled():
+        if not isinstance(session_dir, str) or not session_dir.strip():
+            raise SessionConfinementContextError(
+                "Database setup requires a bound session directory in server mode."
+            )
+        return load_confined_db_setup(
+            session_dir, setup_config["setup_directory"], db_name, db_type, dialect
+        )
     current_directory = os.getcwd()
     setup_dir = os.path.join(
         current_directory, setup_config["setup_directory"], db_name

@@ -130,11 +130,13 @@ EvalBench runs each script as `bash <script> <directory>`. It writes the script 
 | --- | --- | --- |
 | Directory | `<output_directory>/<job_id>` of the `csv` reporter (default `results/<job_id>`) | `/tmp_sessions/<session_id>` |
 | `set_up_script` exits with a non-zero code or reaches `script_timeout` | EvalBench logs the error and runs the evaluation. | The run fails with `FAILED_PRECONDITION`. The evaluation and `tear_down_script` do not run. |
-| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish (before `incomplete_reason` checks), or on `SlotWaitTimedOut` if `set_up_script` ran. |
+| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish, before the incomplete-result check. If setup succeeds, the server also attempts teardown on errors, cancellation, or an RPC deadline. |
 
 In both modes:
  - If a script file does not exist, EvalBench logs an error and continues.
  - The exit code of `tear_down_script` does not change the result of the run.
+
+If the caller cancels `Eval` or its deadline expires, the server signals case cancellation. It waits for submitted work before teardown. If cleanup takes more than 5 seconds, it continues in the background with the session locked. The 8-hour active-session limit still applies. Server termination can interrupt cleanup.
 
 In gRPC service mode, the scripts do not run with the `grpc_proxy` and `agent_grpc_proxy` generators.
 
@@ -181,18 +183,26 @@ The `reporting` section specifies how and where the evaluation results will be r
 
 > `ignore_reporting_errors` (top-level run config key, optional, defaults to `false`): By default, `EvalService` (`Eval`, `Interact`, and `AgentInteract`) isolates reporter and per-table write failures so healthy tables and reporters still flush, then fails the RPC if any reporter errored. Set `ignore_reporting_errors: true` to opt into best-effort `OK` responses containing `summary["reporting_errors"]` (for `Eval`, also requires `summary_in_response: true`).
 
+> **Secret redaction:** EvalBench redacts results before `bigquery`, `csv`, or delegated remote reporters write them. It replaces detected private keys with `[REDACTED_PRIVATE_KEY]` and common OAuth, bearer, or provider tokens with `[REDACTED_TOKEN]`.
+> It recognizes plain, escaped, and truncated PEM blocks, JSON `private_key` values, ASN.1 and OpenSSH prefixes, and base64 or hex-encoded key headers.
+> Redaction preserves public certificates, JSON validity, and NDJSON record boundaries in `conversation_history` and `stdout`. When EvalBench rewrites JSON, it uses compact formatting and can round high-precision decimals.
+>
+> `gcs_artifacts` uploads raw workspace files without redaction.
+
 ### BigQuery streaming notes
 
 - **Tables and quota:** `bigquery` appends rows to `configs`, `results`, `scores`, `summary`, and (for multi-trial agent runs) `run_stats` using streaming inserts (`tabledata.insertAll`) rather than batch load jobs, avoiding BigQuery's 1,500 load-jobs-per-table daily limit. Note that streaming inserts are billed per GB ingested and require `bigquery.tables.updateData` (plus `bigquery.datasets.create`, `bigquery.tables.create`, and `bigquery.tables.update` when auto-creating or evolving tables).
 - **Schema evolution and retries:** Missing tables are created automatically and new top-level columns are appended via `update_table`. Transient transport errors retry with a 30 s per-request timeout and 120 s deadline (excluding `SSLError`), and post-DDL streaming cache lag (`404 NotFound` or verified `no such field`) retries up to 120 s using stable per-row `insertId` values for best-effort deduplication. Missing fields absent from the server schema (such as unknown nested `RECORD` subfields) fail immediately.
-- **Batching and oversized rows:** Batches are capped at both `chunk_size` rows and 8 MiB serialized payload (below BigQuery's 10 MB `insertAll` limit). If a single row exceeds 8 MiB, its largest non-repeated `STRING` columns are truncated with `... [truncated for BigQuery streaming size limit]` and a warning. If a row still exceeds 8 MiB (for example, an oversized `JSON`, `RECORD`, or `REPEATED` column), all other valid rows are still streamed and `store()` then raises `RuntimeError` listing the skipped rows.
+- **Batch limits:** EvalBench limits each batch to `chunk_size` rows and 8 MiB of serialized data, below BigQuery's 10 MB `insertAll` limit.
+- **Oversized rows:** If a row exceeds 8 MiB after redaction, EvalBench shortens the largest non-repeated `STRING` values first. For a single JSON value, it tries compact JSON before truncation. If the value still exceeds the available space, EvalBench stores a preview as a JSON string, even for objects and arrays. For multiple NDJSON records, truncation can cut a record. EvalBench marks truncated text with `... [truncated for BigQuery streaming size limit]` and logs a warning.
+- **Skipped rows:** EvalBench does not shorten native `JSON`, `RECORD`, or `REPEATED` fields. If a row still exceeds 8 MiB, `store()` writes the other valid rows and raises `RuntimeError` with the skipped rows.
 - **Numeric columns in `summary` and `scores`:** To match historical schemas, `metric_score`, `totalLatencyMs`, `total_results_count`, and `correct_results_count` round fractional floats to `INTEGER`; multi-trial suite stats (`pass_rate`, `interval_low`, `interval_high`, `flakiness`, `confidence`, `flaky_scenarios`, `trial_min`, `trial_median`, `trial_max`) stay numeric; other non-repeated float columns are inferred as `STRING`. Exact whole floats (from nullable pandas integer columns widened to `float64`) convert losslessly to `INTEGER`; fractional floats in other `INTEGER` columns are not rounded.
 
 ## 6. Containerized Execution (Optional)
 
 For batch `agent` or `geminicli` runs, set `containerization: true` (or `containerization: {enabled: true}`). Each scenario or trial runs in a separate Kubernetes Job on GKE. The default is `false`.
 
-Choose a run config for your generator: [Antigravity CLI](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml), or [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml).
+Choose a run config for your generator: [Antigravity CLI](/datasets/agy-cli-tools/example_run_containerized_config.yaml), [Claude Code](/datasets/claude-code-tools/example_run_containerized_config.yaml), [Codex CLI](/datasets/codex-cli-tools/example_run_containerized_config.yaml), or [Gemini CLI](/datasets/gemini-cli-tools/example_run_containerized_config.yaml).
 
 In a remote run config, you can only enable or disable `containerization`. You can also set `eval_case_timeout` at the top level. The eval server controls worker pools, concurrency, resources, Job timeouts, image, namespace, and service account. See [containerized eval cases](/docs/containerized_evals.md) for cluster setup and limits.
 

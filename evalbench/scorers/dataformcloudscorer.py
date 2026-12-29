@@ -1,14 +1,19 @@
 """Cloud Dataform Scorers using Google Cloud Dataform API."""
 
+import re
 import time
 from typing import Tuple, List, Any
 from google.cloud import dataform_v1beta1
 import google.auth
 from google.api_core import exceptions as api_exceptions
 from scorers import comparator
+from util.dataform_workspace import is_eval_server_process
+from util.gcp import validate_gcp_location, validate_gcp_project_id
 import logging
 
 logger = logging.getLogger(__name__)
+
+_RESOURCE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 
 class DataformCloudBaseScorer(comparator.Comparator):
@@ -32,8 +37,31 @@ class DataformCloudBaseScorer(comparator.Comparator):
                 "DataformCloudBaseScorer."
             )
 
-        self.repo_name: str | None = None
-        self.workspace_name: str | None = None
+        self.project_id = validate_gcp_project_id(project)
+        self.location = validate_gcp_location(location)
+
+        self.job_id: str | None = config.get("job_id")
+        self.allowed_repository_ids: set[str] = set()
+        if self.job_id:
+            if (
+                not isinstance(self.job_id, str)
+                or not _RESOURCE_ID_RE.fullmatch(self.job_id)
+            ):
+                raise ValueError(f"Invalid job ID: {self.job_id!r}")
+            self.allowed_repository_ids.add(f"evalbench-{self.job_id}")
+        if not is_eval_server_process():
+            static_repo = (
+                config.get("repository_id") or config.get("dataform_repository")
+            )
+            if static_repo:
+                if (
+                    not isinstance(static_repo, str)
+                    or not _RESOURCE_ID_RE.fullmatch(static_repo)
+                ):
+                    raise ValueError(
+                        f"Invalid Dataform repository ID: {static_repo!r}"
+                    )
+                self.allowed_repository_ids.add(static_repo)
         self.timeout_seconds = int(config.get("timeout_seconds"))
 
         # Setup client
@@ -43,12 +71,12 @@ class DataformCloudBaseScorer(comparator.Comparator):
         )
 
     def _run_workflow_invocation(
-        self, compilation_result_name: str
+        self, repo_name: str, compilation_result_name: str
     ) -> Tuple[Any, str, list[str]]:
         """Triggers a workflow invocation and polls for its completion."""
         invocation = self.client.create_workflow_invocation(
             request={
-                "parent": self.repo_name,
+                "parent": repo_name,
                 "workflow_invocation": {
                     "compilation_result": compilation_result_name
                 }
@@ -97,6 +125,9 @@ class DataformCloudBaseScorer(comparator.Comparator):
 
         Returns a score and analysis.
         """
+        repo_name: str | None = None
+        workspace_name: str | None = None
+
         if generated_eval_result:
             try:
                 import json
@@ -111,22 +142,45 @@ class DataformCloudBaseScorer(comparator.Comparator):
                 repository_id = eval_data.get("dataform_repository")
                 workspace_id = eval_data.get("dataform_workspace")
                 if repository_id and repository_id != "N/A":
-                    project = self.config.get("gcp_project_id")
-                    location = self.config.get("gcp_region")
-                    self.repo_name = (
-                        f"projects/{project}/locations/{location}/"
+                    if (
+                        not isinstance(repository_id, str)
+                        or not _RESOURCE_ID_RE.fullmatch(repository_id)
+                    ):
+                        raise ValueError(
+                            f"Invalid Dataform repository ID: {repository_id!r}"
+                        )
+                    if (
+                        not isinstance(workspace_id, str)
+                        or not _RESOURCE_ID_RE.fullmatch(workspace_id)
+                    ):
+                        raise ValueError(
+                            f"Invalid Dataform workspace ID: {workspace_id!r}"
+                        )
+                    if not self.allowed_repository_ids:
+                        raise ValueError(
+                            "DataformCloudBaseScorer requires a trusted "
+                            "'job_id', 'repository_id', or "
+                            "'dataform_repository' in config."
+                        )
+                    if repository_id not in self.allowed_repository_ids:
+                        raise ValueError(
+                            f"Repository {repository_id!r} does not match "
+                            f"allowed repositories "
+                            f"{sorted(self.allowed_repository_ids)!r}."
+                        )
+                    repo_name = (
+                        f"projects/{self.project_id}/locations/{self.location}/"
                         f"repositories/{repository_id}"
                     )
-                    self.workspace_name = (
-                        f"{self.repo_name}/workspaces/{workspace_id}"
+                    workspace_name = (
+                        f"{repo_name}/workspaces/{workspace_id}"
                     )
-            except (json.JSONDecodeError, TypeError, AttributeError) as e:
+            except (json.JSONDecodeError, TypeError, AttributeError):
                 logger.exception(
                     "Failed to parse workspace id from generated_eval_result"
                 )
-                pass
 
-        if not self.repo_name or not self.workspace_name:
+        if not repo_name or not workspace_name:
             raise ValueError(
                 "Dynamic repository and workspace details are required for "
                 "DataformCloudBaseScorer. Make sure they are passed in "
@@ -141,9 +195,9 @@ class DataformCloudBaseScorer(comparator.Comparator):
             # Trigger compilation in the cloud (always required for both compile and run)
             compilation_result = self.client.create_compilation_result(
                 request={
-                    "parent": self.repo_name,
+                    "parent": repo_name,
                     "compilation_result": {
-                        "workspace": self.workspace_name
+                        "workspace": workspace_name
                     }
                 }
             )
@@ -167,7 +221,9 @@ class DataformCloudBaseScorer(comparator.Comparator):
             # Execute the appropriate cloud action (trigger run or use compilation result)
             if "run" in command:
                 state, invocation_name, failed_actions = (
-                    self._run_workflow_invocation(compilation_result.name)
+                    self._run_workflow_invocation(
+                        repo_name, compilation_result.name
+                    )
                 )
             else:
                 state, invocation_name, failed_actions = (

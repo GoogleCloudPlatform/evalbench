@@ -2,6 +2,7 @@ import logging
 from reporting.report import Reporter, STORETYPE
 import os
 import sys
+from util.redaction import redact_dataframe
 
 
 class CsvReporter(Reporter):
@@ -34,7 +35,7 @@ class CsvReporter(Reporter):
         directory = os.path.dirname(file_path)
         os.makedirs(directory, exist_ok=True)
 
-        results.to_csv(file_path, index=False)
+        redact_dataframe(results).to_csv(file_path, index=False)
         logging.info(
             "Created csv {} for {} in directory {}".format(
                 file_name, type, directory)
@@ -43,5 +44,7 @@ class CsvReporter(Reporter):
     def store_run_stats(self, run_stats):
         directory = f"{self.output_dir}/{self.job_id}"
         os.makedirs(directory, exist_ok=True)
-        run_stats.to_csv(f"{directory}/run_stats.csv", index=False)
+        redact_dataframe(run_stats).to_csv(
+            f"{directory}/run_stats.csv", index=False
+        )
         logging.info(f"Created csv run_stats.csv in directory {directory}")

@@ -8,7 +8,12 @@ import json
 
 from dataset.cortadoinput import EvalCortadoRequest
 from generators.models.grpc_proxy import GrpcProxyModel
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from util.config import load_yaml_config
+from util.safepath import CONFINEMENT_ERRORS
 from mp import mprunner
 from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
@@ -71,6 +76,12 @@ class CortadoEvaluator:
                         eval_outputs.extend(modified_item.agent_results)
                     if hasattr(modified_item, "scoring_results"):
                         scoring_results.extend(modified_item.scoring_results)
+                except (
+                    McpToolsNotPermittedError,
+                    McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
+                ):
+                    raise
                 except Exception as e:
                     logging.error(
                         f"Error getting result from future: {e}", exc_info=True)

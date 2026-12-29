@@ -264,11 +264,13 @@ class SessionManager:
         finally:
             self.lock.release_write()
 
-    def release_execution_lock(self, session_id):
-        """Clears the active flag and resets idle TTL if the session is live."""
+    def release_execution_lock(self, session_id, *, expected=None):
+        """Releases the lock unless the reaper replaced the original session."""
         self.lock.acquire_write()
         try:
             session = self.sessions.get(session_id)
+            if expected is not None and session is not expected:
+                return
             if session is not None:
                 session["active"] = False
                 session.pop("lock_ts", None)

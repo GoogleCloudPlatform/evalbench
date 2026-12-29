@@ -26,7 +26,11 @@ from mcp import types as mcp_types
 # Make the ``scorers`` package importable when the test is run directly.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from generators.models.mcp_client import McpToolsError
+from generators.models.mcp_client import (
+    McpToolsError,
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from generators.models.skills_catalog import (
     Skill,
     SkillCatalogError,
@@ -978,6 +982,17 @@ class FetchToolsTest(unittest.TestCase):
             self.scorer._fetch_tools(_setup())
         self.assertEqual(mock_fetch.call_count, 1)
 
+    @patch("scorers.dataset_quality.scorer.time.sleep")
+    @patch("scorers.dataset_quality.scorer.AgentCliGenerator.fetch_mcp_tools")
+    def test_policy_and_config_errors_are_not_retried(self, mock_fetch, _sleep):
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                mock_fetch.reset_mock()
+                mock_fetch.side_effect = exc_cls("blocked")
+                with self.assertRaises(exc_cls):
+                    self.scorer._fetch_tools(_setup())
+                self.assertEqual(mock_fetch.call_count, 1)
+
 
 class ActivationCatalogTest(unittest.TestCase):
     """End-to-end: a declared skills catalog reaches the scorer and is graded.
@@ -1057,6 +1072,22 @@ class DatasetQualityScorerCompareTest(unittest.TestCase):
         self.assertEqual(name, "dataset_quality")
         self.assertIsNone(score)
         self.assertIn("capability discovery failed", json.loads(reason)["error"])
+
+    @patch("scorers.dataset_quality.scorer.time.sleep")
+    @patch("scorers.dataset_quality.scorer.AgentCliGenerator.fetch_mcp_tools")
+    @patch("scorers.dataset_quality.scorer.load_yaml_config")
+    def test_policy_and_config_errors_propagate_out_of_compare(
+        self, mock_load, mock_fetch, _sleep
+    ):
+        mock_load.return_value = _model_config()
+        scorer = DatasetQualityScorer(_config(), {})
+        for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                mock_fetch.reset_mock()
+                mock_fetch.side_effect = exc_cls("rejected")
+                with self.assertRaises(exc_cls):
+                    _compare(scorer, _wrapper([{"id": "c1"}]))
+                self.assertEqual(mock_fetch.call_count, 1)
 
     @patch("scorers.dataset_quality.scorer.resolve_skills")
     @patch("scorers.dataset_quality.scorer.AgentCliGenerator.fetch_mcp_tools")

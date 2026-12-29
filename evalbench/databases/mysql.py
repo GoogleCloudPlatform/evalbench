@@ -12,6 +12,7 @@ from .util import (
     rows_to_dicts,
     get_db_secret,
     validate_rollback_queries,
+    is_cloud_sql_connection_name,
     with_cache_execute,
     DatabaseSchema,
 )
@@ -51,11 +52,10 @@ class MySQLDB(DB):
 
     def __init__(self, db_config):
         super().__init__(db_config)
-        # Auto-deduce use_cloud_sql: format is PROJECT:REGION:INSTANCE (2
-        # colons)
+        # Auto-deduce use_cloud_sql: format is PROJECT:REGION:INSTANCE
         self.use_cloud_sql = db_config.get("use_cloud_sql")
         if self.use_cloud_sql is None:
-            self.use_cloud_sql = (self.db_path.count(":") == 2)
+            self.use_cloud_sql = is_cloud_sql_connection_name(self.db_path)
 
         self.connector = Connector() if self.use_cloud_sql else None
 

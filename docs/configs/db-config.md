@@ -18,7 +18,7 @@ The YAML configuration file is structured as follows:
 | `ip_type`                   | No                           | Optional AlloyDB connector IP type (`PUBLIC`, `PRIVATE`, or `PSC`, case-insensitive; defaults to `PUBLIC`).                                           |
 | `user_name`                 | Conditionally (if needed)    | Required only for databases that need authentication (e.g., MySQL, PostgreSQL). Not needed for databases like SQLite or when using IAM authentication (username derived from ADC).                                 |
 | `password`                  | Conditionally (if needed)    | The password for the database. Can be interchanged with `secret_manager_path` if you prefer using GCP Secret Manager for secure storage. Omit if using IAM authentication.           |
-| `secret_manager_path`       | No (alternative to password) | An alternative to `password` that specifies the path to your secret in GCP Secret Manager. Use this if you prefer not to store the password directly. |
+| `secret_manager_path`       | No (alternative to password) | An alternative to `password` that specifies the path to your secret in GCP Secret Manager. Supported only for managed Google Cloud connectors (`postgres`/`mysql` via Cloud SQL, `alloydb`, and `sqlserver`) on both server and local CLI runs. |
 | `extension`                 | Conditionally (if needed)    | Required only for SQLite when datasets do not use the default `.db` extension. |
 | `location`                  | Conditionally (if needed)    | Specifies the location of your dataset. Required for BigQuery. Default is "US".|
 
@@ -35,9 +35,10 @@ The YAML configuration file is structured as follows:
   - `max_executions_per_minute` is optional and can be adjusted according to your application's needs.
 - **Custom connector class:**
   - `connector_class` names a Python class (`module:ClassName`) that EvalBench loads in place of a built-in connector.
+  - If you set `connector_class`, omit `secret_manager_path`. EvalBench rejects this combination before it loads the custom class.
   - On the eval server and in a case container, EvalBench loads it only from the modules in `EVALBENCH_CUSTOM_CLASS_MODULES`. See the [model config notes](/docs/configs/model-config.md#important-notes).
 - **Secret Management:**
-  - Use `secret_manager_path` if you want to keep your password secure by storing it in GCP Secret Manager instead of directly in the file.
+  - For supported managed connectors, use `secret_manager_path` instead of `password` to read the password from Google Cloud Secret Manager.
 
 > **Note:** Either `password` or `secret_manager_path` must be provided for databases that require authentication. For databases like SQLite, these keys can be omitted.
 

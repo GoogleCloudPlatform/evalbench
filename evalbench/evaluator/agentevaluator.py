@@ -12,6 +12,10 @@ import threading
 from dataset.evalgeminicliinput import EvalGeminiCliRequest
 from generators.models import get_generator
 from generators.models.agent_cli import AgentCliGenerator
+from generators.models.mcp_tools import (
+    McpToolsInvalidConfigError,
+    McpToolsNotPermittedError,
+)
 from generators.models.noop_agent import NoopAgentGenerator
 from generators.models.passthrough import NOOPGenerator
 from mp import mprunner
@@ -19,7 +23,8 @@ from util.config import get_eval_case_timeout
 from work.agentgenwork import AgentGenWork
 from evaluator.simulateduser import SimulatedUser
 from evaluator.trialsnapshot import TrialSnapshot, check_resettable
-from util.safepath import contained_path
+from util.safepath import CONFINEMENT_ERRORS, contained_path
+from util.secretauth import SecretNotPermittedError
 from work.agentscorework import AgentScoreWork
 from scorers.score import construction_error_metric_name
 import json
@@ -127,6 +132,7 @@ class AgentEvaluator:
         }
 
         self.agentrunner = mprunner.MPRunner(self.agent_runners)
+        wait_for_workers = False
         snapshot = None
         try:
             # Trials run one after another, and each trial runs the full
@@ -146,20 +152,18 @@ class AgentEvaluator:
                     try:
                         snapshot.restore()
                     except OSError as e:
-                        # Stop, because a trial must not start with the files
-                        # of an earlier one. The finished trials keep their
-                        # results.
+                        # Stop rather than reuse files from a previous trial.
+                        # RPC clients see the reason, not the local paths.
                         self.incomplete_reason = (
-                            f"The reset before trial {trial_index} failed: "
-                            f"{e}. The remaining trials did not run.")
-                        # A reset that fails half way leaves a directory with
-                        # a part of its files. The snapshot has all of them.
+                            "The workspace reset failed before trial "
+                            f"{trial_index + 1} of {self.num_trials}. "
+                            "The remaining trials did not run.")
+                        # A partial restore can leave the snapshot as the
+                        # only complete copy of the original files.
                         kept = snapshot.keep()
+                        logging.error("Job %s: %s %s", job_id, self.incomplete_reason, e)
                         if kept:
-                            self.incomplete_reason += (
-                                f" The snapshot of the sandbox home and the "
-                                f"work dirs is kept at {kept}.")
-                        logging.error(self.incomplete_reason)
+                            logging.error("Job %s: snapshot kept at %s", job_id, kept)
                         break
                 items = [self._trial_item(item, trial_index) for item in dataset]
                 outputs, scores = self._run_items(
@@ -169,8 +173,12 @@ class AgentEvaluator:
                 scoring_results.extend(scores)
 
             return eval_outputs, scoring_results
+        except (SecretNotPermittedError, *CONFINEMENT_ERRORS):
+            # Active scenarios share the sandbox. Finish them before RPC teardown.
+            wait_for_workers = True
+            raise
         finally:
-            self.agentrunner.shutdown()
+            self.agentrunner.shutdown(wait=wait_for_workers)
             if snapshot is not None:
                 snapshot.remove()
 
@@ -242,6 +250,13 @@ class AgentEvaluator:
                 self.agentrunner.futures[first_future:]):
             try:
                 item = future.result()
+            except (
+                McpToolsNotPermittedError,
+                McpToolsInvalidConfigError,
+                *CONFINEMENT_ERRORS,
+                SecretNotPermittedError,
+            ):
+                raise
             except Exception as e:
                 logging.exception(f"Agent eval case failed: {e}")
                 continue
@@ -337,6 +352,17 @@ class AgentEvaluator:
                         "Skipped an env file of scenario %s: %s",
                         scenario.get("id"), e)
                     continue
+                rel_dest = os.path.relpath(dest_path, os.path.realpath(fake_home))
+                if rel_dest == ".codex" or rel_dest.startswith(
+                    ".codex" + os.sep
+                ):
+                    logging.warning(
+                        "Skipped env file %r of scenario %s: destination "
+                        "cannot overwrite .codex.",
+                        env_file,
+                        scenario.get("id"),
+                    )
+                    continue
                 if os.path.exists(src_path):
                     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                     shutil.copy2(src_path, dest_path)
@@ -409,6 +435,8 @@ class AgentEvaluator:
                         parsed = self.generator.parse_response(result.stdout)
                         if parsed.get("session_id"):
                             session_id = parsed["session_id"]
+                except SecretNotPermittedError:
+                    raise
                 except Exception as e:
                     logging.error(f'CLI execution failed: {e}')
                     result = subprocess.CompletedProcess(
@@ -552,6 +580,8 @@ class AgentEvaluator:
                 scoring_results=staged_scenario_scores
             )
             score_work.run()
+        except (*CONFINEMENT_ERRORS, McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            raise
         except Exception as exc:
             # Keep the completed execution evidence, but do not publish the
             # partial scenario buffer or touch any other scenario's scores.

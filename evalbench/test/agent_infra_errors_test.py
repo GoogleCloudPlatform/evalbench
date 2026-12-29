@@ -197,6 +197,20 @@ def test_codex_model_api_error(events, is_infra):
     assert bool(generator.model_api_error(result)) == is_infra
 
 
+@pytest.mark.parametrize("exit_code, stdout, unscored", [
+    (126, "", True),
+    (127, "", True),
+    (127, '{"response": "tool failed"}', False),
+    (124, "", False),
+    (0, "", False),
+])
+def test_codex_launch_error_requires_no_turn(exit_code, stdout, unscored):
+    result = _result(exit_code, "private diagnostic", stdout)
+    error = _bare(CodexCliGenerator).model_api_error(result)
+    assert bool(error) == unscored
+    assert "private diagnostic" not in (error or "")
+
+
 def test_default_model_api_error_ignores_stderr():
     """A gRPC proxy error_message comes from the remote agent and its tools."""
     result = _result(1, "Agent reported error: dataform__compile failed with "

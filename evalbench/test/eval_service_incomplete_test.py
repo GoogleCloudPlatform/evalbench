@@ -1,7 +1,9 @@
-"""Tests for an Eval RPC whose run stored its results and is incomplete."""
+"""Tests for incomplete and cancelled Eval RPCs."""
 
+import asyncio
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +13,8 @@ from mcp import types as mcp_types
 
 import eval_service
 import evaluator
+from container.cancellation import cancellation_scope
+from evalproto import eval_request_pb2
 from evaluator.orchestrator import Orchestrator
 from generators.models.mcp_tools import (
     McpToolsError,
@@ -19,6 +23,7 @@ from generators.models.mcp_tools import (
 )
 from reporting.report import STORETYPE
 from util.context import rpc_id_var
+from util.eval_executor import EvalExecutor
 
 _SESSION_ID = "eval_incomplete_session_01234567"
 _REASON = "1 of 2 endpoint(s) failed and have no result row."
@@ -101,6 +106,126 @@ class _EvalRpcFixture:
                 _no_requests(), self.context)
         finally:
             rpc_id_var.reset(token)
+
+
+class TestQueuedReporting(_EvalRpcFixture, unittest.IsolatedAsyncioTestCase):
+
+    async def test_cancel_before_reporting_skips_publish_and_removes_tempfiles(self):
+        self._set_up_session()
+        self.config["set_up_script"] = self._script("setup.sh", "exit 0\n")
+        paths = [self._script(name, "[]") for name in ("results", "scores", "trials")]
+        pool = EvalExecutor("queued-report", max_workers=1)
+        self.addCleanup(pool.shutdown)
+        self._patch(patch.object(eval_service, "get_eval_executor", return_value=pool))
+        orchestrator = self._patch(patch.object(eval_service, "get_orchestrator")).return_value
+        build_config = self._patch(patch.object(eval_service, "config_to_df"))
+        resume = threading.Event()
+        queued = asyncio.Event()
+
+        def process():
+            # Hold the only thread. Eval submits reporting before its next await.
+            pool.run(resume.wait, 10)
+            queued.set()
+            return "job1", "10s", *paths
+
+        orchestrator.process.side_effect = process
+        rpc = asyncio.create_task(self._eval())
+        try:
+            await asyncio.wait_for(queued.wait(), 5)
+            rpc.cancel()
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await rpc
+        build_config.assert_not_called()
+        for path in paths:
+            self.assertFalse(os.path.exists(path))
+        self.assertTrue(self._ran("teardown_ran"))
+
+
+class TestStreamingCancellation(_EvalRpcFixture, unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self):
+        self._set_up_session()
+        self.config["set_up_script"] = self._script("setup.sh", "exit 0\n")
+        eval_service.SESSIONMANAGER.acquire_execution_lock.return_value = {
+            "streaming_eval": True
+        }
+        # A second thread lets premature cleanup run while the worker waits.
+        pool = EvalExecutor("test-stream", max_workers=2)
+        self.addCleanup(pool.shutdown)
+        self._patch(patch.object(eval_service, "get_eval_executor", return_value=pool))
+        self.orchestrator = self._patch(patch.object(
+            eval_service, "get_streaming_orchestrator")).return_value
+
+    async def test_stream_error_drains_active_item_before_teardown_and_unlock(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = threading.Event()
+        order = []
+        original = RuntimeError("request stream failed")
+
+        def evaluate_item(item):
+            loop.call_soon_threadsafe(started.set)
+            if resume.wait(timeout=10):
+                order.append("worker stopped")
+
+        async def requests():
+            yield eval_request_pb2.EvalInputRequest()
+            await asyncio.wait_for(started.wait(), 5)
+            loop.call_soon(resume.set)
+            raise original
+
+        self.orchestrator.evaluate_item.side_effect = evaluate_item
+        self.orchestrator.cleanup.side_effect = lambda: order.append("cleanup")
+        self._patch(patch.object(eval_service, "_run_tear_down_script_off_loop",
+                                 side_effect=lambda *a, **kw: order.append("teardown")))
+        self._patch(patch.object(eval_service.SESSIONMANAGER, "release_execution_lock",
+                                 side_effect=lambda *a, **kw: order.append("unlock")))
+        token = rpc_id_var.set(_SESSION_ID)
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                await eval_service.EvalServicer().Eval(requests(), self.context)
+        finally:
+            resume.set()
+            rpc_id_var.reset(token)
+        self.assertIs(raised.exception, original)
+        self.assertEqual(order, ["worker stopped", "cleanup", "teardown", "unlock"])
+
+    async def test_cancellation_drains_workers_before_off_loop_cleanup(self):
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        started = asyncio.Event()
+        order = []
+
+        def evaluate_item(item):
+            with cancellation_scope(_SESSION_ID) as cancelled:
+                loop.call_soon_threadsafe(started.set)
+                if cancelled.wait(timeout=10):
+                    order.append("worker stopped")
+
+        def cleanup():
+            self.assertIsNot(threading.current_thread(), loop_thread)
+            order.append("cleanup")
+
+        async def requests():
+            yield eval_request_pb2.EvalInputRequest()
+
+        self.orchestrator.evaluate_item.side_effect = evaluate_item
+        self.orchestrator.cleanup.side_effect = cleanup
+        token = rpc_id_var.set(_SESSION_ID)
+        try:
+            rpc = asyncio.create_task(eval_service.EvalServicer().Eval(
+                requests(), self.context))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            rpc.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await rpc
+        finally:
+            rpc_id_var.reset(token)
+        self.assertEqual(order, ["worker stopped", "cleanup"])
+        self.assertTrue(self._ran("teardown_ran"))
 
 
 class TestIncompleteEvalRpc(_EvalRpcFixture, unittest.IsolatedAsyncioTestCase):

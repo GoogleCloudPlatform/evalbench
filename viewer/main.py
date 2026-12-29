@@ -5,6 +5,7 @@ import yaml
 import logging
 import json
 import subprocess
+import status_data
 import precompute_trends
 import dataset_quality
 import run_index
@@ -16,6 +17,10 @@ class State:
     selected_tab: str = "Dashboard"
     conversation_index: int = 0
     eval_summaries: str = ""
+    trends_version: str = ""
+    trends_fresh: bool = False
+    reload_list: bool = True
+    list_read_failed: bool = False
     eval_id_filter: str = ""
     product_filter: str = ""
     requester_filter: str = ""
@@ -32,6 +37,7 @@ class State:
     is_summarizing: bool = False
     ai_score: float = 0.0
     status_agent_tab: str = "Gemini"
+    status_refresh_time: float = 0.0
     list_agent_tab: str = "Gemini"
     trends_agent_tab: str = "Gemini"
     show_formula: bool = False
@@ -303,79 +309,16 @@ def status_component(results_dir):
         )
         me.box(style=me.Style(height="16px"))
 
-        # Build summary data from precomputed trends cache
-        data = []
-        cache_file = os.path.join(results_dir, "trends_cache.csv")
-        if os.path.exists(cache_file):
-            try:
-                cache_df = pd.read_csv(
-                    cache_file, usecols=lambda c: c != 'ai_summary'
-                )
-                cache_df = precompute_trends.filter_valid_cache_rows(cache_df)
-                for _, row in cache_df.iterrows():
-                    data.append({
-                        'AI Score': row['ai_score'] if 'ai_score' in row else None,
-                        'Product': row['product'],
-                        'Dataset': row['dataset'] if 'dataset' in row and not pd.isna(row['dataset']) else "N/A",
-                        'model_config.generator': row['model_config.generator'] if 'model_config.generator' in row else "unknown",
-                        'Trajectory Matcher': row['trajectory'],
-                        'Goal Completion': row['goal_completion'] if 'goal_completion' in row else None,
-                        'Turn Count': row['turn_count'],
-                        'Executable': row['executable'],
-                        'Token Consumption': row['tokens'],
-                        'End-to-End Latency': row['latency'],
-                        'Run Time': row['run_time']
-                    })
-            except Exception as e:
-                logging.error(f"Error reading trends cache: {e}")
-        else:
-            logging.warning(f"Trends cache file not found at {cache_file}")
+        try:
+            groups = status_data.load_status(
+                results_dir, refreshed_at=state.status_refresh_time
+            )
+        except FileNotFoundError:
+            logging.warning("Trends cache file not found in %s", results_dir)
             me.text("Trends cache file not found. Please run precompute.")
-            return
-
-        # Add requested default products if not present in data
-        default_products = ['spanner', 'bigtable', 'alloydb', 'memorystore', 'dms', 'datastream']
-        products_in_data = [d['Product'] for d in data]
-        for p in default_products:
-            if p not in products_in_data:
-                data.append({
-                    'Product': p,
-                    'Dataset': 'N/A',
-                    'model_config.generator': 'unknown',
-                    'AI Score': None,
-                    'Trajectory Matcher': None,
-                    'Goal Completion': None,
-                    'Turn Count': None,
-                    'Executable': None,
-                    'Token Consumption': None,
-                    'End-to-End Latency': None,
-                    'Run Time': None
-                })
-
-        if data:
-            df = pd.DataFrame(data)
-            # Filter out unknown products
-            df = df[df['Product'].notna() & (df['Product'] != 'unknown')]
-
-            if not df.empty:
-                # Sort by Run Time descending to get the latest
-                df['Run Time'] = pd.to_datetime(
-                    df['Run Time'], format='mixed', errors='coerce'
-                )
-                df = df.sort_values('Run Time', ascending=False, na_position='last')
-
-                # Group by Product and Dataset and take the first (latest)
-                summary_df = df.groupby(["Product", "Dataset", "model_config.generator"], dropna=False).first().reset_index()
-
-                # Filter by agent tab
-                if state.status_agent_tab == "Gemini":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'gemini_cli') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A') | summary_df['Product'].isin(default_products)]
-                elif state.status_agent_tab == "Claude":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'claude_code') | (summary_df['model_config.generator'] == 'unknown') | (summary_df['model_config.generator'] == 'N/A')]
-                elif state.status_agent_tab == "Codex":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'codex_cli')]
-                elif state.status_agent_tab == "Antigravity":
-                    summary_df = summary_df[(summary_df['model_config.generator'] == 'agy_cli')]
+        else:
+            if not groups.empty:
+                summary_df = status_data.for_agent(groups, state.status_agent_tab)
 
                 # Render table similar to lists tab
                 with me.box(
@@ -537,8 +480,6 @@ def status_component(results_dir):
                                         render_cell(f"{row['End-to-End Latency'] / 60000.0:.2f}m")
             else:
                 me.text("No evaluation data found for known products.")
-        else:
-            me.text("No evaluation data found in results directories.")
 
 
 def list_view_component(directories, results_dir):
@@ -600,56 +541,17 @@ def list_view_component(directories, results_dir):
             on_change=on_list_agent_tab_change,
         )
         me.box(style=me.Style(height="16px"))
-        if directories:
-            # Compute summaries if empty
-            s = me.state(State)
+        try:
+            summaries = json.loads(state.eval_summaries or "[]")
+        except ValueError:
             summaries = []
-            if s.eval_summaries:
-                try:
-                    summaries = json.loads(s.eval_summaries)
-                except Exception:
-                    summaries = []
-
-            if not summaries:
-                cache_file = os.path.join(results_dir, "trends_cache.csv")
-                logging.info(f"trends_cache.csv exists: {os.path.exists(cache_file)}")
-                if os.path.exists(cache_file):
-                    try:
-                        cache_df = pd.read_csv(cache_file)
-                        cache_df = precompute_trends.filter_valid_cache_rows(
-                            cache_df
-                        )
-                        logging.info(f"Loaded {len(cache_df)} rows from trends cache.")
-                        for _, row in cache_df.iterrows():
-                            score = row['ai_score'] if 'ai_score' in row else 0.0
-                            if (score == 0.0 or pd.isna(score)) and 'ai_summary' in row and not pd.isna(row['ai_summary']):
-                                import re
-                                match = re.search(r"General Score:.*?(\d+(\.\d+)?)", row['ai_summary'])
-                                if match:
-                                    score = float(match.group(1))
-
-                            summaries.append({
-                                "id": str(row['job_id']),
-                                "date": str(row['run_time']) if not pd.isna(row['run_time']) else "N/A",
-                                "product": str(row['product']) if not pd.isna(row['product']) else "N/A",
-                                "requester": str(row['requester']) if not pd.isna(row['requester']) else "N/A",
-                                "dataset": str(row['dataset']) if 'dataset' in row and not pd.isna(row['dataset']) else "N/A",
-                                "model_config.generator": str(row['model_config.generator']) if 'model_config.generator' in row and not pd.isna(row['model_config.generator']) else "unknown",
-                                "ai_score": f"{score:.0f}%" if not pd.isna(score) and score != 0.0 else "N/A",
-                                "exact_match": f"{row['exact_match']:.0f}%" if not pd.isna(row['exact_match']) else "N/A",
-                                "llmrater": f"{row['llmrater']:.0f}%" if not pd.isna(row['llmrater']) else "N/A",
-                                "trajectory_matcher": f"{row['trajectory']:.0f}%" if not pd.isna(row['trajectory']) else "N/A",
-                                "goal_completion": f"{row['goal_completion']:.0f}%" if 'goal_completion' in row and not pd.isna(row['goal_completion']) else "N/A",
-                                "turn_count": f"{row['turn_count']:.1f}" if not pd.isna(row['turn_count']) else "N/A",
-                                "executable": f"{row['executable']:.0f}%" if not pd.isna(row['executable']) else "N/A",
-                                "token_consumption": f"{row['tokens']:.0f}" if not pd.isna(row['tokens']) else "N/A",
-                                "end_to_end_latency": f"{row['latency'] / 60000.0:.2f}m" if not pd.isna(row['latency']) else "N/A"
-                            })
-                        s.eval_summaries = json.dumps(summaries)
-                    except Exception as e:
-                        logging.error(f"Error reading trends cache: {e}")
-                else:
-                    logging.warning(f"Trends cache file not found at {cache_file}")
+        if state.list_read_failed:
+            fallback = "Showing the previous results." if summaries else "No previous results are available."
+            me.text(
+                f"Could not load the results. {fallback} Select Refresh to retry.",
+                style=me.Style(color="#b45309"),
+            )
+        if directories or (summaries and state.list_read_failed):
 
             # Sort by selected column
             reverse = state.sort_descending
@@ -694,13 +596,8 @@ def list_view_component(directories, results_dir):
 
             summaries.sort(key=get_sort_key, reverse=reverse)
 
-            # Extract unique values for filters from ALL summaries
-            all_summaries = []
-            if s.eval_summaries:
-                try:
-                    all_summaries = json.loads(s.eval_summaries)
-                except Exception:
-                    all_summaries = []
+            # Derive filter choices from the full list, before applying filters.
+            all_summaries = summaries
 
             filters_file = os.path.join(results_dir, "filters_cache.json")
             if os.path.exists(filters_file):
@@ -2041,6 +1938,110 @@ def on_compare_tab_click(e: me.ClickEvent):
             yield
 
 
+def _read_list_summaries(cache_file):
+    """Build the entire replacement before changing the browser's last good list."""
+    import math
+    import re
+
+    def percent(value):
+        return "N/A" if pd.isna(value) else f"{value:.0f}%"
+
+    def parse_number(value):
+        if pd.isna(value) or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def format_ai_score(row):
+        # Rows with an attempt count leave ai_score blank while pending, so 0 is real.
+        # Legacy rows used 0 as a sentinel when summarization failed or was skipped.
+        tracked = parse_number(row.get("ai_attempts")) is not None
+        score = parse_number(row.get("ai_score"))
+        if score is not None and (tracked or score != 0.0):
+            return percent(0.0 if score == 0.0 else score)
+
+        summary = row.get("ai_summary")
+        if isinstance(summary, str) and not summary.lstrip().startswith("Error"):
+            match = re.search(r"General Score:.*?(\d+(\.\d+)?)", summary)
+            if match:
+                return percent(float(match.group(1)))
+        return "N/A"
+
+    runs = precompute_trends.filter_valid_cache_rows(
+        pd.read_csv(cache_file, dtype={"job_id": str})
+    )
+    summaries = []
+    for _, row in runs.iterrows():
+        generator = row.get("model_config.generator")
+        latency = row["latency"]
+        summaries.append({
+            "id": str(row["job_id"]),
+            "date": str(row["run_time"]) if not pd.isna(row["run_time"]) else "N/A",
+            "product": str(row["product"]) if not pd.isna(row["product"]) else "N/A",
+            "requester": str(row["requester"]) if not pd.isna(row["requester"]) else "N/A",
+            "dataset": str(row["dataset"]) if not pd.isna(row.get("dataset")) else "N/A",
+            "model_config.generator": str(generator) if not pd.isna(generator) else "unknown",
+            "ai_score": format_ai_score(row),
+            "exact_match": percent(row["exact_match"]),
+            "llmrater": percent(row["llmrater"]),
+            "trajectory_matcher": percent(row["trajectory"]),
+            "goal_completion": percent(row.get("goal_completion")),
+            "turn_count": f"{row['turn_count']:.1f}" if not pd.isna(row["turn_count"]) else "N/A",
+            "executable": percent(row["executable"]),
+            "token_consumption": f"{row['tokens']:.0f}" if not pd.isna(row["tokens"]) else "N/A",
+            "end_to_end_latency": f"{latency / 60000.0:.2f}m" if not pd.isna(latency) else "N/A",
+        })
+    return summaries
+
+
+def _sync_trends_cache(state, results_dir):
+    """Update this browser's List if needed and return the cache badge."""
+    import time
+
+    cache_file = os.path.join(results_dir, "trends_cache.csv")
+    try:
+        stat = os.stat(cache_file)
+    except OSError:
+        version = "unavailable"
+        fresh = False
+        label, color = "Not Ready", "#ef4444"
+    else:
+        version = f"{stat.st_mtime_ns}:{stat.st_size}"
+        fresh = time.time() - stat.st_mtime < 600
+        updated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(stat.st_mtime))
+        label = f"{'Fresh' if fresh else 'Stale'} (updated {updated})"
+        color = "#10b981" if fresh else "#f59e0b"
+
+    # Mesop replays the page before a click, possibly with a newer file than
+    # the browser saw. Keep the browser version until the post-click render.
+    # Diffing against that replay can omit changed timestamps and scores.
+    ctx = me.runtime().context()
+    version_changed = state.trends_version != version
+    replay = state.trends_version and ctx.previous_node() is None
+    if not replay and (version_changed or state.trends_fresh != fresh):
+        ctx.reset_previous_node()
+        if version_changed:
+            state.reload_list = True
+        state.trends_version = version
+        state.trends_fresh = fresh
+
+    if state.selected_main_tab == "List" and not state.selected_directory:
+        if state.reload_list:
+            state.reload_list = False
+            try:
+                state.eval_summaries = json.dumps(_read_list_summaries(cache_file))
+                state.list_read_failed = False
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                logging.warning("Cannot reload the List tab: %s", error)
+                state.list_read_failed = True
+        if state.list_read_failed:
+            return "Read failed", "#ef4444"
+    return label, color
+
+
 def render_app_content():
     try:
         state = me.state(State)
@@ -2068,16 +2069,15 @@ def render_app_content():
             # threw away every precomputed row and forced a rebuild of tens
             # of thousands of runs, one Gemini call each, which left the
             # dashboard stale for days. The background precompute loop (under
-            # PrecomputeLease) already picks up new runs, so only drop the
-            # cached run listing so they show up in the run list immediately.
-            # For a deliberate full rebuild, use `make run-recompute-job`.
+            # PrecomputeLease) already picks up new runs. Only drop in-memory
+            # caches here. For a full rebuild, use `make run-recompute-job`.
             try:
+                state.status_refresh_time = status_data.invalidate()
                 run_index.invalidate()
                 logging.info("Run listing cache invalidated from the UI.")
-                state.cache_cleared_message = (
-                    "Run list refreshed. Trends pick up new runs on the next "
-                    "background precompute pass."
-                )
+                # Force a full render even if the file size and mtime are unchanged.
+                state.trends_version = ""
+                state.cache_cleared_message = "Refresh does not run precompute."
             except Exception as ex:
                 logging.error(f"Error refreshing run list: {ex}")
                 state.cache_cleared_message = f"Error refreshing run list: {ex}"
@@ -2112,20 +2112,7 @@ def render_app_content():
                 ),
             )
 
-            import time
-            cache_file = os.path.join(results_dir, "trends_cache.csv")
-            cache_status = "Not Ready"
-            cache_color = "#ef4444"  # Red
-
-            if os.path.exists(cache_file):
-                mtime = os.path.getmtime(cache_file)
-                elapsed = time.time() - mtime
-                if elapsed < 600:  # 10 minutes
-                    cache_status = "Fresh"
-                    cache_color = "#10b981"  # Green
-                else:
-                    cache_status = "Stale"
-                    cache_color = "#f59e0b"  # Yellow
+            cache_status, cache_color = _sync_trends_cache(state, results_dir)
 
             with me.box(
                 style=me.Style(
@@ -2153,8 +2140,8 @@ def render_app_content():
                         "Refresh",
                         on_click=on_clear_cache_click,
                         style=me.Style(
-                            color="transparent",
-                            font_size="10px",
+                            color="#e2e8f0",
+                            font_size="12px",
                             background="transparent",
                             padding=me.Padding.symmetric(vertical="2px", horizontal="4px"),
                             border_radius="3px",
