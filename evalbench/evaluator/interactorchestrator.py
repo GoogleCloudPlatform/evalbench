@@ -215,6 +215,7 @@ class InteractOrchestrator(Orchestrator):
                     total_scoring_results.extend(scoring_results)
                     break
                 except (
+                    CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
                     *CONFINEMENT_ERRORS,

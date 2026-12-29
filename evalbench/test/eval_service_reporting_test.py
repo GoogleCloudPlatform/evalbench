@@ -830,13 +830,18 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("expected a mapping", raised.exception.details())
 
-    async def test_interact_rejects_disallowed_custom_class(self):
-        for stage in ("construction", "evaluation"):
-            with self.subTest(stage=stage):
+    async def test_interactive_rpcs_reject_disallowed_custom_classes(self):
+        for rpc, name, stage in (
+            (self.stub.Interact, "interact", "construction"),
+            (self.stub.Interact, "interact", "evaluation"),
+            (self.stub.AgentInteract, "agent", "construction"),
+            (self.stub.AgentInteract, "agent", "evaluation"),
+        ):
+            with self.subTest(orchestrator=name, stage=stage):
                 metadata = self._new_metadata()
                 await self._configure(
                     metadata,
-                    {"orchestrator": "interact", "model_config": "interact_model.yaml"},
+                    {"orchestrator": name, "model_config": f"{name}_model.yaml"},
                     bidirectional=True,
                 )
                 error = class_loader.CustomClassNotPermittedError("Class not permitted")
@@ -845,12 +850,25 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
                         factory.side_effect = error
                     else:
                         factory.return_value.evaluate.side_effect = error
-                    call = self.stub.Interact(_empty_stream(), metadata=metadata, timeout=10)
+                    call = rpc(_empty_stream(), metadata=metadata, timeout=10)
                     with self.assertRaises(grpc.aio.AioRpcError) as raised:
                         await call.read()
                 self.assertEqual(raised.exception.code(), grpc.StatusCode.PERMISSION_DENIED)
                 self.assertEqual(raised.exception.details(), str(error))
                 factory.return_value.process.assert_not_called()
+
+    async def test_agent_interact_empty_run_returns_failed_precondition(self):
+        metadata = self._new_metadata()
+        await self._configure(
+            metadata, {"orchestrator": "agent", "model_config": "agent_model.yaml"},
+            bidirectional=True,
+        )
+        with patch("eval_service.get_orchestrator") as factory:
+            factory.return_value.process.return_value = ("job-empty", datetime.datetime.now(), None, None, None)
+            call = self.stub.AgentInteract(_empty_stream(), metadata=metadata, timeout=10)
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await call.read()
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
 
     async def test_interact_empty_run_returns_failed_precondition(self):
         for name in ("interact", "dataagent"):

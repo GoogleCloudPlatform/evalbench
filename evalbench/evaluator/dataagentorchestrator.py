@@ -214,6 +214,7 @@ class DataAgentOrchestrator(Orchestrator):
                     total_eval_outputs.extend(eval_outputs)
                     total_scoring_results.extend(scoring_results)
                 except (
+                    CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
                     *CONFINEMENT_ERRORS,

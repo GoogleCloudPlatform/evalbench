@@ -2210,6 +2210,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 config, db_configs, setup_config, report_progress=False
             )
             ctx = contextvars.copy_context()
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning("AgentInteract rejected a custom class: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         except mcp_tools.McpToolsNotPermittedError as e:
             logging.warning("AgentInteract rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -2317,6 +2322,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except class_loader.CustomClassNotPermittedError as e:
+                        logging.warning("AgentInteract rejected a custom class: %s", e)
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
+                    except EmptyEvalResultError as e:
+                        logging.warning("AgentInteract produced no results: %s", e)
+                        context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                        context.set_details(str(e))
+                        return
                     except mcp_tools.McpToolsNotPermittedError as e:
                         logging.warning(
                             "AgentInteract rejected MCP tools source: %s", e
