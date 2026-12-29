@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import nullcontext
 import contextvars
 import datetime
 import json
@@ -6,7 +7,7 @@ import logging
 import tempfile
 import threading
 import uuid
-from multiprocessing import Manager
+from multiprocessing import get_context
 
 import databases
 import generators.models as models
@@ -27,6 +28,7 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -64,7 +66,8 @@ class DataAgentOrchestrator(Orchestrator):
         tmp_buffer = None
         colab_progress_report = None
 
-        with Manager() as manager:
+        # Forking a live gRPC server can crash the manager before setup.
+        with get_context("spawn").Manager() if self.report_progress else nullcontext() as manager:
             sub_datasets, total_dataset_len, total_db_len = breakdown_datasets(
                 dataset)
             logging.info(
@@ -118,20 +121,15 @@ class DataAgentOrchestrator(Orchestrator):
                         self.total_eval_outputs.extend(eval_outputs)
                         self.total_scoring_results.extend(scoring_results)
 
-                if self.report_progress:
-                    cleanup_progress_reporting(
-                        progress_reporting, tmp_buffer, colab_progress_report
-                    )
-                    if progress_reporting_finished:
-                        progress_reporting_finished.set()
-                    if progress_reporting_thread:
-                        progress_reporting_thread.join()
-            except Exception as e:
+            finally:
+                if progress_reporting_finished:
+                    progress_reporting_finished.set()
+                if progress_reporting_thread:
+                    progress_reporting_thread.join()
                 if progress_reporting:
                     cleanup_progress_reporting(
                         progress_reporting, tmp_buffer, colab_progress_report
                     )
-                raise e
 
     def evaluate_sub_dataset(
         self,
@@ -182,7 +180,11 @@ class DataAgentOrchestrator(Orchestrator):
                         min(self.sqlexec_runners, sub_dataset_len),
                     )
                     record_successful_setup(progress_reporting)
-                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                except (
+                    CustomClassNotPermittedError,
+                    SecretNotPermittedError,
+                    *CONFINEMENT_ERRORS,
+                ):
                     raise
                 except Exception as e:
                     logging.error(
@@ -212,8 +214,10 @@ class DataAgentOrchestrator(Orchestrator):
                     total_eval_outputs.extend(eval_outputs)
                     total_scoring_results.extend(scoring_results)
                 except (
+                    CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                     SecretNotPermittedError,
                 ):
                     raise
@@ -226,8 +230,8 @@ class DataAgentOrchestrator(Orchestrator):
         return total_eval_outputs, total_scoring_results
 
     def process(self):
-        if self.total_eval_outputs == [] or self.total_scoring_results == []:
-            return None, None, None, None
+        if not self.total_eval_outputs or not self.total_scoring_results:
+            return super().process()
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json") as f:
             json.dump(self.total_eval_outputs, f,
                       sort_keys=True, indent=4, default=str)
