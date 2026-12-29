@@ -164,7 +164,7 @@ class WorkerContextPropagationTest(unittest.TestCase):
             ])
 
     def test_progress_manager_uses_spawn_only_when_needed(self):
-        for cls in (DataAgentOrchestrator, InteractOrchestrator):
+        for cls in (OneShotOrchestrator, DataAgentOrchestrator, InteractOrchestrator):
             module = cls.__module__
             orch = cls({}, {}, {})
             with (
@@ -208,6 +208,14 @@ class WorkerContextPropagationTest(unittest.TestCase):
             call.thread.join(),
             call.cleanup(reporter.state, None, None),
         ])
+
+    def test_empty_data_agent_run_preserves_job_metadata(self):
+        for outputs, scores in (([], []), ([{}], []), ([], [{}])):
+            with self.subTest(outputs=outputs, scores=scores):
+                orch = DataAgentOrchestrator({}, {}, {})
+                orch.total_eval_outputs = outputs
+                orch.total_scoring_results = scores
+                self.assertEqual(orch.process(), (orch.job_id, orch.run_time, None, None, None))
 
     def test_data_agent_evaluator_propagates_rpc_id_var_to_worker_threads(self):
         observed = []

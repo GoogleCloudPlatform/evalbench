@@ -229,8 +229,8 @@ class DataAgentOrchestrator(Orchestrator):
         return total_eval_outputs, total_scoring_results
 
     def process(self):
-        if self.total_eval_outputs == [] or self.total_scoring_results == []:
-            return None, None, None, None
+        if not self.total_eval_outputs or not self.total_scoring_results:
+            return super().process()
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json") as f:
             json.dump(self.total_eval_outputs, f,
                       sort_keys=True, indent=4, default=str)
