@@ -69,9 +69,8 @@ async def _empty_stream():
 class _FakeOrchestrator:
     """Minimal orchestrator stub returning real temp JSON files for RPC tests."""
 
-    def __init__(self, job_id: str, *, include_multi_trial: bool = True):
+    def __init__(self, job_id: str):
         self._job_id = job_id
-        self._include_multi_trial = include_multi_trial
 
     def evaluate(self, dataset):
         return None
@@ -79,9 +78,7 @@ class _FakeOrchestrator:
     def process(self):
         results_tf, scores_tf = _basic_tempfiles()
         run_time = datetime.datetime(2026, 11, 18, 3, 20, 0)
-        if self._include_multi_trial:
-            return self._job_id, run_time, results_tf, scores_tf, None
-        return self._job_id, run_time, results_tf, scores_tf
+        return self._job_id, run_time, results_tf, scores_tf, None
 
 
 class BigQueryReporter(MagicMock):
@@ -832,6 +829,23 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("expected a mapping", raised.exception.details())
 
+    async def test_interact_worker_failure_skips_reporting(self):
+        metadata = self._new_metadata()
+        await self._configure(
+            metadata,
+            {"orchestrator": "interact", "model_config": "interact_model.yaml"},
+            bidirectional=True,
+        )
+        orchestrator = MagicMock()
+        orchestrator.evaluate.side_effect = EOFError("worker diagnostic")
+        with patch("eval_service.get_orchestrator", return_value=orchestrator):
+            call = self.stub.Interact(_empty_stream(), metadata=metadata, timeout=10)
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await call.read()
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertNotIn("worker diagnostic", raised.exception.details())
+        orchestrator.process.assert_not_called()
+
     async def test_interact_rpc_reporting_codes_and_opt_in_summary(self):
         # 1. Default failure -> terminal INTERNAL + healthy CSV still flushed.
         metadata_fail = self._new_metadata()
@@ -852,9 +866,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "eval_service.get_orchestrator",
-                return_value=_FakeOrchestrator(
-                    "job-interact-fail", include_multi_trial=False
-                ),
+                return_value=_FakeOrchestrator("job-interact-fail"),
             ),
             patch(
                 "eval_service.get_reporters",
@@ -883,9 +895,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         )
         with patch(
             "eval_service.get_orchestrator",
-            return_value=_FakeOrchestrator(
-                "job-interact-bad", include_multi_trial=False
-            ),
+            return_value=_FakeOrchestrator("job-interact-bad"),
         ):
             call = self.stub.Interact(_empty_stream(), metadata=metadata_bad)
             with self.assertRaises(grpc.aio.AioRpcError) as raised:
@@ -916,9 +926,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "eval_service.get_orchestrator",
-                return_value=_FakeOrchestrator(
-                    "job-interact-opt-in", include_multi_trial=False
-                ),
+                return_value=_FakeOrchestrator("job-interact-opt-in"),
             ),
             patch(
                 "eval_service.get_reporters",

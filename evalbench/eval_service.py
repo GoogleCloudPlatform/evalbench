@@ -1959,6 +1959,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     except Exception as e:
                         logging.error(
                             "Orchestrator/Evaluator task failed: %s", e, exc_info=True)
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details("Interactive evaluation failed.")
+                        return
                     break
 
                 if SESSIONMANAGER.get_session(session_id) is None:
@@ -1992,7 +1995,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             read_task = None
 
             # Process final scoring and reporting
-            job_id, run_time, results_tf, scores_tf = orchestrator.process()
+            job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = orchestrator.process()
 
             logging.info(
                 "Offloading interactive results processing to thread pool...")
@@ -2006,7 +2009,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     run_time,
                     results_tf,
                     scores_tf,
-                    None,  # Added None for multi_trial_scores_tf
+                    multi_trial_scores_tf,
                     config,
                     with_agent_version(model_config, orchestrator),
                     db_configs,
