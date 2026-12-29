@@ -130,11 +130,13 @@ EvalBench runs each script as `bash <script> <directory>`. It writes the script 
 | --- | --- | --- |
 | Directory | `<output_directory>/<job_id>` of the `csv` reporter (default `results/<job_id>`) | `/tmp_sessions/<session_id>` |
 | `set_up_script` exits with a non-zero code or reaches `script_timeout` | EvalBench logs the error and runs the evaluation. | The run fails with `FAILED_PRECONDITION`. The evaluation and `tear_down_script` do not run. |
-| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish (before `incomplete_reason` checks), or on `SlotWaitTimedOut` if `set_up_script` ran. |
+| `tear_down_script` runs | After the evaluation, also if the evaluation fails. | After evaluation and reporting finish, before the incomplete-result check. If setup succeeds, the server also attempts teardown on errors, cancellation, or an RPC deadline. |
 
 In both modes:
  - If a script file does not exist, EvalBench logs an error and continues.
  - The exit code of `tear_down_script` does not change the result of the run.
+
+If the caller cancels `Eval` or its deadline expires, the server signals case cancellation. It waits for submitted work before teardown. If cleanup takes more than 5 seconds, it continues in the background with the session locked. The 8-hour active-session limit still applies. Server termination can interrupt cleanup.
 
 In gRPC service mode, the scripts do not run with the `grpc_proxy` and `agent_grpc_proxy` generators.
 

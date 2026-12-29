@@ -330,7 +330,7 @@ def test_failed_reset_stops_the_trials_and_keeps_the_results(
         eval_result.agent_results.append({"eval_id": scenario["id"]})
 
     evaluator.process_scenario = fake_process_scenario
-    # The reset before trial 1 works. The reset before trial 2 fails.
+    # The second restore fails before the third trial (trial_index 2).
     with patch("evaluator.agentevaluator.SimulatedUser"), \
             patch.object(TrialSnapshot, "restore",
                          side_effect=[None, OSError("disk full")]):
@@ -338,19 +338,20 @@ def test_failed_reset_stops_the_trials_and_keeps_the_results(
             [_item({"scenarios": [{"id": "a"}]})], "job1", None)
 
     assert [o["eval_id"] for o in eval_outputs] == ["a_trial_0", "a_trial_1"]
-    assert "The reset before trial 2 failed: disk full" in caplog.text
-    # The job reports why trials are missing.
-    assert "The remaining trials did not run" in evaluator.incomplete_reason
+    assert "disk full" in caplog.text
+    assert evaluator.incomplete_reason == (
+        "The workspace reset failed before trial 3 of 3. "
+        "The remaining trials did not run.")
     # The run stats get the number of trials that the job planned.
     assert evaluator.expected_trials == {"a": 3}
-    # The snapshot is kept under a new name, and the reason has its path.
+    # Only the local log contains the path of the recovery copy.
     (kept,) = [name for name in os.listdir(tmp_path) if name != "fake_home"]
     assert kept.startswith("fake_home_failed_reset_")
-    assert str(tmp_path / kept) in evaluator.incomplete_reason
+    assert str(tmp_path / kept) in caplog.text
 
 
 def test_reset_that_fails_half_way_keeps_the_only_full_copy(
-        make_evaluator, tmp_path):
+        make_evaluator, tmp_path, caplog):
     work_dir = tmp_path / "workspace"
     work_dir.mkdir()
     for name in ("a.sql", "b.sql", "c.sql"):
@@ -380,7 +381,7 @@ def test_reset_that_fails_half_way_keeps_the_only_full_copy(
                if name.startswith("fake_home_failed_reset_")]
     assert sorted(os.listdir(tmp_path / kept / "1")) == [
         "a.sql", "b.sql", "c.sql"]
-    assert str(tmp_path / kept) in evaluator.incomplete_reason
+    assert str(tmp_path / kept) in caplog.text
 
 
 def test_all_trials_ran_leaves_no_incomplete_reason(make_evaluator):

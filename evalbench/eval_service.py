@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from typing import AsyncGenerator
 
 from absl import logging
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 import contextlib
 import contextvars
 import functools
@@ -21,13 +21,16 @@ import queue
 from dataset.dataset import load_json
 from dataset import evalinput
 from evaluator import get_orchestrator, get_streaming_orchestrator
+from evaluator.streamingorchestrator import StreamingOrchestrator
 
 import reporting.report as report
 from reporting import get_reporters
 import reporting.analyzer as analyzer
 import reporting.runstats as runstats
 from util.config import (
+    MAX_YAML_RESOURCE_BYTES as _MAX_YAML_RESOURCE_BYTES,
     InvalidContainerModelError,
+    iter_yaml_config_fields,
     allow_yaml_env_var,
     update_google3_relative_paths,
     set_session_configs,
@@ -55,7 +58,7 @@ from util.sessionmgr import (
     safe_script_path,
     validate_session_id,
 )
-from util.eval_executor import get_container_eval_executor, get_eval_executor
+from util.eval_executor import EvalExecutor, get_container_eval_executor, get_eval_executor
 from container.cancellation import new_rpc_token
 from container.config import (
     CONTAINERIZATION_ENABLED_ENV,
@@ -69,7 +72,6 @@ from container.pool_router import SlotWaitTimedOut
 from container.spec import (
     MAX_SHIPPED_RESOURCE_BYTES,
     MODEL_CONFIG_KEYS,
-    SESSION_ROOTS,
     partition_scorers,
 )
 from scorers.score import configured_host_scorers
@@ -164,14 +166,27 @@ class SetUpScriptError(Exception):
             "setup_execution.log of the session directory.")
 
 
+def _run_if_active(
+    cancelled: threading.Event, session: dict, fn: Callable[..., Any], *args: Any
+) -> Any:
+    # Shielding keeps queued futures alive too. Do not start new work for a
+    # caller that left while the executor was full.
+    if cancelled.is_set() or session.get("tombstone"):
+        raise asyncio.CancelledError()
+    return fn(*args)
+
+
 async def _run_script_off_loop(
     script_path: str,
     session_dir: str,
     label: str,
     timeout_seconds: float,
-    executor=None,
+    *,
+    executor: EvalExecutor,
+    cancelled: threading.Event,
+    session: dict,
 ) -> int:
-    """Runs a set-up or tear-down script on the evaluation thread pool.
+    """Runs the setup script on the evaluation thread pool.
 
     run_script blocks until the script exits. A direct call from an RPC
     handler stops the event loop, and every other RPC of the server waits.
@@ -179,12 +194,12 @@ async def _run_script_off_loop(
     If the RPC is cancelled, the script continues in its thread. The timeout
     is the limit of that time.
     """
-    pool = get_eval_executor() if executor is None else executor
     ctx = contextvars.copy_context()
-    return await pool.run(ctx.run, functools.partial(
+    script = functools.partial(
         run_script, script_path, session_dir, label,
         timeout_seconds=timeout_seconds,
-        allowed_env_names=server_script_env_names()))
+        allowed_env_names=server_script_env_names())
+    return await executor.run(ctx.run, _run_if_active, cancelled, session, script)
 
 
 class ReportingError(RuntimeError):
@@ -406,32 +421,22 @@ class SessionManagerInterceptor(grpc.aio.ServerInterceptor):
                 "The session belongs to a different caller.")
 
 
-_YAML_CONFIG_KEYS = frozenset({
-    "model_config",
-    "simulated_user_model_config",
-    "vuser_model_config",
-    "tools_generator_config",
-    "database_configs",
-    "endpoints_config",
-    "exceptions_config",
-})
-
-
 def _referenced_yaml_paths(config) -> set[str]:
-    """Collects resource paths referenced by keys loaded as YAML configs."""
+    """Returns non-empty YAML paths after it checks each field's shape."""
     paths: set[str] = set()
-    if isinstance(config, dict):
-        for key, value in config.items():
-            if key in _YAML_CONFIG_KEYS:
-                if isinstance(value, str):
-                    paths.add(value)
-                elif isinstance(value, list):
-                    paths.update(item for item in value if isinstance(item, str))
-            else:
-                paths.update(_referenced_yaml_paths(value))
-    elif isinstance(config, list):
-        for item in config:
-            paths.update(_referenced_yaml_paths(item))
+    for mapping, key in iter_yaml_config_fields(config):
+        value = mapping[key]
+        if value is None or value == "":
+            continue
+        if key == "database_configs":
+            values = value
+            if not isinstance(values, list):
+                raise ValueError("database_configs must be a list of paths.")
+        else:
+            values = [value]
+        if any(not isinstance(path, str) or not path.strip() for path in values):
+            raise ValueError(f"{key} must contain non-empty file paths.")
+        paths.update(values)
     return paths
 
 
@@ -754,17 +759,82 @@ async def _run_tear_down_script_off_loop(
     config: Optional[dict],
     session_dir: Optional[str],
     timeout_seconds: float,
-    executor=None,
+    *,
+    executor: EvalExecutor,
+    session: dict,
 ) -> None:
     """Runs tear_down_script on the chosen evaluation thread pool."""
     # A run without the script has no work for the pool.
     if not config or not config.get("tear_down_script"):
         return
-    pool = get_eval_executor() if executor is None else executor
-    ctx = contextvars.copy_context()
-    await pool.run(ctx.run, functools.partial(
-        _run_tear_down_script, config, session_dir,
-        timeout_seconds=timeout_seconds))
+
+    def teardown() -> None:
+        # Check after the executor queue: the active-session cap can expire
+        # while we wait, and the same path could belong to another session.
+        if not session.get("tombstone"):
+            _run_tear_down_script(config, session_dir, timeout_seconds)
+
+    await executor.run(contextvars.copy_context().run, teardown)
+
+
+# Bound the cancelled handler's wait, not the lifetime of a worker or script.
+_CANCEL_GRACE_SECONDS = 5
+
+
+async def _finish_stream(
+    tasks: list[asyncio.Future[None]],
+    evaluator: StreamingOrchestrator,
+    executor: EvalExecutor,
+) -> list[BaseException | None]:
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    await executor.run(evaluator.cleanup)
+    return results
+
+
+async def _finish_eval(
+    setup: Optional[asyncio.Task[int]],
+    worker: Optional[asyncio.Future[Any]],
+    completed: bool,
+    teardown: Callable[[], Awaitable[None]],
+) -> None:
+    """Drain submitted work before running the session's teardown script."""
+    if setup is not None:
+        try:
+            if await setup != 0:
+                return
+        except (Exception, asyncio.CancelledError):
+            # Setup never succeeded. Do not delete pre-existing resources.
+            return
+    if worker is not None:
+        # Eval propagates worker failures. If the caller left first, retrieve
+        # the result here so a late exception cannot replace cancellation.
+        await asyncio.gather(worker, return_exceptions=True)
+    if not completed and setup is None:
+        return
+    try:
+        await teardown()
+    except (Exception, asyncio.CancelledError) as error:
+        logging.warning("Eval teardown failed: %s", type(error).__name__)
+
+
+async def _wait_for_cleanup(
+    cleanup: asyncio.Task[None], rpc_cancelled: threading.Event, completed: bool
+) -> None:
+    """Wait normally, but bound the RPC's wait after caller cancellation."""
+    try:
+        if not rpc_cancelled.is_set():
+            await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        rpc_cancelled.set()
+        # Propagate cancellation unless another error is already in flight.
+        if completed:
+            raise
+    finally:
+        if not cleanup.done():
+            # Unlike wait_for, wait never cancels the task on timeout. A
+            # second cancellation must not replace the first one either.
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({cleanup}, timeout=_CANCEL_GRACE_SECONDS)
 
 
 class _InvalidEvalConfigError(ValueError):
@@ -779,12 +849,19 @@ _EVAL_CONFIG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 
 
-# Matches _MAX_GRPC_RECEIVE_MESSAGE_BYTES in eval_server.py without importing
-# eval_server (whose top-level logging setup mutates the absl handler).
-_MAX_YAML_RESOURCE_BYTES = 32 * 1024 * 1024
 _SESSION_PATH_CONFINEMENT_MESSAGE = (
     "Configured path must stay inside the session directory."
 )
+
+
+def _set_missing_session_context(
+    context: grpc.ServicerContext,
+    rpc_name: str,
+    error: SessionConfinementContextError,
+) -> None:
+    logging.error("%s missing confined session context: %s", rpc_name, error)
+    context.set_code(grpc.StatusCode.INTERNAL)
+    context.set_details(str(error))
 
 
 def _has_invalid_fs_chars(path: str) -> bool:
@@ -806,41 +883,40 @@ def _resolve_rpc_session_dir(session_id: object) -> str:
     return os.path.normpath(os.path.join(SESSION_RESOURCES_PATH, valid_id))
 
 
-def _is_session_scoped_path(path: str) -> bool:
-    """Returns True if `path` targets a session resource root or `google3/`."""
-    if not path:
-        return False
-    if _has_invalid_fs_chars(path):
-        return True
-    if path.startswith("google3/") or path.startswith(SESSION_ROOTS):
-        return True
-    norm_root = os.path.normpath(os.path.abspath(SESSION_RESOURCES_PATH))
-    roots = [norm_root]
-    for sroot in SESSION_ROOTS:
-        trimmed = os.path.normpath(sroot)
-        if trimmed not in roots:
-            roots.append(trimmed)
-    for root in roots:
-        if path == root or path.startswith(root + os.sep):
-            return True
-        stripped = root.lstrip("/")
-        if stripped and (
-            path == "//" + stripped or path.startswith("//" + stripped + "/")
+def _validate_setup_directory(
+    session_dir: str, raw_path, resolved_path,
+) -> Optional[str]:
+    if raw_path is None or raw_path == "":
+        return None
+    try:
+        if (
+            not isinstance(raw_path, str)
+            or ".." in pathlib.PurePath(raw_path).parts
         ):
-            return True
-    # Resolve relative paths against cwd too (matching util.config.load_yaml_config)
-    # so `../tmp_sessions/<victim>/...` cannot bypass session confinement.
-    abs_path = os.path.abspath(path)
-    real_path = os.path.realpath(path)
-    for root in roots:
-        for resolved_root in (root, os.path.realpath(root)):
-            for candidate in (abs_path, real_path):
-                try:
-                    if os.path.commonpath([resolved_root, candidate]) == resolved_root:
-                        return True
-                except ValueError:
-                    continue
-    return False
+            raise SessionPathConfinementError("Invalid setup_directory path.")
+        path = safe_session_path(session_dir, resolved_path, allow_directory=True)
+        try:
+            status = os.lstat(path)
+        except FileNotFoundError:
+            # The upload can create this directory after validation.
+            return path
+        if not stat.S_ISDIR(status.st_mode):
+            raise SessionPathConfinementError("setup_directory is not a directory.")
+        return path
+    except (SessionPathConfinementError, OSError) as e:
+        logging.warning("EvalConfig rejected setup_directory.")
+        raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE) from e
+
+
+def _parse_client_yaml(content: bytes | str):
+    """Parses client YAML without logging snippets from the input."""
+    try:
+        if isinstance(content, bytes):
+            content = content.decode("utf-8")
+        return yaml.safe_load(content)
+    except (UnicodeDecodeError, yaml.YAMLError, RecursionError) as e:
+        logging.warning("EvalConfig rejected invalid YAML.")
+        raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
 
 
 def _reject_static_dataform_overrides(config: object) -> None:
@@ -892,11 +968,7 @@ def _apply_eval_config(
 ) -> None:
     """Validates, rewrites, and writes EvalConfig resources off the event loop."""
     resource_map = {r.address: r.address for r in request.resources}
-    try:
-        experiment_config = yaml.safe_load(request.yaml_config.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError) as e:
-        logging.warning(f"EvalConfig rejected invalid run config YAML: {e}")
-        raise _InvalidEvalConfigError(str(e)) from e
+    experiment_config = _parse_client_yaml(request.yaml_config)
     if not isinstance(experiment_config, dict):
         logging.warning(
             "EvalConfig rejected non-mapping run config YAML: %s",
@@ -938,31 +1010,23 @@ def _apply_eval_config(
         logging.warning("EvalConfig rejected invalid session_id %r.", session_id)
         raise _InvalidEvalConfigError("Missing or invalid session_id") from e
 
-    # Inspect raw referenced paths before rewriting or normpath so `..`
-    # segments (e.g. `google3/../../<own_sid>/x`) and NUL bytes cannot hide.
-    raw_referenced_yaml = _referenced_yaml_paths(experiment_config)
-    raw_top_level_models = (
-        {
-            key: experiment_config[key]
-            for key in MODEL_CONFIG_KEYS
-            if key in experiment_config
-        }
-        if isinstance(experiment_config, dict)
-        else {}
-    )
-    for raw_path in raw_referenced_yaml:
-        if _has_invalid_fs_chars(raw_path):
-            logging.warning(
-                "EvalConfig rejected config path with invalid characters."
-            )
-            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
-        if raw_path.startswith("google3/") and ".." in pathlib.PurePath(raw_path).parts:
-            logging.warning(
-                "EvalConfig rejected config path with traversal: %r", raw_path
-            )
-            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+    try:
+        raw_referenced_yaml = _referenced_yaml_paths(experiment_config)
+    except ValueError as e:
+        logging.warning("EvalConfig rejected the shape of a YAML path field.")
+        raise _InvalidEvalConfigError(str(e)) from e
+    if any(
+        _has_invalid_fs_chars(path) or ".." in pathlib.PurePath(path).parts
+        for path in raw_referenced_yaml
+    ):
+        logging.warning("EvalConfig rejected an invalid YAML config path.")
+        raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
 
+    raw_setup_path = experiment_config.get("setup_directory")
     update_google3_relative_paths(experiment_config, session_id, resource_map)
+    setup_path = _validate_setup_directory(
+        session_dir, raw_setup_path, experiment_config.get("setup_directory")
+    )
     try:
         _validate_script_paths(experiment_config, session_dir)
     except ValueError as e:
@@ -974,164 +1038,115 @@ def _apply_eval_config(
         logging.warning(f"EvalConfig rejected dataset path: {e}")
         raise _InvalidEvalConfigError(str(e)) from e
 
-    # Confine top-level model configs for containerized runs before
-    # set_session_configs or write_resource_files touch disk.
-    is_containerized = isinstance(
-        experiment_config, dict
-    ) and containerization_requested(experiment_config)
-    container_model_canonical_paths: set[str] = set()
-    if is_containerized:
-        for key, raw_val in raw_top_level_models.items():
-            if not isinstance(raw_val, str) or (
-                key == "simulated_user_model_config" and not raw_val
-            ):
-                continue
-            post_val = experiment_config.get(key)
-            if (
-                _has_invalid_fs_chars(raw_val)
-                or ".." in pathlib.PurePath(raw_val).parts
-            ):
-                logging.warning(
-                    "EvalConfig rejected containerized %s path: %r",
-                    key,
-                    raw_val,
-                )
-                raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
-            try:
-                canonical_model = safe_session_path(session_dir, post_val)
-            except SessionPathConfinementError as e:
-                logging.warning(
-                    "EvalConfig rejected containerized %s path %r: %s",
-                    key,
-                    post_val,
-                    e,
-                )
-                raise _InvalidEvalConfigError(
-                    _SESSION_PATH_CONFINEMENT_MESSAGE
-                ) from e
-            container_model_canonical_paths.add(canonical_model)
-
     post_referenced_yaml = _referenced_yaml_paths(experiment_config)
-    for ref_path in post_referenced_yaml:
-        if _has_invalid_fs_chars(ref_path):
-            logging.warning(
-                "EvalConfig rejected config path with invalid characters."
-            )
+    try:
+        canonical_by_path = {
+            path: safe_session_path(session_dir, path)
+            for path in post_referenced_yaml
+        }
+    except SessionPathConfinementError as e:
+        logging.warning("EvalConfig rejected a YAML config path.")
+        raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE) from e
+
+    container_model_paths = set()
+    if containerization_requested(experiment_config):
+        if experiment_config.get("model_config") == "":
+            logging.warning("EvalConfig rejected an empty model config path.")
             raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
-    # Used only to match uploaded non-.yaml resource names, never for
-    # confinement checks or joining bare relative paths to `session_dir`.
-    # Do not call realpath on unvalidated paths here (avoids symlink oracles).
-    norm_post_referenced_yaml = {
-        os.path.normpath(path) for path in post_referenced_yaml
-    }
-    validated_yaml_paths: set[str] = set()
+        container_model_paths = {
+            canonical_by_path[path]
+            for key in MODEL_CONFIG_KEYS
+            if (path := experiment_config.get(key)) in canonical_by_path
+        }
+
+    def max_yaml_bytes(path):
+        if path in container_model_paths:
+            return MAX_SHIPPED_RESOURCE_BYTES
+        return _MAX_YAML_RESOURCE_BYTES
+
+    referenced_paths = set(canonical_by_path.values())
+    yaml_by_resource = {}
     for resource in request.resources:
         if _has_invalid_fs_chars(resource.address):
-            logging.warning(
-                "EvalConfig rejected resource address with invalid characters."
-            )
+            logging.warning("EvalConfig rejected an invalid resource address.")
             raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
         try:
             safe_resource = safe_resource_path(session_id, resource.address)
         except ValueError as e:
             logging.warning("EvalConfig rejected resources: %s", e)
             raise _InvalidEvalConfigError(str(e)) from e
-        resource_path = os.path.normpath(
-            os.path.join(session_dir, resource.address)
-        )
-        if (
+        if setup_path is not None and pathlib.PurePath(setup_path).is_relative_to(safe_resource):
+            logging.warning("EvalConfig rejected a resource that conflicts with setup_directory.")
+            raise _InvalidEvalConfigError(_SESSION_PATH_CONFINEMENT_MESSAGE)
+        if not (
             resource.address.lower().endswith((".yaml", ".yml"))
             or resource.address in raw_referenced_yaml
-            or resource_path in norm_post_referenced_yaml
-            or safe_resource in norm_post_referenced_yaml
+            or safe_resource in referenced_paths
         ):
-            if (
-                is_containerized
-                and safe_resource in container_model_canonical_paths
-                and len(resource.content) > MAX_SHIPPED_RESOURCE_BYTES
-            ):
-                logging.warning(
-                    "EvalConfig rejected oversized YAML resource %r "
-                    "(%d bytes).",
-                    resource.address,
-                    len(resource.content),
-                )
-                raise _InvalidEvalConfigError(
-                    f"YAML resource exceeds {MAX_SHIPPED_RESOURCE_BYTES} bytes."
-                )
-            try:
-                yaml_config = yaml.safe_load(resource.content.decode("utf-8"))
-            except (UnicodeDecodeError, yaml.YAMLError) as e:
-                logging.warning(
-                    f"EvalConfig rejected invalid YAML resource "
-                    f"{resource.address!r}: {e}")
-                raise _InvalidEvalConfigError(str(e)) from e
-            validated_yaml_paths.add(safe_resource)
-            update_google3_relative_paths(
-                yaml_config, session_id, resource_map)
-            resource.content = yaml.dump(yaml_config).encode("utf-8")
-    for ref_path in post_referenced_yaml:
-        if not _is_session_scoped_path(ref_path):
             continue
-        try:
-            canonical = safe_session_path(session_dir, ref_path)
-        except SessionPathConfinementError as e:
-            logging.warning(
-                "EvalConfig rejected confined YAML resource %r: %s",
-                ref_path,
-                e,
-            )
-            raise _InvalidEvalConfigError(
-                _SESSION_PATH_CONFINEMENT_MESSAGE
-            ) from e
-        if canonical in validated_yaml_paths:
-            continue
-        max_bytes = (
-            MAX_SHIPPED_RESOURCE_BYTES
-            if (is_containerized and canonical in container_model_canonical_paths)
-            else _MAX_YAML_RESOURCE_BYTES
-        )
-        try:
-            content = read_confined_text(
-                session_dir, ref_path, max_bytes=max_bytes
-            )
-            yaml.safe_load(content)
-        except FileNotFoundError:
-            continue
-        except (SessionPathConfinementError, IsADirectoryError) as e:
-            logging.warning(
-                "EvalConfig rejected confined YAML resource %r: %s",
-                ref_path,
-                e,
-            )
-            raise _InvalidEvalConfigError(
-                _SESSION_PATH_CONFINEMENT_MESSAGE
-            ) from e
-        except ConfinedFileTooLargeError as e:
-            logging.warning(
-                "EvalConfig rejected oversized YAML resource %r: %s",
-                ref_path,
-                e,
-            )
+        max_bytes = max_yaml_bytes(safe_resource)
+        if len(resource.content) > max_bytes:
+            logging.warning("EvalConfig rejected an oversized YAML resource.")
             raise _InvalidEvalConfigError(
                 f"YAML resource exceeds {max_bytes} bytes."
-            ) from e
-        except (UnicodeDecodeError, yaml.YAMLError) as e:
-            logging.warning(
-                f"EvalConfig rejected invalid YAML resource "
-                f"{ref_path!r}: {e}")
-            raise _InvalidEvalConfigError(str(e)) from e
-    session = SESSIONMANAGER.get_session(session_id)
+            )
+        yaml_config = _parse_client_yaml(resource.content)
+        update_google3_relative_paths(yaml_config, session_id, resource_map)
+        content = yaml.safe_dump(yaml_config).encode("utf-8")
+        if len(content) > max_bytes:
+            logging.warning("EvalConfig rejected an oversized YAML resource.")
+            raise _InvalidEvalConfigError(
+                f"YAML resource exceeds {max_bytes} bytes."
+            )
+        yaml_by_resource[safe_resource] = yaml_config
+        resource.content = content
+
+    # Prepare the new config from the same YAML that passed validation.
+    # Do not write uploads or replace the live config if preparation fails.
+    yaml_configs = {}
+    for path, canonical in canonical_by_path.items():
+        if canonical not in yaml_by_resource:
+            max_bytes = max_yaml_bytes(canonical)
+            try:
+                content = read_confined_text(
+                    session_dir, path, max_bytes=max_bytes
+                )
+            except ConfinedFileTooLargeError as e:
+                logging.warning("EvalConfig rejected an oversized YAML file.")
+                raise _InvalidEvalConfigError(
+                    f"YAML resource exceeds {max_bytes} bytes."
+                ) from e
+            except FileNotFoundError as e:
+                message = "Referenced YAML file was not found in the session directory."
+                logging.warning("EvalConfig: %s", message)
+                raise _InvalidEvalConfigError(message) from e
+            except (SessionPathConfinementError, OSError) as e:
+                logging.warning("EvalConfig could not read a YAML config file.")
+                raise _InvalidEvalConfigError(
+                    _SESSION_PATH_CONFINEMENT_MESSAGE
+                ) from e
+            except UnicodeDecodeError as e:
+                logging.warning("EvalConfig rejected invalid UTF-8 in YAML.")
+                raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
+            yaml_by_resource[canonical] = _parse_client_yaml(content)
+        yaml_configs[path] = yaml_by_resource[canonical]
+
+    prepared_session = {}
+    try:
+        set_session_configs(
+            prepared_session, experiment_config, yaml_configs=yaml_configs
+        )
+    except (AttributeError, TypeError, ValueError) as e:
+        logging.warning("EvalConfig rejected the YAML config contents.")
+        raise _InvalidEvalConfigError("Invalid configuration YAML.") from e
     try:
         SESSIONMANAGER.write_resource_files(session_id, request.resources)
     except ValueError as e:
-        logging.warning(f"EvalConfig rejected resources: {e}")
+        logging.warning("EvalConfig rejected resources: %s", e)
         raise _InvalidEvalConfigError(str(e)) from e
-    try:
-        set_session_configs(session, experiment_config, expand_env=False)
-    except (UnicodeDecodeError, yaml.YAMLError) as e:
-        logging.warning(f"EvalConfig rejected invalid config YAML: {e}")
-        raise _InvalidEvalConfigError(str(e)) from e
+    session = SESSIONMANAGER.get_session(session_id)
+    session.pop("model_config", None)
+    session.update(prepared_session)
 
 
 class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
@@ -1144,6 +1159,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
     ) -> None:
         super().__init__()
         self.caller_policy = caller_policy
+        self._pending_cleanups: set[asyncio.Task[None]] = set()
         logging.info("EvalBench v1.0.0")
         # Validate server script timeout setting at startup so bad values fail fast.
         server_script_timeout_seconds()
@@ -1354,10 +1370,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details("Missing or invalid session_id")
             return eval_response_pb2.EvalResponse()
-        config = None
-        set_up_ran = False
-        executor = None
-        script_timeout = DEFAULT_SCRIPT_TIMEOUT_SECONDS
+        cleanup = None
         try:
             session = SESSIONMANAGER.acquire_execution_lock(session_id)
         except SessionActiveError:
@@ -1455,140 +1468,124 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else get_eval_executor()
             )
 
-            set_up_script = resolved_scripts.get("set_up_script")
-            if set_up_script:
-                if os.path.isfile(set_up_script):
+            setup = worker = None
+            completed = False
+            try:
+                set_up_script = resolved_scripts.get("set_up_script")
+                if set_up_script:
+                    if os.path.isfile(set_up_script):
+                        logging.info(
+                            f"Eval: Executing set_up_script '{set_up_script}'")
+                        setup = asyncio.create_task(_run_script_off_loop(
+                            set_up_script, session_dir, "setup", script_timeout,
+                            executor=executor, cancelled=rpc_cancelled, session=session))
+                        return_code = await asyncio.shield(setup)
+                        if return_code != 0:
+                            raise SetUpScriptError(
+                                set_up_script, return_code, script_timeout)
+                    else:
+                        logging.error(
+                            f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
+
+                # RPCs must not start a CLI progress process. A spawned server
+                # would start its own session reaper without the parent's locks.
+                if streaming_eval:
+                    evaluator = get_streaming_orchestrator(
+                        config, db_configs, setup_config, report_progress=False
+                    )
                     logging.info(
-                        f"Eval: Executing set_up_script '{set_up_script}'")
-                    set_up_ran = True
-                    return_code = await _run_script_off_loop(
-                        set_up_script, session_dir, "setup", script_timeout,
-                        executor=executor)
-                    if return_code != 0:
-                        raise SetUpScriptError(
-                            set_up_script, return_code, script_timeout)
-                else:
-                    logging.error(
-                        f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
-
-            if streaming_eval:
-                evaluator = get_streaming_orchestrator(
-                    config, db_configs, setup_config, report_progress=True
-                )
-                logging.info(
-                    "Streaming eval mode: evaluating items as they arrive..."
-                )
-                tasks = []
-                try:
-                    async for request in request_iterator:
-                        eval_input = evalinput.EvalInputRequest.init_from_proto(
-                            request
-                        )
-                        ctx = contextvars.copy_context()
-
-                        task = executor.run(
-                            ctx.run, evaluator.evaluate_item, eval_input
-                        )
-                        tasks.append(task)
-                except asyncio.CancelledError:
-                    # The caller left while we were still reading requests.
-                    rpc_cancelled.set()
-                    raise
-                finally:
-                    # Cancelling an executor future does not stop its thread.
-                    # Signal the workers, then wait before closing their DBs.
-                    workers = asyncio.gather(*tasks, return_exceptions=True)
+                        "Streaming eval mode: evaluating items as they arrive..."
+                    )
+                    tasks = []
                     try:
-                        results = await asyncio.shield(workers)
-                    except asyncio.CancelledError:
-                        rpc_cancelled.set()
-                        await workers
-                        raise
+                        async for request in request_iterator:
+                            eval_input = evalinput.EvalInputRequest.init_from_proto(
+                                request
+                            )
+                            ctx = contextvars.copy_context()
+
+                            task = executor.run(
+                                ctx.run, _run_if_active, rpc_cancelled, session,
+                                evaluator.evaluate_item, eval_input
+                            )
+                            tasks.append(task)
                     finally:
-                        await executor.run(evaluator.cleanup)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-            else:
-                dataset = await get_dataset_from_request(request_iterator)
-                evaluator = get_orchestrator(
-                    config, db_configs, setup_config, report_progress=True
-                )
-                logging.info(
-                    "Batch eval mode: evaluating all items together...")
+                        # Even a failed request stream must drain the submitted items
+                        # before evaluator cleanup closes their databases.
+                        worker = asyncio.create_task(
+                            _finish_stream(tasks, evaluator, executor))
+                    results = await asyncio.shield(worker)
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+                else:
+                    dataset = await get_dataset_from_request(request_iterator)
+                    evaluator = get_orchestrator(
+                        config, db_configs, setup_config, report_progress=False
+                    )
+                    logging.info(
+                        "Batch eval mode: evaluating all items together...")
+                    ctx = contextvars.copy_context()
+                    worker = executor.run(
+                        ctx.run, _run_if_active, rpc_cancelled, session,
+                        evaluator.evaluate, dataset)
+                    await asyncio.shield(worker)
+
+                job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = evaluator.process()
+
+                # Offload blocking results processing and reporter setup to a thread pool
+                logging.info("Offloading results processing to thread pool...")
                 ctx = contextvars.copy_context()
-                await executor.run(ctx.run, evaluator.evaluate, dataset)
+                worker = executor.run(
+                    ctx.run,
+                    _process_results,
+                    None,
+                    job_id,
+                    run_time,
+                    results_tf,
+                    scores_tf,
+                    multi_trial_scores_tf,
+                    with_containerization_override(config, evaluator),
+                    with_agent_version(model_config, evaluator),
+                    db_configs,
+                    getattr(evaluator, "expected_trials", None),
+                    _should_fail_on_reporting_errors(
+                        config,
+                        has_summary=bool(config.get("summary_in_response")),
+                    ),
+                    lambda: not rpc_cancelled.is_set() and not session.get("tombstone", False),
+                )
 
-            job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = evaluator.process()
+                summary = await asyncio.shield(worker)
 
-            # Offload blocking results processing and reporter setup to a thread pool
-            logging.info("Offloading results processing to thread pool...")
-            ctx = contextvars.copy_context()
-            summary = await executor.run(
-                ctx.run,
-                _process_results,
-                None,
-                job_id,
-                run_time,
-                results_tf,
-                scores_tf,
-                multi_trial_scores_tf,
-                with_containerization_override(config, evaluator),
-                with_agent_version(model_config, evaluator),
-                db_configs,
-                getattr(evaluator, "expected_trials", None),
-                _should_fail_on_reporting_errors(
-                    config,
-                    has_summary=bool(config.get("summary_in_response")),
-                ),
-            )
+                logging.info(
+                    f"Finished Job ID {job_id} Thread count:{threading.active_count()}"
+                )
 
-            logging.info(
-                f"Finished Job ID {job_id} Thread count:{threading.active_count()}"
-            )
+                if config.get("summary_in_response"):
+                    response = json.dumps({"job_id": job_id, "summary": summary})
+                else:
+                    response = f"{job_id}"
 
-            if config.get("summary_in_response"):
-                response = json.dumps({"job_id": job_id, "summary": summary})
-            else:
-                response = f"{job_id}"
+                completed = True
+            except asyncio.CancelledError:
+                # Signal case containers before waiting for the evaluation thread.
+                rpc_cancelled.set()
+                raise
+            finally:
+                teardown = functools.partial(
+                    _run_tear_down_script_off_loop, config, session_dir,
+                    script_timeout, executor=executor, session=session)
+                cleanup = asyncio.create_task(
+                    _finish_eval(setup, worker, completed, teardown))
+                await _wait_for_cleanup(cleanup, rpc_cancelled, completed)
 
-            await _run_tear_down_script_off_loop(
-                config, session_dir, script_timeout, executor=executor)
-
-            # A containerized case that produced no result has a row in the
-            # results but no scores, so the summary does not show it. The
-            # results of the other cases are stored, and the run still counts
-            # as failed, as it does on the command line.
-            #
-            # An orchestrator can ask for the same for its own runs with
-            # `fails_rpc_when_incomplete`: MCP readability stores the endpoints
-            # that it could check and fails the run for those it could not.
-            # The comparison is by identity, so that a mock orchestrator in a
-            # test does not read as one that asked.
-            incomplete_reason = getattr(evaluator, "incomplete_reason", None)
-            fails_when_incomplete = containerized or getattr(
-                evaluator, "fails_rpc_when_incomplete", False) is True
-            if fails_when_incomplete and incomplete_reason:
-                logging.error(
-                    f"Eval: job {job_id} is incomplete. {incomplete_reason}")
-                context.set_code(grpc.StatusCode.INTERNAL)
-                context.set_details(
-                    f"Job {job_id} is incomplete. {incomplete_reason}")
+            if _fail_if_incomplete(context, evaluator, job_id, containerized=containerized):
                 return eval_response_pb2.EvalResponse(session_id=session_id)
 
             return eval_response_pb2.EvalResponse(response=response, session_id=session_id)
 
         except asyncio.CancelledError:
-            # grpc.aio cancels this coroutine when the caller cancels the RPC,
-            # its deadline passes, its connection goes away, or the server
-            # shuts down. The evaluation thread cannot be interrupted, but
-            # its case containers can: stop them, so that they do not spend
-            # tokens on results nobody will collect.
-            #
-            # A done callback is not enough for this. With grpcio 1.80,
-            # `context.cancelled()` is False in it when the caller cancels,
-            # its deadline passes or its connection goes away.
-            rpc_cancelled.set()
             logging.warning(
                 f"Eval RPC for session {rpc_id_var.get()} was cancelled "
                 f"before it finished.")
@@ -1612,18 +1609,12 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except secretauth.SecretNotPermittedError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning(f"Eval rejected a secret request: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except gcp_data_engineering_agent.LocalModelEnvNotPermittedError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning(f"Eval rejected DEA local model_env: {e}")
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
@@ -1634,53 +1625,33 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             gcp_data_engineering_agent.InvalidDeaConfigError,
             gcp_data_engineering_agent.InvalidDeaConfigTypeError,
         ) as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning(f"Eval rejected invalid generator config: {e}")
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except mcp_tools.McpToolsNotPermittedError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning("Eval rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except mcp_tools.McpToolsInvalidConfigError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning("Eval rejected invalid MCP tools config: %s", e)
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except (SessionPathConfinementError, ConfinedFileTooLargeError) as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             logging.warning("Eval rejected confined path or resource: %s", e)
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
         except SessionConfinementContextError as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
-            logging.error("Eval missing confined session context: %s", e)
-            context.set_code(grpc.StatusCode.INTERNAL)
-            context.set_details(str(e))
+            _set_missing_session_context(context, "Eval", e)
             return eval_response_pb2.EvalResponse(session_id=session_id)
         except SlotWaitTimedOut as e:
-            if set_up_ran:
-                await _run_tear_down_script_off_loop(
-                    config, session_dir, script_timeout, executor=executor)
             details = str(e) or "Timed out waiting for a worker-pool slot."
             logging.warning(
                 "Eval RPC for session %s timed out waiting for capacity: %s",
@@ -1730,7 +1701,25 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             try:
                 confined_session_dir_var.reset(token)
             finally:
-                SESSIONMANAGER.release_execution_lock(session_id)
+                if cleanup is not None and not cleanup.done():
+                    self._defer_unlock(cleanup, session_id, session)
+                else:
+                    SESSIONMANAGER.release_execution_lock(session_id, expected=session)
+
+    def _defer_unlock(
+        self, cleanup: asyncio.Task[None], session_id: str, session: dict
+    ) -> None:
+        """Keep the session busy until the last worker and teardown finish."""
+        self._pending_cleanups.add(cleanup)
+
+        def done(task: asyncio.Task[None]) -> None:
+            self._pending_cleanups.discard(task)
+            SESSIONMANAGER.release_execution_lock(session_id, expected=session)
+            if not task.cancelled() and task.exception() is not None:
+                logging.warning("Deferred Eval cleanup failed for session %s", session_id)
+
+        cleanup.add_done_callback(done)
+        logging.info("Deferred Eval cleanup for session %s", session_id)
 
     async def Interact(
         self,
@@ -1860,8 +1849,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         token = confined_session_dir_var.set(session_dir)
         try:
             orchestrator = get_orchestrator(
-                config, db_configs, setup_config, report_progress=True)
+                config, db_configs, setup_config, report_progress=False)
             ctx = contextvars.copy_context()
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning("Interact rejected a custom class: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         except mcp_tools.McpToolsNotPermittedError as e:
             logging.warning("Interact rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -1881,6 +1875,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
             return
+        except SessionConfinementContextError as e:
+            _set_missing_session_context(context, "Interact", e)
+            return
         except secretauth.SecretNotPermittedError as e:
             logging.warning("Interact rejected a secret request: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -1891,6 +1888,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         executor = get_eval_executor()
 
         queue_entry = (in_queue, out_queue)
+        read_task = None
         try:
             PROXY_QUEUES[session_id] = queue_entry
 
@@ -1930,15 +1928,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         "Evaluator task finished for session %s.", session_id)
                     try:
                         eval_task.result()  # Propagate exceptions
+                    except class_loader.CustomClassNotPermittedError as e:
+                        logging.warning("Interact rejected a custom class: %s", e)
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
                     except mcp_tools.McpToolsNotPermittedError as e:
                         logging.warning(
                             "Interact rejected MCP tools source: %s", e
                         )
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
@@ -1946,11 +1944,6 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         logging.warning(
                             "Interact rejected invalid MCP tools config: %s", e
                         )
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
                         return
@@ -1962,25 +1955,25 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                             "Interact rejected confined path or resource: %s",
                             e,
                         )
-                        read_task.cancel()
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
+                        return
+                    except SessionConfinementContextError as e:
+                        _set_missing_session_context(context, "Interact", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(
                             "Interact rejected a secret request: %s", e
                         )
-                        read_task.cancel()
-                        try:
-                            await read_task
-                        except asyncio.CancelledError:
-                            logging.debug("Read task cancelled as expected.")
                         context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                         context.set_details(str(e))
                         return
                     except Exception as e:
                         logging.error(
                             "Orchestrator/Evaluator task failed: %s", e, exc_info=True)
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details("Interactive evaluation failed.")
+                        return
                     break
 
                 if SESSIONMANAGER.get_session(session_id) is None:
@@ -2011,8 +2004,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             except asyncio.CancelledError:
                 logging.debug("Read task cancelled as expected.")
 
+            read_task = None
+
             # Process final scoring and reporting
-            job_id, run_time, results_tf, scores_tf = orchestrator.process()
+            job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = orchestrator.process()
 
             logging.info(
                 "Offloading interactive results processing to thread pool...")
@@ -2026,13 +2021,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     run_time,
                     results_tf,
                     scores_tf,
-                    None,  # Added None for multi_trial_scores_tf
+                    multi_trial_scores_tf,
                     config,
                     with_agent_version(model_config, orchestrator),
                     db_configs,
                     None,
                     _should_fail_on_reporting_errors(config, has_summary=True),
                 )
+            except EmptyEvalResultError as e:
+                logging.warning("Interact produced no results: %s", e)
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details(str(e))
+                return
             except ReportingConfigError as e:
                 logging.warning(
                     "Interact rejected invalid reporting config: %s", e
@@ -2062,10 +2062,15 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             yield final_request
 
         finally:
-            # Clean up the global registry to prevent memory leaks.
-            if PROXY_QUEUES.get(session_id) is queue_entry:
-                PROXY_QUEUES.pop(session_id, None)
-                logging.info(f"Cleaned up proxy queues for session {session_id}")
+            try:
+                if read_task is not None:
+                    read_task.cancel()
+                    # A reader failure must not replace the stream's RPC status.
+                    await asyncio.gather(read_task, return_exceptions=True)
+            finally:
+                if PROXY_QUEUES.get(session_id) is queue_entry:
+                    PROXY_QUEUES.pop(session_id, None)
+                    logging.info(f"Cleaned up proxy queues for session {session_id}")
 
     async def AgentInteract(
         self,
@@ -2202,9 +2207,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         token = confined_session_dir_var.set(session_dir)
         try:
             orchestrator = get_orchestrator(
-                config, db_configs, setup_config, report_progress=True
+                config, db_configs, setup_config, report_progress=False
             )
             ctx = contextvars.copy_context()
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning("AgentInteract rejected a custom class: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         except mcp_tools.McpToolsNotPermittedError as e:
             logging.warning("AgentInteract rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -2223,6 +2233,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             )
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
+            return
+        except SessionConfinementContextError as e:
+            _set_missing_session_context(context, "AgentInteract", e)
             return
         except secretauth.SecretNotPermittedError as e:
             logging.warning("AgentInteract rejected a secret request: %s", e)
@@ -2309,6 +2322,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except class_loader.CustomClassNotPermittedError as e:
+                        logging.warning("AgentInteract rejected a custom class: %s", e)
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
+                    except EmptyEvalResultError as e:
+                        logging.warning("AgentInteract produced no results: %s", e)
+                        context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                        context.set_details(str(e))
+                        return
                     except mcp_tools.McpToolsNotPermittedError as e:
                         logging.warning(
                             "AgentInteract rejected MCP tools source: %s", e
@@ -2335,6 +2358,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         )
                         context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                         context.set_details(str(e))
+                        return
+                    except SessionConfinementContextError as e:
+                        _set_missing_session_context(context, "AgentInteract", e)
                         return
                     except secretauth.SecretNotPermittedError as e:
                         logging.warning(
@@ -2412,6 +2438,10 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 # Expected when cleaning up inbound reader task upon eval
                 pass
 
+            # Some clients stop reading as soon as they receive a summary.
+            if _fail_if_incomplete(context, orchestrator, job_id):
+                return
+
             if job_id and summary:
                 logging.info(
                     "Finished Agent Evaluation Job ID %s. Summary: %s",
@@ -2442,6 +2472,22 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     "Cleaned up agent proxy queues for session %s",
                     session_id,
                 )
+
+
+def _fail_if_incomplete(context, orchestrator, job_id, *, containerized=False) -> bool:
+    """Sets the terminal RPC error after the job reports its partial results."""
+    # Containerized runs already fail for missing case results. Other
+    # orchestrators must explicitly opt in, not just have a truthy attribute.
+    reason = getattr(orchestrator, "incomplete_reason", None)
+    opted_in = getattr(orchestrator, "fails_rpc_when_incomplete", False) is True
+    if not (reason and (containerized or opted_in)):
+        return False
+
+    details = f"Job {job_id} is incomplete. {reason}"
+    logging.error(details)
+    context.set_code(grpc.StatusCode.INTERNAL)
+    context.set_details(details)
+    return True
 
 
 def _summary_count(value) -> float | int:
@@ -2565,8 +2611,15 @@ def _process_results(
     db_configs,
     expected_trials=None,
     fail_on_reporting_errors=True,
+    can_start: Optional[Callable[[], bool]] = None,
 ):
     try:
+        # Check after the executor queue, inside the try so cancellation
+        # still removes the temporary files from evaluator.process().
+        if can_start is not None and not can_start():
+            raise asyncio.CancelledError()
+        if results_tf is None or scores_tf is None:
+            raise EmptyEvalResultError("The evaluation produced no results or scores.")
         config_df = config_to_df(
             job_id,
             run_time,

@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import nullcontext
 import contextvars
 import datetime
 import json
@@ -6,7 +7,7 @@ import logging
 import tempfile
 import threading
 import uuid
-from multiprocessing import Manager
+from multiprocessing import get_context
 
 import databases
 import generators.models as models
@@ -27,6 +28,7 @@ from evaluator.progress_reporter import (
 )
 from evaluator.orchestrator import Orchestrator
 from util.class_loader import CustomClassNotPermittedError
+from util.safepath import CONFINEMENT_ERRORS
 from util.secretauth import SecretNotPermittedError
 
 
@@ -64,7 +66,8 @@ class InteractOrchestrator(Orchestrator):
         tmp_buffer = None
         colab_progress_report = None
 
-        with Manager() as manager:
+        # Forking a live gRPC server can crash the manager before setup.
+        with get_context("spawn").Manager() if self.report_progress else nullcontext() as manager:
             sub_datasets, total_dataset_len, total_db_len = breakdown_datasets(
                 dataset)
             logging.info(
@@ -118,20 +121,15 @@ class InteractOrchestrator(Orchestrator):
                         self.total_eval_outputs.extend(eval_outputs)
                         self.total_scoring_results.extend(scoring_results)
 
-                if self.report_progress:
-                    cleanup_progress_reporting(
-                        progress_reporting, tmp_buffer, colab_progress_report
-                    )
-                    if progress_reporting_finished:
-                        progress_reporting_finished.set()
-                    if progress_reporting_thread:
-                        progress_reporting_thread.join()
-            except Exception as e:
+            finally:
+                if progress_reporting_finished:
+                    progress_reporting_finished.set()
+                if progress_reporting_thread:
+                    progress_reporting_thread.join()
                 if progress_reporting:
                     cleanup_progress_reporting(
                         progress_reporting, tmp_buffer, colab_progress_report
                     )
-                raise e
 
     def evaluate_sub_dataset(
         self,
@@ -182,7 +180,11 @@ class InteractOrchestrator(Orchestrator):
                         min(self.sqlexec_runners, sub_dataset_len),
                     )
                     record_successful_setup(progress_reporting)
-                except (CustomClassNotPermittedError, SecretNotPermittedError):
+                except (
+                    CustomClassNotPermittedError,
+                    SecretNotPermittedError,
+                    *CONFINEMENT_ERRORS,
+                ):
                     raise
                 except Exception as e:
                     logging.error(
@@ -213,8 +215,10 @@ class InteractOrchestrator(Orchestrator):
                     total_scoring_results.extend(scoring_results)
                     break
                 except (
+                    CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
+                    *CONFINEMENT_ERRORS,
                     SecretNotPermittedError,
                 ):
                     raise

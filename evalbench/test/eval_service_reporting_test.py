@@ -1,3 +1,4 @@
+import csv
 import datetime
 import json
 import os
@@ -24,10 +25,11 @@ from eval_service import (
 from evalproto import (
     eval_config_pb2,
     eval_connect_pb2,
+    eval_request_pb2,
     eval_service_pb2_grpc,
 )
 from reporting.report import STORETYPE
-from util import get_SessionManager
+from util import class_loader, get_SessionManager
 
 
 def _write_json_tempfile(payload) -> str:
@@ -67,9 +69,9 @@ async def _empty_stream():
 class _FakeOrchestrator:
     """Minimal orchestrator stub returning real temp JSON files for RPC tests."""
 
-    def __init__(self, job_id: str, *, include_multi_trial: bool = True):
+    def __init__(self, job_id: str, *, multi_trial_scores_tf=None):
         self._job_id = job_id
-        self._include_multi_trial = include_multi_trial
+        self._multi_trial_scores_tf = multi_trial_scores_tf
 
     def evaluate(self, dataset):
         return None
@@ -77,9 +79,7 @@ class _FakeOrchestrator:
     def process(self):
         results_tf, scores_tf = _basic_tempfiles()
         run_time = datetime.datetime(2026, 11, 18, 3, 20, 0)
-        if self._include_multi_trial:
-            return self._job_id, run_time, results_tf, scores_tf, None
-        return self._job_id, run_time, results_tf, scores_tf
+        return self._job_id, run_time, results_tf, scores_tf, self._multi_trial_scores_tf
 
 
 class BigQueryReporter(MagicMock):
@@ -582,16 +582,17 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self._model_paths = {}
+        session_root = os.path.join(self.tmp, "sessions")
+        for module in ("util.sessionmgr", "util.config", "eval_service"):
+            self.enterContext(patch(f"{module}.SESSION_RESOURCES_PATH", session_root))
+        self._models = {}
         for name, generator in (
             ("eval", "agy_cli"),
+            ("noop", "noop_agent"),
             ("interact", "grpc_proxy"),
             ("agent", "agent_grpc_proxy"),
         ):
-            path = os.path.join(self.tmp, f"{name}_model.yaml")
-            with open(path, "w", encoding="utf-8") as handle:
-                yaml.safe_dump({"generator": generator}, handle)
-            self._model_paths[name] = path
+            self._models[f"{name}_model.yaml"] = f"generator: {generator}\n".encode()
 
         self.server = grpc.aio.server(
             interceptors=[SessionManagerInterceptor("SessionManagerInterceptor")]
@@ -622,7 +623,11 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn_resp.response, "ack")
         cfg_resp = await self.stub.EvalConfig(
             eval_config_pb2.EvalConfigRequest(
-                yaml_config=yaml.safe_dump(config).encode("utf-8")
+                yaml_config=yaml.safe_dump(config).encode("utf-8"),
+                resources=[eval_config_pb2.Google3Resources(
+                    address=config["model_config"],
+                    content=self._models[config["model_config"]],
+                )],
             ),
             metadata=metadata,
         )
@@ -642,6 +647,45 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
 
         return bq_reporter, csv_reporter, _fake_get_reporters
 
+    async def test_agent_reset_failure_reports_finished_trials_then_fails_eval(self):
+        request = eval_request_pb2.EvalInputRequest(
+            id=1, payload=json.dumps({"id": "a", "starting_prompt": "hello"}))
+        for orchestrator, summary in (("agent", True), ("geminicli", False)):
+            with self.subTest(orchestrator=orchestrator, summary=summary):
+                metadata = self._new_metadata()
+                output = pathlib.Path(self.tmp, orchestrator)
+                await self._configure(metadata, {
+                    "orchestrator": orchestrator,
+                    "num_trials": 5,
+                    "model_config": "noop_model.yaml",
+                    "simulated_user_model_config": "noop_model.yaml",
+                    "scorers": {"turn_count": {}},
+                    "reporting": {"csv": {"output_directory": str(output)}},
+                    "summary_in_response": summary,
+                })
+                with (
+                    patch("evaluator.agentevaluator.TrialSnapshot.restore",
+                          side_effect=[None, OSError("disk full: /private/path")]),
+                    self.assertRaises(grpc.aio.AioRpcError) as raised,
+                ):
+                    await self.stub.Eval(iter([request]), metadata=metadata)
+
+                job, = output.iterdir()
+                self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+                self.assertEqual(
+                    raised.exception.details(),
+                    f"Job {job.name} is incomplete. The workspace reset failed "
+                    "before trial 3 of 5. The remaining trials did not run.")
+                for name, key in (("evals.csv", "eval_id"), ("scores.csv", "id")):
+                    with (job / name).open(encoding="utf-8") as f:
+                        self.assertEqual([row[key] for row in csv.DictReader(f)],
+                                         ["a_trial_0", "a_trial_1"])
+                with (job / "run_stats.csv").open(encoding="utf-8") as f:
+                    stats, = csv.DictReader(f)
+                self.assertEqual(stats["scored_trials"], "2")
+                self.assertEqual(stats["unscored_trials"], "3")
+                self.assertEqual(stats["status"], "ERROR")
+
     async def test_eval_rpc_default_reporting_failure_returns_internal(self):
         for summary_in_response in (False, True):
             with self.subTest(summary_in_response=summary_in_response):
@@ -651,7 +695,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
                 )
                 config = {
                     "orchestrator": "geminicli",
-                    "model_config": self._model_paths["eval"],
+                    "model_config": "eval_model.yaml",
                     "scorers": {"goal_completion": {}},
                     "summary_in_response": summary_in_response,
                     "reporting": {
@@ -693,7 +737,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_no_summary,
             {
                 "orchestrator": "geminicli",
-                "model_config": self._model_paths["eval"],
+                "model_config": "eval_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "ignore_reporting_errors": True,
                 "reporting": {
@@ -729,7 +773,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_with_summary,
             {
                 "orchestrator": "geminicli",
-                "model_config": self._model_paths["eval"],
+                "model_config": "eval_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "summary_in_response": True,
                 "ignore_reporting_errors": True,
@@ -769,7 +813,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata,
             {
                 "orchestrator": "geminicli",
-                "model_config": self._model_paths["eval"],
+                "model_config": "eval_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": ["bigquery"],
             },
@@ -786,6 +830,103 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("expected a mapping", raised.exception.details())
 
+    async def test_interactive_rpcs_reject_disallowed_custom_classes(self):
+        for rpc, name, stage in (
+            (self.stub.Interact, "interact", "construction"),
+            (self.stub.Interact, "interact", "evaluation"),
+            (self.stub.AgentInteract, "agent", "construction"),
+            (self.stub.AgentInteract, "agent", "evaluation"),
+        ):
+            with self.subTest(orchestrator=name, stage=stage):
+                metadata = self._new_metadata()
+                await self._configure(
+                    metadata,
+                    {"orchestrator": name, "model_config": f"{name}_model.yaml"},
+                    bidirectional=True,
+                )
+                error = class_loader.CustomClassNotPermittedError("Class not permitted")
+                with patch("eval_service.get_orchestrator") as factory:
+                    if stage == "construction":
+                        factory.side_effect = error
+                    else:
+                        factory.return_value.evaluate.side_effect = error
+                    call = rpc(_empty_stream(), metadata=metadata, timeout=10)
+                    with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                        await call.read()
+                self.assertEqual(raised.exception.code(), grpc.StatusCode.PERMISSION_DENIED)
+                self.assertEqual(raised.exception.details(), str(error))
+                factory.return_value.process.assert_not_called()
+
+    async def test_agent_interact_empty_run_returns_failed_precondition(self):
+        metadata = self._new_metadata()
+        await self._configure(
+            metadata, {"orchestrator": "agent", "model_config": "agent_model.yaml"},
+            bidirectional=True,
+        )
+        with patch("eval_service.get_orchestrator") as factory:
+            factory.return_value.process.return_value = ("job-empty", datetime.datetime.now(), None, None, None)
+            call = self.stub.AgentInteract(_empty_stream(), metadata=metadata, timeout=10)
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await call.read()
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    async def test_interact_empty_run_returns_failed_precondition(self):
+        for name in ("interact", "dataagent"):
+            with self.subTest(orchestrator=name):
+                metadata = self._new_metadata()
+                await self._configure(
+                    metadata,
+                    {"orchestrator": name, "model_config": "interact_model.yaml"},
+                    bidirectional=True,
+                )
+                call = self.stub.Interact(_empty_stream(), metadata=metadata, timeout=10)
+                with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                    await call.read()
+                self.assertEqual(raised.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    async def test_interact_includes_and_removes_multi_trial_scores(self):
+        metadata = self._new_metadata()
+        await self._configure(
+            metadata,
+            {
+                "orchestrator": "interact",
+                "model_config": "interact_model.yaml",
+                "scorers": {"goal_completion": {}, "exact_match_consistency": {}},
+            },
+            bidirectional=True,
+        )
+        path = _write_json_tempfile([{
+            "id": "scenario-1", "prompt_id": "scenario-1",
+            "comparator": "exact_match_consistency", "score": 100,
+        }])
+        self.addCleanup(pathlib.Path(path).unlink, missing_ok=True)
+        orchestrator = _FakeOrchestrator("job-multi", multi_trial_scores_tf=path)
+        with patch("eval_service.get_orchestrator", return_value=orchestrator):
+            messages = [msg async for msg in self.stub.Interact(
+                _empty_stream(), metadata=metadata, timeout=10)]
+        self.assertEqual(len(messages), 1)
+        scores = json.loads(messages[0].payload)["summary"]["scores"]
+        self.assertEqual(scores["goal_completion"], 1)
+        self.assertEqual(scores["exact_match_consistency"], 1)
+        self.assertFalse(os.path.exists(path))
+
+    async def test_interact_worker_failure_skips_reporting(self):
+        metadata = self._new_metadata()
+        await self._configure(
+            metadata,
+            {"orchestrator": "interact", "model_config": "interact_model.yaml"},
+            bidirectional=True,
+        )
+        orchestrator = MagicMock()
+        orchestrator.evaluate.side_effect = EOFError("worker diagnostic")
+        with patch("eval_service.get_orchestrator", return_value=orchestrator):
+            call = self.stub.Interact(_empty_stream(), metadata=metadata, timeout=10)
+            with self.assertRaises(grpc.aio.AioRpcError) as raised:
+                await call.read()
+        self.assertEqual(raised.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertNotIn("worker diagnostic", raised.exception.details())
+        orchestrator.process.assert_not_called()
+
     async def test_interact_rpc_reporting_codes_and_opt_in_summary(self):
         # 1. Default failure -> terminal INTERNAL + healthy CSV still flushed.
         metadata_fail = self._new_metadata()
@@ -794,7 +935,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_fail,
             {
                 "orchestrator": "interact",
-                "model_config": self._model_paths["interact"],
+                "model_config": "interact_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": {
                     "bigquery": {},
@@ -806,9 +947,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "eval_service.get_orchestrator",
-                return_value=_FakeOrchestrator(
-                    "job-interact-fail", include_multi_trial=False
-                ),
+                return_value=_FakeOrchestrator("job-interact-fail"),
             ),
             patch(
                 "eval_service.get_reporters",
@@ -829,7 +968,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_bad,
             {
                 "orchestrator": "interact",
-                "model_config": self._model_paths["interact"],
+                "model_config": "interact_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": ["bigquery"],
             },
@@ -837,9 +976,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         )
         with patch(
             "eval_service.get_orchestrator",
-            return_value=_FakeOrchestrator(
-                "job-interact-bad", include_multi_trial=False
-            ),
+            return_value=_FakeOrchestrator("job-interact-bad"),
         ):
             call = self.stub.Interact(_empty_stream(), metadata=metadata_bad)
             with self.assertRaises(grpc.aio.AioRpcError) as raised:
@@ -857,7 +994,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_opt_in,
             {
                 "orchestrator": "interact",
-                "model_config": self._model_paths["interact"],
+                "model_config": "interact_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "ignore_reporting_errors": True,
                 "reporting": {
@@ -870,9 +1007,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "eval_service.get_orchestrator",
-                return_value=_FakeOrchestrator(
-                    "job-interact-opt-in", include_multi_trial=False
-                ),
+                return_value=_FakeOrchestrator("job-interact-opt-in"),
             ),
             patch(
                 "eval_service.get_reporters",
@@ -902,7 +1037,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_fail,
             {
                 "orchestrator": "agent",
-                "model_config": self._model_paths["agent"],
+                "model_config": "agent_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": {
                     "bigquery": {},
@@ -937,7 +1072,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_bad,
             {
                 "orchestrator": "agent",
-                "model_config": self._model_paths["agent"],
+                "model_config": "agent_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "reporting": ["bigquery"],
             },
@@ -965,7 +1100,7 @@ class TestEvalServiceRpcReporting(unittest.IsolatedAsyncioTestCase):
             metadata_opt_in,
             {
                 "orchestrator": "agent",
-                "model_config": self._model_paths["agent"],
+                "model_config": "agent_model.yaml",
                 "scorers": {"goal_completion": {}},
                 "ignore_reporting_errors": True,
                 "reporting": {
