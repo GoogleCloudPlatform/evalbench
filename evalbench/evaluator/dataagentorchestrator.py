@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import nullcontext
 import contextvars
 import datetime
 import json
@@ -6,7 +7,7 @@ import logging
 import tempfile
 import threading
 import uuid
-from multiprocessing import Manager
+from multiprocessing import get_context
 
 import databases
 import generators.models as models
@@ -65,7 +66,8 @@ class DataAgentOrchestrator(Orchestrator):
         tmp_buffer = None
         colab_progress_report = None
 
-        with Manager() as manager:
+        # Forking a live gRPC server can crash the manager before setup.
+        with get_context("spawn").Manager() if self.report_progress else nullcontext() as manager:
             sub_datasets, total_dataset_len, total_db_len = breakdown_datasets(
                 dataset)
             logging.info(
@@ -212,6 +214,7 @@ class DataAgentOrchestrator(Orchestrator):
                     total_eval_outputs.extend(eval_outputs)
                     total_scoring_results.extend(scoring_results)
                 except (
+                    CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
                     *CONFINEMENT_ERRORS,
@@ -227,8 +230,8 @@ class DataAgentOrchestrator(Orchestrator):
         return total_eval_outputs, total_scoring_results
 
     def process(self):
-        if self.total_eval_outputs == [] or self.total_scoring_results == []:
-            return None, None, None, None
+        if not self.total_eval_outputs or not self.total_scoring_results:
+            return super().process()
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json") as f:
             json.dump(self.total_eval_outputs, f,
                       sort_keys=True, indent=4, default=str)

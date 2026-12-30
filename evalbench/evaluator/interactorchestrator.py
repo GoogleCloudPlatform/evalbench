@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import nullcontext
 import contextvars
 import datetime
 import json
@@ -6,7 +7,7 @@ import logging
 import tempfile
 import threading
 import uuid
-from multiprocessing import Manager
+from multiprocessing import get_context
 
 import databases
 import generators.models as models
@@ -65,7 +66,8 @@ class InteractOrchestrator(Orchestrator):
         tmp_buffer = None
         colab_progress_report = None
 
-        with Manager() as manager:
+        # Forking a live gRPC server can crash the manager before setup.
+        with get_context("spawn").Manager() if self.report_progress else nullcontext() as manager:
             sub_datasets, total_dataset_len, total_db_len = breakdown_datasets(
                 dataset)
             logging.info(
@@ -213,6 +215,7 @@ class InteractOrchestrator(Orchestrator):
                     total_scoring_results.extend(scoring_results)
                     break
                 except (
+                    CustomClassNotPermittedError,
                     McpToolsNotPermittedError,
                     McpToolsInvalidConfigError,
                     *CONFINEMENT_ERRORS,
