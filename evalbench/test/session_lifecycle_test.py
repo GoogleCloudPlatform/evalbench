@@ -64,13 +64,6 @@ class _BlockingOrchestrator:
         return ("job-1", 0.1, None, None, None)
 
 
-class _BlockingInteractOrchestrator(_BlockingOrchestrator):
-    """Matches the 4-tuple process() contract expected by Interact()."""
-
-    def process(self):
-        return ("job-1", 0.1, None, None)
-
-
 class TestSessionIdValidation(unittest.TestCase):
 
     def test_accepts_length_16_to_128(self):
@@ -719,7 +712,7 @@ class TestSessionLifecycleLocalhost(_LifecycleServerTestCase):
         )
         self.assertEqual(await cfg.code(), grpc.StatusCode.OK)
 
-        orch = _BlockingInteractOrchestrator()
+        orch = _BlockingOrchestrator()
         with (
             patch.object(
                 eval_service, "_load_client_dataset", return_value={}

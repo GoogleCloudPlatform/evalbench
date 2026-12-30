@@ -163,6 +163,22 @@ class WorkerContextPropagationTest(unittest.TestCase):
                 call.cleanup(reporter.state, None, None),
             ])
 
+    def test_progress_manager_uses_spawn_only_when_needed(self):
+        for cls in (OneShotOrchestrator, DataAgentOrchestrator, InteractOrchestrator):
+            module = cls.__module__
+            orch = cls({}, {}, {})
+            with (
+                self.subTest(orchestrator=cls.__name__),
+                patch(f"{module}.get_context") as get_context,
+                patch(f"{module}.setup_progress_reporting", return_value=(None,) * 5),
+            ):
+                orch.evaluate([])
+                get_context.assert_not_called()
+                orch.report_progress = True
+                orch.evaluate([])
+                get_context.assert_called_once_with("spawn")
+                get_context.return_value.Manager.assert_called_once_with()
+
     def test_interact_stops_reporter_when_db_setup_fails(self):
         reporter = Mock()
         item = Mock(id=1, dialects=["sqlite"], database="db1", query_type="dql")
@@ -173,7 +189,7 @@ class WorkerContextPropagationTest(unittest.TestCase):
         )
         orch.report_progress = True
         with (
-            patch.object(interactorchestrator, "Manager"),
+            patch.object(interactorchestrator, "get_context"),
             patch.object(interactorchestrator.databases, "get_database"),
             patch.object(interactorchestrator.prompts, "get_generator"),
             patch.object(interactorchestrator.models, "get_generator"),
@@ -192,6 +208,14 @@ class WorkerContextPropagationTest(unittest.TestCase):
             call.thread.join(),
             call.cleanup(reporter.state, None, None),
         ])
+
+    def test_empty_data_agent_run_preserves_job_metadata(self):
+        for outputs, scores in (([], []), ([{}], []), ([], [{}])):
+            with self.subTest(outputs=outputs, scores=scores):
+                orch = DataAgentOrchestrator({}, {}, {})
+                orch.total_eval_outputs = outputs
+                orch.total_scoring_results = scores
+                self.assertEqual(orch.process(), (orch.job_id, orch.run_time, None, None, None))
 
     def test_data_agent_evaluator_propagates_rpc_id_var_to_worker_threads(self):
         observed = []

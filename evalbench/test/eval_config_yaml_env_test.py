@@ -1212,12 +1212,13 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                 ),
                 unittest.mock.patch.object(
                     eval_service, "get_orchestrator", return_value=fake_orch
-                ),
+                ) as factory,
                 unittest.mock.patch.object(
                     eval_service, "_process_results", return_value={}
                 ),
             ):
                 await servicer.Eval(_empty(), unittest.mock.MagicMock())
+                self.assertFalse(factory.call_args.kwargs["report_progress"])
         finally:
             ctx_mod.rpc_id_var.reset(tok)
         self.assertEqual(seen_dirs, [expected_dir])
@@ -1237,7 +1238,7 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                 "grpc_proxy",
                 "grpc_out_queue",
                 eval_request_pb2.EvalInputRequest(conversation_id="c1"),
-                ("job-i", "1s", None, None),
+                ("job-i", "1s", None, None, None),
             ),
             (
                 "AgentInteract",
@@ -1254,7 +1255,8 @@ class TestEvalConfigSessionConfinement(unittest.IsolatedAsyncioTestCase):
                 eval_finished = threading.Event()
                 process_finished = threading.Event()
 
-                def _make_orch(cfg, *_args, **_kwargs):
+                def _make_orch(cfg, *_args, **kwargs):
+                    self.assertFalse(kwargs["report_progress"])
                     seen_get_orch.append(ctx_mod.confined_session_dir_var.get())
                     out_q = cfg[queue_key]
                     orch = unittest.mock.MagicMock()
