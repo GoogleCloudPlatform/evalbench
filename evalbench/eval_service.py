@@ -1487,9 +1487,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         logging.error(
                             f"Eval: Cannot run set_up_script, file not found at '{set_up_script}'")
 
+                # RPCs must not start a CLI progress process. A spawned server
+                # would start its own session reaper without the parent's locks.
                 if streaming_eval:
                     evaluator = get_streaming_orchestrator(
-                        config, db_configs, setup_config, report_progress=True
+                        config, db_configs, setup_config, report_progress=False
                     )
                     logging.info(
                         "Streaming eval mode: evaluating items as they arrive..."
@@ -1519,7 +1521,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                 else:
                     dataset = await get_dataset_from_request(request_iterator)
                     evaluator = get_orchestrator(
-                        config, db_configs, setup_config, report_progress=True
+                        config, db_configs, setup_config, report_progress=False
                     )
                     logging.info(
                         "Batch eval mode: evaluating all items together...")
@@ -1847,8 +1849,13 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         token = confined_session_dir_var.set(session_dir)
         try:
             orchestrator = get_orchestrator(
-                config, db_configs, setup_config, report_progress=True)
+                config, db_configs, setup_config, report_progress=False)
             ctx = contextvars.copy_context()
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning("Interact rejected a custom class: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         except mcp_tools.McpToolsNotPermittedError as e:
             logging.warning("Interact rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -1921,6 +1928,11 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                         "Evaluator task finished for session %s.", session_id)
                     try:
                         eval_task.result()  # Propagate exceptions
+                    except class_loader.CustomClassNotPermittedError as e:
+                        logging.warning("Interact rejected a custom class: %s", e)
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
                     except mcp_tools.McpToolsNotPermittedError as e:
                         logging.warning(
                             "Interact rejected MCP tools source: %s", e
@@ -1959,6 +1971,9 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     except Exception as e:
                         logging.error(
                             "Orchestrator/Evaluator task failed: %s", e, exc_info=True)
+                        context.set_code(grpc.StatusCode.INTERNAL)
+                        context.set_details("Interactive evaluation failed.")
+                        return
                     break
 
                 if SESSIONMANAGER.get_session(session_id) is None:
@@ -1992,7 +2007,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             read_task = None
 
             # Process final scoring and reporting
-            job_id, run_time, results_tf, scores_tf = orchestrator.process()
+            job_id, run_time, results_tf, scores_tf, multi_trial_scores_tf = orchestrator.process()
 
             logging.info(
                 "Offloading interactive results processing to thread pool...")
@@ -2006,13 +2021,18 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     run_time,
                     results_tf,
                     scores_tf,
-                    None,  # Added None for multi_trial_scores_tf
+                    multi_trial_scores_tf,
                     config,
                     with_agent_version(model_config, orchestrator),
                     db_configs,
                     None,
                     _should_fail_on_reporting_errors(config, has_summary=True),
                 )
+            except EmptyEvalResultError as e:
+                logging.warning("Interact produced no results: %s", e)
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details(str(e))
+                return
             except ReportingConfigError as e:
                 logging.warning(
                     "Interact rejected invalid reporting config: %s", e
@@ -2187,9 +2207,14 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
         token = confined_session_dir_var.set(session_dir)
         try:
             orchestrator = get_orchestrator(
-                config, db_configs, setup_config, report_progress=True
+                config, db_configs, setup_config, report_progress=False
             )
             ctx = contextvars.copy_context()
+        except class_loader.CustomClassNotPermittedError as e:
+            logging.warning("AgentInteract rejected a custom class: %s", e)
+            context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+            context.set_details(str(e))
+            return
         except mcp_tools.McpToolsNotPermittedError as e:
             logging.warning("AgentInteract rejected MCP tools source: %s", e)
             context.set_code(grpc.StatusCode.PERMISSION_DENIED)
@@ -2297,6 +2322,16 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
                     )
                     try:
                         job_id, summary = eval_task.result()
+                    except class_loader.CustomClassNotPermittedError as e:
+                        logging.warning("AgentInteract rejected a custom class: %s", e)
+                        context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                        context.set_details(str(e))
+                        return
+                    except EmptyEvalResultError as e:
+                        logging.warning("AgentInteract produced no results: %s", e)
+                        context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                        context.set_details(str(e))
+                        return
                     except mcp_tools.McpToolsNotPermittedError as e:
                         logging.warning(
                             "AgentInteract rejected MCP tools source: %s", e
@@ -2583,6 +2618,8 @@ def _process_results(
         # still removes the temporary files from evaluator.process().
         if can_start is not None and not can_start():
             raise asyncio.CancelledError()
+        if results_tf is None or scores_tf is None:
+            raise EmptyEvalResultError("The evaluation produced no results or scores.")
         config_df = config_to_df(
             job_id,
             run_time,

@@ -12,6 +12,7 @@ from scorers.namedscorer import NamedScorer
 from scorers.exactmatcher import ExactMatcher
 from scorers.pythonscorer import PythonScorer
 from scorers.turncount import TurnCount
+from util.class_loader import CustomClassNotPermittedError
 from util.context import confined_session_dir_var
 from util.safepath import CONFINEMENT_ERRORS, SessionPathConfinementError
 
@@ -253,6 +254,21 @@ class TestScoreModule(unittest.TestCase):
             score.compare(item, config, results, {"lock": threading.Lock(), "registered_models": {}})
         self.assertEqual(results, [])
 
+    def test_compare_propagates_blocked_judge_class(self):
+        results = []
+        config = {"scorers": {"binary_rubric_scorer": {"model_config": "judge.yaml"}}}
+        item = {
+            "id": 1, "generated_sql": "SELECT 1", "generated_error": None,
+            "dialects": ["sqlite"], "database": "db", "job_id": "test-job",
+            "eval_results": {"scenario": {"binary_rubric": ["Correct answer"]}},
+        }
+        error = CustomClassNotPermittedError("blocked")
+        with patch("scorers.binaryrubricscorer.get_generator", side_effect=error) as load:
+            with self.assertRaises(CustomClassNotPermittedError):
+                score.compare(item, config, results, {})
+        load.assert_called_once()
+        self.assertEqual(results, [])
+
     def test_compare_preserves_errors_from_scorer_execution(self):
         item = {
             "id": 1, "nl_prompt": "prompt", "golden_sql": "SELECT 1",
@@ -261,7 +277,7 @@ class TestScoreModule(unittest.TestCase):
             "dialects": ["sqlite"], "database": "db", "job_id": "test-job",
         }
         config = {"scorers": {"exact_match": {}}}
-        for error_type in CONFINEMENT_ERRORS:
+        for error_type in (*CONFINEMENT_ERRORS, CustomClassNotPermittedError):
             with self.subTest(error_type=error_type.__name__):
                 results = []
                 error = error_type("rejected")
