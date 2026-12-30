@@ -17,11 +17,9 @@ class Orchestrator:
     # Set by evaluate() when a run stored partial results and could not finish
     # every item.
     incomplete_reason: str | None = None
-    # Whether the Eval RPC fails when a run of this orchestrator stored its
-    # results and set `incomplete_reason`. The command line fails such a run
-    # for every orchestrator. The RPC does so for a containerized run, and
-    # otherwise only for an orchestrator that sets this to True, so that the
-    # other orchestrators keep the RPC result they have today.
+    # Eval and AgentInteract fail after reporting if this flag is True and
+    # incomplete_reason is set. Keep the reason safe for RPC clients.
+    # For incomplete jobs, the CLI and containerized Eval ignore this flag.
     fails_rpc_when_incomplete = False
 
     def __init__(

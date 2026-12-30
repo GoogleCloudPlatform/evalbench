@@ -3,7 +3,16 @@ from queue import Empty, Queue
 from copy import deepcopy
 import os
 from databases import DB, get_database
-from util.config import load_db_data_from_csvs, load_setup_scripts
+from util.config import (
+    load_confined_db_setup,
+    load_db_data_from_csvs,
+    load_setup_scripts,
+)
+from util.context import (
+    confined_session_dir_var,
+    is_server_session_confinement_enabled,
+)
+from util.safepath import SessionConfinementContextError
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Optional
@@ -179,6 +188,15 @@ def _get_setup_values(
     setup_config, db_name: str, db_type: str,
     dialect: Optional[str] = None
 ):
+    session_dir = confined_session_dir_var.get()
+    if session_dir is not None or is_server_session_confinement_enabled():
+        if not isinstance(session_dir, str) or not session_dir.strip():
+            raise SessionConfinementContextError(
+                "Database setup requires a bound session directory in server mode."
+            )
+        return load_confined_db_setup(
+            session_dir, setup_config["setup_directory"], db_name, db_type, dialect
+        )
     current_directory = os.getcwd()
     setup_dir = os.path.join(
         current_directory, setup_config["setup_directory"], db_name

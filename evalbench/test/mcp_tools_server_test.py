@@ -1478,11 +1478,12 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
                     mock_db.close_connections.assert_called_once()
                     self.assertTrue(db_queue.empty())
 
-    def test_interactive_batches_propagate_mcp_errors_and_close_databases(self):
+    def test_interactive_batches_propagate_policy_errors_and_close_databases(self):
         from queue import Queue
         from dataset.evalinteractinput import EvalInteractInputRequest, InteractionType
         from evaluator import dataagentorchestrator, interactorchestrator
         from evaluator.interactevaluator import InteractEvaluator
+        from util.class_loader import CustomClassNotPermittedError
         from work.scorework import ScorerWork
 
         item = EvalInteractInputRequest(
@@ -1495,7 +1496,7 @@ class EvaluatorMcpErrorPropagationTest(unittest.TestCase):
             (interactorchestrator, interactorchestrator.InteractOrchestrator),
             (dataagentorchestrator, dataagentorchestrator.DataAgentOrchestrator),
         ):
-            for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError):
+            for exc_cls in (McpToolsNotPermittedError, McpToolsInvalidConfigError, CustomClassNotPermittedError):
                 for stage in ("setup", "score"):
                     error = exc_cls("blocked")
                     core_db, queued_db = MagicMock(), MagicMock()

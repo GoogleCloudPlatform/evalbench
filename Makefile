@@ -112,6 +112,10 @@ deploy-test:
 	kubectl apply -f evalbench_service/k8s/evalbench-test.yaml
 	kubectl apply -f evalbench_service/k8s/vertical-autoscale-test.yaml
 
+# Optional Binary Authorization policy for Cloud Run deploys and job creation.
+BINAUTHZ_POLICY ?=
+BINAUTHZ_FLAG = $(if $(strip $(BINAUTHZ_POLICY)),--binary-authorization='$(subst ','\'',$(strip $(BINAUTHZ_POLICY)))')
+
 deploy-corprun:
 	gcloud run deploy evalbench \
 		--project=evalbench-dev \
@@ -123,6 +127,7 @@ deploy-corprun:
 		--min-instances=1 \
 		--no-cpu-throttling \
 		--service-account=crsvc-evalbench@evalbench-dev.iam.gserviceaccount.com \
+		$(BINAUTHZ_FLAG) \
 		--set-env-vars CLOUD_RUN=True,GOOGLE_CLOUD_PROJECT=evalbench-dev \
 		--ingress=internal-and-cloud-load-balancing \
 		--network=cr-infra-vpc-network \
@@ -139,6 +144,7 @@ create-precompute-job:
 		--cpu=4 \
 		--memory=8Gi \
 		--service-account=crsvc-evalbench@evalbench-dev.iam.gserviceaccount.com \
+		$(BINAUTHZ_FLAG) \
 		--set-env-vars CLOUD_RUN=True,GOOGLE_CLOUD_PROJECT=evalbench-dev \
 		--network=cr-infra-vpc-network \
 		--subnet=cr-infra-subnetwork \
@@ -159,6 +165,7 @@ create-recompute-job:
 		--cpu=4 \
 		--memory=8Gi \
 		--service-account=crsvc-evalbench@evalbench-dev.iam.gserviceaccount.com \
+		$(BINAUTHZ_FLAG) \
 		--set-env-vars CLOUD_RUN=True,GOOGLE_CLOUD_PROJECT=evalbench-dev \
 		--network=cr-infra-vpc-network \
 		--subnet=cr-infra-subnetwork \

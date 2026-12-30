@@ -10,6 +10,7 @@ sub-scores up into a single weighted global score + letter grade.
 """
 
 import concurrent.futures
+import contextvars
 import json
 import logging
 import time
@@ -39,6 +40,7 @@ from scorers.dataset_quality.synthesis import synthesize
 from scorers.dataset_quality.trajectory_coverage import TrajectoryCoverageScorer
 from scorers.dataset_quality.vague_examples import VagueExamplesScorer
 from util.config import load_yaml_config
+from util.safepath import CONFINEMENT_ERRORS
 
 
 # Bounded retry for the live tool-discovery fetch, to ride out a transient
@@ -269,13 +271,18 @@ class DatasetQualityScorer(Comparator):
         )
         contributions = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(s.run, context): s for s in self.scorers}
+            futures = {
+                pool.submit(contextvars.copy_context().run, s.run, context): s
+                for s in self.scorers
+            }
             for done, future in enumerate(
                 concurrent.futures.as_completed(futures), start=1
             ):
                 scorer = futures[future]
                 try:
                     contributions[scorer] = future.result()
+                except CONFINEMENT_ERRORS:
+                    raise
                 except Exception:
                     # One broken scorer drops out of the weighted score rather
                     # than discarding every other scorer's completed work.
