@@ -2,7 +2,7 @@ import json
 import os
 import pwd
 import sys
-from unittest.mock import MagicMock, patch, ANY
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -11,88 +11,281 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generators.models.agent_cli import AgentSetupError
 from generators.models.claude_code import ClaudeCodeGenerator, _check_work_dir, _chown_tree
+from util import context, safepath
 
 
-@patch('generators.models.claude_code.os.makedirs')
-@patch('generators.models.claude_code.shutil.copy2')
-@patch('generators.models.claude_code.os.path.isdir', return_value=True)
-def test_setup_triggers_plugin_install(mock_isdir, mock_copy, mock_makedirs, monkeypatch):
-    monkeypatch.setenv("HOME", "/fake/real_home")
+@pytest.fixture
+def marketplace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = tmp_path / "marketplace" / ".claude-plugin"
+    directory.mkdir(parents=True)
+    return directory / "marketplace.json"
 
-    config = {
-        "model": "claude-opus-4-6",
-        "setup": {
-            "skills": [
-                {
-                    "action": "install_from_repo",
-                    "url": "https://github.com/user/repo.git"
-                }
-            ]
-        }
+
+def test_setup_installs_first_plugin_even_if_probe_fails(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}, {"name": "other"}]}')
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo"}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo", return_value=str(marketplace.parent.parent)),
+        patch.object(ClaudeCodeGenerator, "_run_setup_command") as execute,
+    ):
+        execute.side_effect = [AgentSetupError("probe failed"), None]
+        ClaudeCodeGenerator({"setup": {"skills": [entry]}})
+
+    probe, install = execute.call_args_list
+    assert probe.kwargs["log_failure"] is False
+    assert probe.args[0][-2:] == ["-p", "initialize_session"]
+    assert install.args[0][-3:] == ["plugins", "install", "demo@repo"]
+
+
+@pytest.mark.parametrize("path", ["", "  ", ["invalid"]])
+def test_invalid_skills_dir_stops_setup(marketplace, path):
+    with pytest.raises(AgentSetupError, match="setup.skills_dir"):
+        ClaudeCodeGenerator({"setup": {"skills_dir": path}})
+
+
+@pytest.mark.parametrize("skills", [{"action": "install_from_repo"}, {}, "plugin", None])
+def test_rejects_non_list_skills(marketplace, skills):
+    with pytest.raises(AgentSetupError, match="claude_code setup.skills: Expected a list"):
+        ClaudeCodeGenerator({"setup": {"skills": skills}})
+
+
+@pytest.mark.parametrize("options", [[], "", False, 0])
+def test_invalid_plugin_options_stop_before_clone(marketplace, options):
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "config": options}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo") as clone,
+        pytest.raises(AgentSetupError, match="Expected a plugin configuration mapping"),
+    ):
+        ClaudeCodeGenerator({"setup": {"mcp_servers": [entry]}})
+    clone.assert_not_called()
+
+
+@pytest.mark.parametrize("section", ["skills", "mcp_servers"])
+def test_missing_clone_url_never_starts_git(marketplace, section):
+    with (
+        patch.object(ClaudeCodeGenerator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match="requires a URL"),
+    ):
+        ClaudeCodeGenerator({"setup": {section: [{"action": "install_from_repo"}]}})
+    run.assert_not_called()
+
+
+def test_symlinked_clone_ancestor_stops_before_cleanup(marketplace, tmp_path):
+    generator = ClaudeCodeGenerator({})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(generator.claude_config_dir, "plugins"))
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo.git"}
+    with (
+        patch.object(generator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match="clone directory"),
+    ):
+        generator._setup_skills([entry])
+    assert not (outside / "marketplaces").exists()
+    run.assert_not_called()
+
+
+def test_repeated_plugin_setup_reuses_marketplace(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
+    config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
+    with patch.object(ClaudeCodeGenerator, "_run_setup_command") as command:
+        first = ClaudeCodeGenerator(config)
+        second = ClaudeCodeGenerator(config)
+    assert first.fake_home == second.fake_home
+    assert [c.args[0][-1] for c in command.call_args_list if c.args[1] == "Plugin installation"] == [
+        "demo@repo", "demo@repo"]
+    with open(os.path.join(second.claude_config_dir, "settings.json")) as f:
+        assert json.load(f)["enabledPlugins"] == {"demo@repo": True}
+
+
+@pytest.fixture
+def plugin_repo(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": ["default", "extra", "manual"]}')
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo", autospec=True,
+                     return_value=str(marketplace.parent.parent)),
+        patch.object(ClaudeCodeGenerator, "_install_plugin", autospec=True),
+    ):
+        yield {"action": "install_from_repo", "url": "https://example.org/repo"}
+
+
+def _read_settings(generator):
+    with open(os.path.join(generator.claude_config_dir, "settings.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_default_plugin_replaces_previous_selection(plugin_repo):
+    first = ClaudeCodeGenerator({"setup": {
+        "settings": {"theme": "dark", "enabledPlugins": {"keep@other": True}},
+        "skills": [{**plugin_repo, "plugin": "extra"}],
+    }})
+    assert _read_settings(first)["enabledPlugins"] == {"keep@other": True, "extra@repo": True}
+
+    second = ClaudeCodeGenerator({"setup": {"skills": [plugin_repo]}})
+
+    settings = _read_settings(second)
+    assert settings["enabledPlugins"] == {"keep@other": True, "default@repo": True}
+    assert settings["theme"] == "dark"
+
+
+def test_one_run_keeps_both_mcp_and_skill_plugins(plugin_repo):
+    generator = ClaudeCodeGenerator({"setup": {
+        "settings": {"enabledPlugins": {"manual@repo": True}},
+        "mcp_servers": [{**plugin_repo, "plugin": "extra"}],
+        "skills": [plugin_repo],
+    }})
+
+    assert _read_settings(generator)["enabledPlugins"] == {
+        "manual@repo": True, "extra@repo": True, "default@repo": True,
     }
 
-    # Custom side effect for open to handle different files
-    def mock_open_side_effect(filepath, mode='r', *args, **kwargs):
-        mock_file = MagicMock()
-        if "marketplace.json" in filepath:
-            mock_file.read.return_value = '{"name": "repo", "plugins": [{"name": "my-plugin"}]}'
-        elif "settings.json" in filepath:
-            mock_file.read.return_value = '{}'
-        else:
-            mock_file.read.return_value = '{}'
 
-        context_mock = MagicMock()
-        context_mock.__enter__.return_value = mock_file
-        return context_mock
+def test_empty_run_restores_explicit_plugin_settings(plugin_repo):
+    first = ClaudeCodeGenerator({"setup": {
+        "settings": {"enabledPlugins": {"default@repo": False, "extra@repo": True}},
+        "skills": [plugin_repo, {**plugin_repo, "plugin": "extra"}],
+    }})
+    assert _read_settings(first)["enabledPlugins"] == {"default@repo": True, "extra@repo": True}
 
-    # Custom side effect for os.path.exists
-    def mock_exists_side_effect(path):
-        if "marketplace.json" in path:
-            return True
-        if "settings.json" in path:
-            return True
-        return False
+    second = ClaudeCodeGenerator({})
 
+    assert _read_settings(second)["enabledPlugins"] == {"default@repo": False, "extra@repo": True}
+
+
+@pytest.mark.parametrize("settings", [[], {"enabledPlugins": []}])
+def test_invalid_settings_leave_previous_settings_intact(plugin_repo, settings):
+    first = ClaudeCodeGenerator({"setup": {"skills": [plugin_repo]}})
+    previous = _read_settings(first)
+
+    with pytest.raises(AgentSetupError, match=r"setup\.settings.*enabledPlugins"):
+        ClaudeCodeGenerator({"setup": {"settings": settings}})
+
+    assert _read_settings(first) == previous
+
+
+def test_local_plugin_failure_stops_setup(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
+    config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
+    with patch("subprocess.Popen") as popen:
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 1
+        with pytest.raises(AgentSetupError) as exc:
+            ClaudeCodeGenerator(config)
+
+    assert str(exc.value) == "claude_code setup.skills_dir: Plugin installation failed (exit 1)"
+    assert popen.call_count == 2
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_install_restores_previous_settings(marketplace, existing):
+    marketplace.write_text('{"name": "repo", "plugins": ["demo"]}')
+    generator = ClaudeCodeGenerator({})
+    path = os.path.join(generator.claude_config_dir, "settings.json")
+    previous = '{"enabledPlugins": {"keep@other": true}}'
+    if existing:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(previous)
     with (
-        patch('generators.models.claude_code.open', side_effect=mock_open_side_effect),
-        patch('generators.models.claude_code.os.path.exists', side_effect=mock_exists_side_effect),
-        patch.object(ClaudeCodeGenerator, '_clone_marketplace_repo', return_value="/fake/real_home/.claude/plugins/marketplaces/repo") as mock_clone,
-        patch.object(ClaudeCodeGenerator, '_install_plugin') as mock_install
+        patch.object(generator, "_install_plugin", side_effect=AgentSetupError("failed")),
+        pytest.raises(AgentSetupError, match="failed"),
     ):
+        generator._register_marketplace_plugin(str(marketplace.parent.parent))
+    if existing:
+        with open(path, encoding="utf-8") as f:
+            assert f.read() == previous
+    else:
+        assert not os.path.exists(path)
+
+
+def test_server_skills_dir_requires_bound_session(marketplace, tmp_path):
+    context.enable_server_session_confinement()
+    config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
+    with pytest.raises(safepath.SessionConfinementContextError):
         ClaudeCodeGenerator(config)
+    context.confined_session_dir_var.set(str(tmp_path / "other"))
+    with pytest.raises(AgentSetupError, match="Invalid session marketplace directory"):
+        ClaudeCodeGenerator(config)
+    context.confined_session_dir_var.set(str(tmp_path))
+    marketplace.write_text('{"name": "repo", "plugins": ["demo"]}')
+    with patch.object(ClaudeCodeGenerator, "_install_plugin") as install:
+        ClaudeCodeGenerator(config)
+    install.assert_called_once()
 
-        mock_clone.assert_called_once()
-        # Verify it called install with correct plugin ID and some env dict
-        mock_install.assert_called_once_with("my-plugin@repo", ANY)
+
+@pytest.mark.parametrize("kind", ["link", "oversized"])
+def test_rejects_unconfined_or_oversized_manifest(marketplace, tmp_path, monkeypatch, kind):
+    manifest = '{"name": "repo", "plugins": ["demo"]}'
+    if kind == "link":
+        target = tmp_path / "outside.json"
+        target.write_text(manifest)
+        marketplace.symlink_to(target)
+    else:
+        monkeypatch.setattr("generators.models.claude_code.MAX_SETUP_FILE_BYTES", 8)
+        marketplace.write_text(manifest)
+    with (
+        patch.object(ClaudeCodeGenerator, "_install_plugin") as install,
+        pytest.raises(AgentSetupError, match="Cannot read") as exc,
+    ):
+        ClaudeCodeGenerator({"setup": {"skills_dir": str(marketplace.parent.parent)}})
+    assert str(tmp_path) not in str(exc.value)
+    install.assert_not_called()
 
 
-@patch('generators.models.claude_code.os.makedirs')
-@patch('generators.models.claude_code.open', create=True)
-def test_install_plugin_runs_init_and_install(mock_open, mock_makedirs, monkeypatch):
-    monkeypatch.setenv("HOME", "/fake/real_home")
+@pytest.mark.parametrize("content, reason", [
+    (None, "Cannot read"),
+    ("{", "Cannot read"),
+    ("[]", "JSON object"),
+    ('{"plugins": ["demo"]}', "Missing marketplace name"),
+    ('{"name": "repo", "plugins": []}', "nonempty plugins list"),
+    ('{"name": "repo", "plugins": [{}]}', "Missing plugin name"),
+    ('{"name": "repo", "plugins": [{"name": "--help"}]}', "Invalid plugin name"),
+])
+def test_invalid_marketplace_stops_before_install(marketplace, content, reason):
+    if content is not None:
+        marketplace.write_text(content)
+    with patch.object(ClaudeCodeGenerator, "_install_plugin") as install:
+        with pytest.raises(AgentSetupError, match=reason):
+            ClaudeCodeGenerator({"setup": {"skills_dir": str(marketplace.parent.parent)}})
+        install.assert_not_called()
 
-    # Mock open to return empty json for settings.json during init
-    mock_open.return_value.__enter__.return_value.read.return_value = '{}'
 
-    generator = ClaudeCodeGenerator({"model": "claude-opus-4-6"})
+@pytest.mark.parametrize("section", ["skills", "mcp_servers"])
+@pytest.mark.parametrize("plugin", ["", "  ", 42, None, "--help"])
+def test_invalid_plugin_reports_config_error_before_clone(marketplace, section, plugin):
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "plugin": plugin}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo") as clone,
+        pytest.raises(AgentSetupError) as exc,
+    ):
+        ClaudeCodeGenerator({"setup": {section: [entry]}})
+    assert f"setup.{section}[0]: install_from_repo: 'plugin'" in str(exc.value)
+    clone.assert_not_called()
 
-    with patch.object(generator, '_execute_cli_command') as mock_execute:
-        mock_execute.return_value = MagicMock(returncode=0)
 
-        generator._install_plugin("my-plugin")
+@pytest.mark.parametrize("section", ["skills", "mcp_servers"])
+def test_missing_plugin_does_not_install_first_plugin(marketplace, section):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "other"}]}')
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "plugin": "demo"}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo", return_value=str(marketplace.parent.parent)),
+        patch.object(ClaudeCodeGenerator, "_install_plugin") as install,
+        pytest.raises(AgentSetupError, match=rf"setup\.{section}\[0\]: Requested plugin not found"),
+    ):
+        ClaudeCodeGenerator({"setup": {section: [entry]}})
+    install.assert_not_called()
 
-        assert mock_execute.call_count == 2
 
-        # First call: init
-        first_call_args = mock_execute.call_args_list[0][0][0]
-        assert "initialize_session" in first_call_args
-        assert "-p" in first_call_args
-
-        # Second call: install
-        second_call_args = mock_execute.call_args_list[1][0][0]
-        assert "plugins" in second_call_args
-        assert "install" in second_call_args
-        assert "my-plugin" in second_call_args
+def test_skills_install_selects_named_plugin(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": [{"name": "other"}, {"name": "demo"}]}')
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo", "plugin": "demo"}
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo", return_value=str(marketplace.parent.parent)),
+        patch.object(ClaudeCodeGenerator, "_install_plugin") as install,
+    ):
+        ClaudeCodeGenerator({"setup": {"skills": [entry]}})
+    assert install.call_args.args[0] == "demo@repo"
 
 
 TOOL_USE_EVENT = {
@@ -410,12 +603,16 @@ def test_claude_code_keeps_the_account_when_evalbench_is_not_root():
 
     with patch('generators.models.claude_code.os.geteuid', return_value=1000), \
             patch('generators.models.claude_code._chown_tree') as mock_chown, \
-            patch('generators.models.claude_code.subprocess.run') as mock_run:
-        generator._execute_cli_command(["claude", "-p", "hi"], env={})
+            patch('generators.models.claude_code.subprocess.Popen', return_value=MagicMock(stdout=[], stderr=[], returncode=0)) as popen:
+        generator._execute_cli_streaming(["claude", "-p", "hi"], env={})
+        popen.return_value.__enter__.return_value.returncode = 0
+        generator._run_setup_command(["claude"], "setup", {})
 
     mock_chown.assert_not_called()
-    for name in ("user", "group", "extra_groups"):
-        assert name not in mock_run.call_args.kwargs
+    assert popen.call_count == 2
+    for call in popen.call_args_list:
+        for name in ("user", "group", "extra_groups"):
+            assert call.kwargs.get(name) is None
 
 
 def test_non_root_account_returns_none_on_non_posix_hosts(monkeypatch):
@@ -429,27 +626,34 @@ def test_non_root_account_returns_none_on_non_posix_hosts(monkeypatch):
 
 def test_claude_code_runs_as_the_non_root_account_when_evalbench_is_root(tmp_path):
     generator = _bare_generator(str(tmp_path))
+    generator.claude_code_version = "claude"
+    generator.env = {}
     proc = MagicMock(stdout=[], stderr=[], returncode=0)
+    proc.__enter__.return_value = proc
 
-    root, getpwnam, groups = _as_root(_account())
+    root, getpwnam, groups = _as_root(_account(), extra_groups=[1001, 1002])
     with root, getpwnam as mock_getpwnam, groups, \
             patch('generators.models.claude_code._chown_tree') as mock_chown, \
-            patch('generators.models.claude_code.subprocess.Popen', return_value=proc) as mock_popen, \
-            patch('generators.models.claude_code.subprocess.run') as mock_run:
+            patch('subprocess.Popen', return_value=proc) as popen:
+        generator._clone_plugin_repo("https://example.org/repo", str(tmp_path / "plugins"), {})
+        generator._install_plugin("demo@repo")
         generator._execute_cli_streaming(["claude", "-p", "hi"], env={})
-        generator._execute_cli_command(["claude", "plugins", "install", "x"], env={})
 
     mock_getpwnam.assert_called_with("claudeuser")
-    for call in (mock_popen.call_args, mock_run.call_args):
+    clone, probe, install, turn = popen.call_args_list
+    assert clone.args[0][:2] == ["git", "clone"]
+    assert probe.args[0][-1] == "initialize_session"
+    assert install.args[0][-3:] == ["plugins", "install", "demo@repo"]
+    for call in (clone, probe, install, turn):
         assert call.kwargs["user"] == 1001
         assert call.kwargs["group"] == 1001
-        assert call.kwargs["extra_groups"] == [1001]
+        assert call.kwargs["extra_groups"] == [1001, 1002]
+    for call in (probe, install, turn):
         assert call.kwargs["cwd"] == str(tmp_path)
     mock_chown.assert_called_with(str(tmp_path), 1001, 1001)
 
 
-@pytest.mark.parametrize("execute", ["_execute_cli_command", "_execute_cli_streaming"])
-def test_inaccessible_work_dir_stops_before_claude(tmp_path, execute):
+def test_inaccessible_work_dir_stops_before_claude(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     generator = _bare_generator(str(home))
@@ -464,9 +668,9 @@ def test_inaccessible_work_dir_stops_before_claude(tmp_path, execute):
           patch('generators.models.claude_code.subprocess') as proc):
         proc.run.return_value.returncode = 1
         with pytest.raises(AgentSetupError, match="claudeuser.*work_dir") as exc:
-            getattr(generator, execute)(["claude"], cwd=str(link))
+            generator._execute_cli_streaming(["claude"], cwd=str(link))
 
-    assert str(link) in str(exc.value)
+    assert str(link) not in str(exc.value)
     chown.assert_called_once_with(str(home), 1001, 1001)
     proc.run.assert_called_once_with(
         ["/usr/bin/test", "-w", str(link) + "/."], env={}, stdin=proc.DEVNULL,

@@ -99,6 +99,7 @@ from util.service import (
 )
 from generators.models import gcp_data_engineering_agent
 from generators.models import mcp_tools
+from generators.models.agent_cli import AgentSetupError
 from generators.models.grpc_proxy import PROXY_QUEUES
 from generators.models.agent_grpc_proxy import AGENT_GRPC_PROXY_QUEUES
 
@@ -1596,7 +1597,7 @@ class EvalServicer(eval_service_pb2_grpc.EvalServiceServicer):
             context.set_details(str(e))
             return eval_response_pb2.EvalResponse(session_id=session_id)
 
-        except SetUpScriptError as e:
+        except (SetUpScriptError, AgentSetupError) as e:
             logging.warning(f"Eval did not run: {e}")
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
             context.set_details(str(e))

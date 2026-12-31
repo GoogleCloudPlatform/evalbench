@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Optional, Union, Dict, List
 import uuid
+from util import context, safepath
+from util.config import MAX_SETUP_FILE_BYTES
 
 # Session sandboxes under eval_server.py. The volume is shared across sessions.
 SESSIONS_ROOT = "/tmp_sessions"
@@ -58,12 +60,12 @@ def _check_work_dir(work_dir: str, non_root: dict) -> None:
         )
     except OSError as e:
         raise AgentSetupError(
-            f"Cannot check work_dir {work_dir!r} as '{CLAUDE_USER}': {e}"
-        ) from e
+            f"Cannot check work_dir as '{CLAUDE_USER}' ({type(e).__name__})"
+        ) from None
     if result.returncode != 0:
         raise AgentSetupError(
             f"Claude Code runs as '{CLAUDE_USER}' and cannot write to work_dir "
-            f"{work_dir!r} outside the sandbox home. Choose a directory that "
+            "outside the sandbox home. Choose a directory that "
             f"'{CLAUDE_USER}' can enter and write to."
         )
 
@@ -244,7 +246,13 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         self.model = querygenerator_config.get("model")
         self.allowed_tools = querygenerator_config.get("allowed_tools")
 
-        self.setup_config = querygenerator_config.get("setup", {})
+        self.setup_config = querygenerator_config.get("setup") or {}
+        self._settings_path = os.path.join(self.claude_config_dir, "settings.json")
+        self._plugin_state_path = os.path.join(self.claude_config_dir, "evalbench-plugins.json")
+        self._managed_plugins: dict[str, bool | None] = {}
+        # Reset the previous run even when this run requests no plugins.
+        with self._plugin_setup("setup.settings"):
+            self._setup_settings(self.setup_config.get("settings", {}))
         if self.setup_config:
             self._setup()
 
@@ -258,24 +266,33 @@ class ClaudeCodeGenerator(AgentCliGenerator):
            Example: skills_dir: "/path/to/plugin-marketplace"
 
         Both register the marketplace in settings.json as a `directory` source
-        and enable its first plugin via `enabledPlugins`, so Claude Code loads
+        and enable the selected plugin via `enabledPlugins`, so Claude Code loads
         the skills automatically without interactive `/plugin install`.
         """
         mcp_servers_config = self.setup_config.get("mcp_servers", {})
         if mcp_servers_config:
             self._setup_mcp_servers(mcp_servers_config)
 
-        settings_config = self.setup_config.get("settings", {})
-        if settings_config:
-            self._setup_settings(settings_config)
-
         skills_config = self.setup_config.get("skills", [])
-        if skills_config:
-            self._setup_skills(skills_config)
+        self._setup_skills(skills_config)
 
         skills_dir_path = self.setup_config.get("skills_dir")
-        if skills_dir_path:
-            self._setup_skills_from_dir(skills_dir_path)
+        if skills_dir_path is not None:
+            with self._plugin_setup("setup.skills_dir"):
+                if (not isinstance(skills_dir_path, str) or not skills_dir_path.strip()
+                        or "\x00" in skills_dir_path):
+                    raise AgentSetupError("Expected a nonempty marketplace path")
+                session_dir = context.confined_session_dir_var.get()
+                if session_dir is not None or context.is_server_session_confinement_enabled():
+                    if session_dir is None:
+                        raise safepath.SessionConfinementContextError(
+                            "A session directory is required for setup.skills_dir")
+                    try:
+                        skills_dir_path = safepath.safe_session_path(
+                            session_dir, skills_dir_path, allow_directory=True)
+                    except safepath.SessionPathConfinementError:
+                        raise AgentSetupError("Invalid session marketplace directory") from None
+                self._register_marketplace_plugin(os.path.abspath(skills_dir_path))
 
     def _setup_mcp_servers(self, mcp_servers_config):
         """Configures MCP servers for Claude Code.
@@ -337,27 +354,26 @@ class ClaudeCodeGenerator(AgentCliGenerator):
 
         marketplaces_dir = os.path.join(
             self.claude_config_dir, "plugins", "marketplaces")
-        os.makedirs(marketplaces_dir, exist_ok=True)
 
-        for mcp_config in mcp_servers:
+        for index, mcp_config in enumerate(mcp_servers):
             if not isinstance(mcp_config, dict):
                 logging.warning(f"Unsupported MCP server config: {mcp_config}")
                 continue
             action = mcp_config.get("action")
             url = mcp_config.get("url")
-            if action != "install_from_repo" or not url:
-                logging.warning(
-                    f"Unsupported MCP server config: {mcp_config}. When "
-                    "'mcp_servers' is a list, each entry must use "
-                    "'action: install_from_repo' with 'url'.")
+            if action != "install_from_repo":
+                logging.warning("Unsupported MCP server action: %r", action)
                 continue
-            marketplace_dir = self._clone_marketplace_repo(
-                url, marketplaces_dir, setup_env)
-            if marketplace_dir:
+            with self._plugin_setup(f"setup.mcp_servers[{index}]"):
+                plugin_name = self._requested_plugin(mcp_config)
+                plugin_config = mcp_config.get("config")
+                if plugin_config is not None and not isinstance(plugin_config, dict):
+                    raise AgentSetupError("Expected a plugin configuration mapping")
+                marketplace_dir = self._clone_plugin_repo(url, marketplaces_dir, setup_env)
                 self._register_marketplace_plugin(
                     marketplace_dir,
-                    plugin_name=mcp_config.get("plugin"),
-                    plugin_config=mcp_config.get("config"),
+                    plugin_name=plugin_name,
+                    plugin_config=plugin_config,
                     env=setup_env,
                 )
 
@@ -522,95 +538,88 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         )
         return ""
 
+    def _read_settings(self, path: str, label: str = "Claude settings") -> tuple[str | None, dict]:
+        """Return the original text for rollback and the parsed settings."""
+        try:
+            text = safepath.read_confined_text(self.fake_home, path, max_bytes=MAX_SETUP_FILE_BYTES)
+        except FileNotFoundError:
+            return None, {}
+        except (OSError, ValueError):
+            raise AgentSetupError(f"Cannot read {label}") from None
+        try:
+            settings = json.loads(text)
+        except (ValueError, RecursionError):
+            raise AgentSetupError(f"Invalid {label}") from None
+        if not isinstance(settings, dict):
+            raise AgentSetupError(f"Expected a JSON object in {label}")
+        if path == self._settings_path and not isinstance(settings.get("enabledPlugins", {}), dict):
+            raise AgentSetupError("Expected a JSON object in Claude settings.enabledPlugins")
+        return text, settings
+
     def _setup_settings(self, settings_config: dict):
-        """Writes Claude Code settings.json."""
-        settings_path = os.path.join(self.claude_config_dir, "settings.json")
+        """Restore the plugin flags that EvalBench changed in the previous run."""
+        if not isinstance(settings_config, dict) or not isinstance(settings_config.get("enabledPlugins", {}), dict):
+            raise AgentSetupError("Expected mappings for settings and enabledPlugins")
+        _, managed = self._read_settings(self._plugin_state_path, "EvalBench plugin state")
+        if not managed and not settings_config:
+            return
+        previous, settings = self._read_settings(self._settings_path)
+        enabled = settings.get("enabledPlugins", {})
+        for plugin_id, original in managed.items():
+            if original is not None and original is not False:
+                raise AgentSetupError("Invalid EvalBench plugin state")
+            if enabled.get(plugin_id) is True:
+                if original is None:
+                    del enabled[plugin_id]
+                else:
+                    enabled[plugin_id] = False
 
-        current_settings = {}
-        if os.path.exists(settings_path):
-            try:
-                with open(settings_path, "r") as f:
-                    current_settings = json.load(f)
-            except json.JSONDecodeError as e:
-                logging.warning(
-                    f"Invalid JSON in Claude Code settings at {settings_path}; "
-                    f"proceeding with empty settings. Error: {e}"
-                )
-
-        current_settings.update(settings_config)
-
-        with open(settings_path, "w") as f:
-            json.dump(current_settings, f, indent=2)
-
-        logging.info(f"Claude Code settings written to {settings_path}")
+        settings.update(settings_config)
+        if previous is not None or settings_config:
+            write_owner_only_file(self._settings_path, json.dumps(settings, indent=2), self.fake_home)
+        if managed:
+            write_owner_only_file(self._plugin_state_path, "{}", self.fake_home)
 
     def _setup_skills(self, skills: list):
         """Clones plugin marketplace repos and registers them in settings.json.
 
         Each skill config: {action: "install_from_repo", url: "<git-url>[#tag]"}.
         Each repo is expected to have `.claude-plugin/marketplace.json`. The
-        marketplace is registered as a `directory` source (no network fetch at
-        Claude Code startup) and the first declared plugin is enabled.
+        marketplace is registered as a `directory` source. The optional `plugin`
+        field selects a plugin. The default is the first marketplace plugin.
         """
         setup_env = os.environ.copy()
         setup_env.update(self.env)
 
         marketplaces_dir = os.path.join(
             self.claude_config_dir, "plugins", "marketplaces")
-        os.makedirs(marketplaces_dir, exist_ok=True)
 
-        for skill_config in skills:
+        for index, skill_config in self._skill_entries(skills):
             if not isinstance(skill_config, dict):
                 logging.warning(f"Unsupported skill config: {skill_config}")
                 continue
             action = skill_config.get("action")
             url = skill_config.get("url")
-            if action != "install_from_repo" or not url:
-                logging.warning(
-                    f"Unsupported skill config: {skill_config}. "
-                    "Only 'action: install_from_repo' with 'url' is supported.")
+            if action != "install_from_repo":
+                logging.warning("Unsupported skill action: %r", action)
                 continue
-            marketplace_dir = self._clone_marketplace_repo(
-                url, marketplaces_dir, setup_env)
-            if marketplace_dir:
-                self._register_marketplace_plugin(marketplace_dir, env=setup_env)
+            with self._plugin_setup(f"setup.skills[{index}]"):
+                plugin_name = self._requested_plugin(skill_config)
+                marketplace_dir = self._clone_plugin_repo(url, marketplaces_dir, setup_env)
+                self._register_marketplace_plugin(
+                    marketplace_dir, plugin_name=plugin_name, env=setup_env
+                )
 
-    def _setup_skills_from_dir(self, skills_dir_path: str):
-        """Registers a local plugin marketplace directory in settings.json."""
-        if not os.path.isdir(skills_dir_path):
-            logging.warning(f"Skills directory not found: {skills_dir_path}")
-            return
-        self._register_marketplace_plugin(os.path.abspath(skills_dir_path))
-
-    def _clone_marketplace_repo(
-        self, url: str, marketplaces_dir: str, env: dict
-    ) -> str | None:
-        """Clones a plugin marketplace repo. Supports `<url>#<tag>` for version pinning."""
-        clone_url, _, version_tag = url.partition("#")
-        repo_name = re.sub(r"\.git$", "", clone_url.rstrip("/").split("/")[-1])
-        clone_target = os.path.join(marketplaces_dir, repo_name)
-        if os.path.exists(clone_target):
-            shutil.rmtree(clone_target)
-
-        cmd = ["git", "clone", "--depth", "1"]
-        if version_tag:
-            cmd.extend(["--branch", version_tag])
-        cmd.extend([clone_url, clone_target])
-
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, check=False,
-                env=env, timeout=120,
-            )
-            if result.returncode != 0:
-                logging.error(
-                    f"Failed to clone repo '{url}': {result.stderr.strip()}")
-                return None
-            logging.info(f"Cloned plugin marketplace '{url}' to {clone_target}")
-            return clone_target
-        except subprocess.TimeoutExpired:
-            logging.error(f"Cloning repo '{url}' timed out")
+    @staticmethod
+    def _requested_plugin(entry: dict) -> str | None:
+        if "plugin" not in entry:
             return None
+        name = entry["plugin"]
+        if not isinstance(name, str) or not name.strip():
+            raise AgentSetupError("install_from_repo: 'plugin' must be a nonempty string")
+        if name.startswith("-"):
+            raise AgentSetupError("install_from_repo: 'plugin' cannot start with '-'")
+        return name
 
     def _register_marketplace_plugin(
         self, marketplace_dir: str, plugin_name: str | None = None,
@@ -620,57 +629,41 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         auto-loads a marketplace plugin at startup.
 
         By default the marketplace's first plugin is enabled; pass
-        ``plugin_name`` to enable a specific plugin instead (used by the
-        MCP-from-repo flow when the MCP-bundling plugin isn't listed first).
+        ``plugin_name`` to enable a specific plugin instead.
         ``plugin_config`` supplies values for the plugin's ``userConfig``,
         written to ``pluginConfigs[<plugin-id>].options`` so ``${user_config.*}``
         placeholders in bundled MCP/hook configs resolve non-interactively.
         """
         marketplace_json_path = os.path.join(
             marketplace_dir, ".claude-plugin", "marketplace.json")
-        if not os.path.exists(marketplace_json_path):
-            logging.warning(
-                f"No .claude-plugin/marketplace.json in {marketplace_dir}; "
-                "cannot register as plugin marketplace.")
-            return
-
         try:
-            with open(marketplace_json_path, "r", encoding="utf-8") as f:
-                marketplace_data = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
-            logging.warning(f"Failed to read {marketplace_json_path}: {e}")
-            return
+            manifest = safepath.read_confined_text(
+                marketplace_dir, marketplace_json_path, max_bytes=MAX_SETUP_FILE_BYTES)
+            marketplace_data = json.loads(manifest)
+        except (OSError, ValueError, RecursionError):
+            raise AgentSetupError("Cannot read a valid .claude-plugin/marketplace.json") from None
 
+        if not isinstance(marketplace_data, dict):
+            raise AgentSetupError("Expected a JSON object in marketplace.json")
         marketplace_name = marketplace_data.get("name")
-        plugins = marketplace_data.get("plugins") or []
-        if not marketplace_name or not plugins:
-            logging.warning(
-                f"marketplace.json missing 'name' or 'plugins': {marketplace_json_path}")
-            return
+        plugins = marketplace_data.get("plugins")
+        if not isinstance(marketplace_name, str) or not marketplace_name.strip():
+            raise AgentSetupError("Missing marketplace name in marketplace.json")
+        if not isinstance(plugins, list) or not plugins:
+            raise AgentSetupError("Expected a nonempty plugins list in marketplace.json")
 
-        plugin_names = [
-            (p.get("name") if isinstance(p, dict) else str(p)) for p in plugins
-        ]
-        if plugin_name:
-            if plugin_name not in plugin_names:
-                logging.warning(
-                    f"Plugin '{plugin_name}' not found in {marketplace_json_path}; "
-                    f"available: {plugin_names}")
-                return
-        else:
+        plugin_names = [p.get("name") if isinstance(p, dict) else p for p in plugins]
+        if plugin_name is None:
             plugin_name = plugin_names[0]
-        if not plugin_name:
-            logging.warning(f"First plugin entry has no name in {marketplace_json_path}")
-            return
+        if not isinstance(plugin_name, str) or not plugin_name.strip():
+            raise AgentSetupError("Missing plugin name in marketplace.json")
+        if plugin_name.startswith("-"):
+            raise AgentSetupError("Invalid plugin name in marketplace.json")
+        if plugin_name not in plugin_names:
+            raise AgentSetupError("Requested plugin not found in marketplace.json")
 
-        settings_path = os.path.join(self.claude_config_dir, "settings.json")
-        settings = {}
-        if os.path.exists(settings_path):
-            try:
-                with open(settings_path, "r") as f:
-                    settings = json.load(f)
-            except json.JSONDecodeError:
-                settings = {}
+        settings_path = self._settings_path
+        previous, settings = self._read_settings(settings_path)
 
         plugin_id = f"{plugin_name}@{marketplace_name}"
 
@@ -680,20 +673,37 @@ class ClaudeCodeGenerator(AgentCliGenerator):
                 "path": os.path.abspath(marketplace_dir),
             }
         }
-        settings.setdefault("enabledPlugins", {})[plugin_id] = True
+        enabled = settings.setdefault("enabledPlugins", {})
+        original = enabled.get(plugin_id)
+        enabled[plugin_id] = True
 
         if plugin_config:
             settings.setdefault("pluginConfigs", {}).setdefault(
                 plugin_id, {}).setdefault("options", {}).update(plugin_config)
 
-        with open(settings_path, "w") as f:
-            json.dump(settings, f, indent=2)
-        logging.info(
-            f"Registered plugin '{plugin_id}' "
-            f"(directory source: {marketplace_dir})"
-            + (f" with userConfig {list(plugin_config)}" if plugin_config else ""))
-
-        self._install_plugin(plugin_id, env)
+        # Claude reads these settings during installation. Do not leave a
+        # failed plugin enabled in a sandbox that another evaluation reuses.
+        write_owner_only_file(settings_path, json.dumps(settings, indent=2), self.fake_home)
+        try:
+            self._install_plugin(plugin_id, env)
+            # Record each success in case a later install fails. Never claim
+            # an already enabled plugin or store plugin configuration values.
+            if original is None or original is False:
+                managed = {**self._managed_plugins, plugin_id: original}
+                write_owner_only_file(self._plugin_state_path, json.dumps(managed), self.fake_home)
+                self._managed_plugins = managed
+        except BaseException:
+            try:
+                if previous is None:
+                    os.unlink(safepath.safe_session_path(self.fake_home, settings_path))
+                else:
+                    write_owner_only_file(settings_path, previous, self.fake_home)
+            except FileNotFoundError:
+                if previous is not None:
+                    logging.warning("Could not restore missing Claude settings")
+            except (OSError, ValueError):
+                logging.warning("Could not restore Claude settings after plugin installation failed")
+            raise
 
     def _install_plugin(self, plugin_id: str, env: dict | None = None):
         """Forces synchronous installation of a registered plugin."""
@@ -711,18 +721,17 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         # and plugin manager state. Ignore the failure (it will fail with
         # auth error if credentials are not ready, which is expected).
         init_command = cli_base_cmd + ["-p", "initialize_session"]
-        logging.info(f"Initializing Claude Code state: {' '.join(init_command)}")
-        self._execute_cli_command(init_command, env=env)
+        try:
+            self._run_setup_command(
+                init_command, "Claude initialization", env, cwd=self.fake_home, log_failure=False
+            )
+        except AgentSetupError:
+            logging.debug("Claude initialization failed. Trying the plugin install.")
 
         # Now run the actual install command
         install_command = cli_base_cmd + ["plugins", "install", plugin_id]
-        logging.info(f"Synchronously installing plugin: {' '.join(install_command)}")
-
-        result = self._execute_cli_command(install_command, env=env)
-        if result.returncode != 0:
-            logging.error(f"Failed to install plugin '{plugin_id}': {result.stderr}")
-        else:
-            logging.info(f"Successfully installed plugin '{plugin_id}'")
+        self._run_setup_command(install_command, "Plugin installation", env, cwd=self.fake_home)
+        logging.info("Successfully installed plugin '%s'", plugin_id)
 
     @staticmethod
     def _non_root_account():
@@ -780,36 +789,10 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             cli_cmd = CLICommand(self.claude_code_version, str(cli_cmd))
         return self._run_claude_code(cli_cmd, timeout_seconds=timeout_seconds)
 
-    def _execute_cli_command(
-        self, command: list[str], env: dict[str, str] | None = None,
-        cwd: str | None = None, timeout_seconds: float | int | None = None,
-    ) -> subprocess.CompletedProcess:
-        cwd = cwd or self.fake_home
-        non_root = self._non_root_kwargs(cwd)
-        try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, check=False, env=env,
-                cwd=cwd, stdin=subprocess.DEVNULL,
-                timeout=timeout_seconds, **non_root,
-            )
-            return result
-        except subprocess.TimeoutExpired as e:
-            stdout_str = e.stdout if isinstance(e.stdout, str) else (e.stdout.decode() if e.stdout else "")
-            stderr_str = f"TimeoutError: Command timed out after {timeout_seconds} seconds"
-            if e.stderr:
-                err_text = e.stderr if isinstance(e.stderr, str) else e.stderr.decode()
-                stderr_str = f"{stderr_str}\n{err_text}"
-            return subprocess.CompletedProcess(
-                command, 124, stdout_str, stderr_str
-            )
-        except FileNotFoundError:
-            return subprocess.CompletedProcess(
-                command, 127, "", f"Error: Command not found: {command[0]}"
-            )
-        except Exception as e:
-            return subprocess.CompletedProcess(
-                command, 1, "", f"An unexpected error occurred: {e}"
-            )
+    def _run_setup_command(self, cmd: list[str], operation: str, env: dict, **kwargs) -> None:
+        """Run the clone, initialization and plugin install as Claude's user."""
+        non_root = self._non_root_kwargs(kwargs.get("cwd") or self.fake_home)
+        super()._run_setup_command(cmd, operation, env, **kwargs, **non_root)
 
     def _execute_cli_streaming(
         self, command: list[str], env: dict[str, str] | None = None,

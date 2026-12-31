@@ -342,6 +342,21 @@ class TestEvalScripts(unittest.IsolatedAsyncioTestCase):
         self._assert_eval_did_not_run(response, "failed with return code 3")
         self.assertFalse(self._ran("teardown_ran"))
 
+    async def test_plugin_failure_after_setup_runs_teardown_without_scores(self):
+        self.config["set_up_script"] = self._script("setup.sh", "exit 0\n")
+        self.config["tear_down_script"] = self._script(
+            "teardown.sh", 'touch "$1/teardown_ran"\n')
+        reason = "agy_cli setup.skills[0]: Plugin installation failed (exit 1)"
+        self.orchestrator.evaluate.side_effect = eval_service.AgentSetupError(reason)
+
+        response = await self._eval()
+
+        self.context.set_code.assert_called_once_with(grpc.StatusCode.FAILED_PRECONDITION)
+        self.context.set_details.assert_called_once_with(reason)
+        self.assertEqual(response.response, "")
+        self.orchestrator.process.assert_not_called()
+        self.assertTrue(self._ran("teardown_ran"))
+
     async def test_set_up_script_that_times_out_stops_the_eval(self):
         self.config["script_timeout"] = "1s"
         self.config["set_up_script"] = self._script("setup.sh", "sleep 300\n")

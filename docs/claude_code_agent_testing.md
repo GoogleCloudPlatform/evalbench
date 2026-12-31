@@ -427,6 +427,20 @@ export EVAL_CONFIG=datasets/claude-code-tools/example_run_config.yaml
 
 ## Troubleshooting
 
+### Plugin setup fails
+
+For in-process runs, a plugin setup failure stops the entire evaluation before the first turn.
+In container mode, only the affected case stops. Other cases can continue.
+Each clone and install has a 120-second timeout.
+
+For failed commands, check the `ERROR` logs for redacted stderr.
+The RPC error omits command output.
+
+Check the setup entry in the error message. On the server, `setup.skills_dir` must
+point inside the current session directory. Verify that `.claude-plugin/marketplace.json`
+is a regular file and lists the requested plugin. For `install_from_repo`, set `plugin` to select a
+specific plugin. Otherwise, EvalBench selects the first plugin.
+
 ### `Error: Invalid MCP configuration: ... Does not adhere to MCP server configuration schema`
 
 The MCP server config didn't translate correctly. Common causes:

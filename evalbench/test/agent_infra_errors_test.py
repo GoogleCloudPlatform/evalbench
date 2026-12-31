@@ -285,7 +285,8 @@ def test_claude_work_dir_error_keeps_the_trial_unscored(tmp_path, monkeypatch):
     user.return_value.get_next_response.assert_not_called()
     error = outputs[0]["generated_error"]
     assert error.startswith("Agent infrastructure error:")
-    assert work_dir in error
+    assert "work_dir" in error
+    assert work_dir not in error
     assert json.loads(outputs[0]["conversation_history"]) == []
     assert scores[0]["generated_error"] == error
     assert _summary(scores)["trajectory_matcher"]["total_results_count"] == 0
