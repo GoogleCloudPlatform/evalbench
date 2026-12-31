@@ -1,5 +1,10 @@
 from abc import abstractmethod
+from contextlib import contextmanager
+import re
+import signal
 import subprocess
+import threading
+import urllib.parse
 from typing import Optional
 
 from mcp import types as mcp_types
@@ -12,7 +17,10 @@ import os
 import shutil
 import stat
 import sys
+from util import safepath
+from util.config import REDACTED, redact_secrets
 from util.context import rpc_id_var
+from util.redaction import REDACTED_PRIVATE_KEY, REDACTED_TOKEN, redact_text
 from util.sessionmgr import validate_session_id
 
 
@@ -85,6 +93,82 @@ def write_owner_only_file(
         os.close(dir_fd)
 
 
+_SETUP_STDERR_BYTES = 64 * 1024
+
+
+@contextmanager
+def _capture_setup_stderr(enabled: bool):
+    """Drain stderr separately so communicate() never buffers installer output."""
+    tail = bytearray()
+    if not enabled:
+        yield subprocess.DEVNULL, tail
+        return
+
+    read_fd, write_fd = os.pipe()
+    buffer = bytearray()
+
+    def drain():
+        with os.fdopen(read_fd, "rb") as stream:
+            while chunk := stream.read1(8192):
+                buffer.extend(chunk)
+                # Keep one extra byte to identify the first complete line.
+                del buffer[:-(_SETUP_STDERR_BYTES + 1)]
+
+    reader = threading.Thread(target=drain, daemon=True)
+    try:
+        reader.start()
+    except BaseException:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
+    try:
+        yield write_fd, tail
+    finally:
+        os.close(write_fd)
+        # A surviving descendant could still hold the pipe open. Do not block
+        # teardown or log a partial diagnostic in that case.
+        reader.join(timeout=1)
+        if not reader.is_alive():
+            # A split line may have lost the label needed for redaction.
+            if len(buffer) > _SETUP_STDERR_BYTES:
+                buffer = buffer.partition(b"\n")[2]
+            tail.extend(buffer)
+
+
+def _setup_stderr_tail(stderr: bytes, env: dict) -> str:
+    """Redact before truncation so the cut cannot split a secret from its label."""
+    # Match URLs and labels before literal values can break their syntax.
+    text = redact_text(stderr.decode("utf-8", errors="replace"))
+    # Git URLs can contain credentials in userinfo, query strings or fragments.
+    text = re.sub(r"\b\w+://\S+", REDACTED, text)
+    text = re.sub(
+        r"(?im)^.*(?:(?:password|passwd|passphrase|credentials?|token|api[_-]?key|"
+        r"secret|authorization|cookie)\\*['\"]?[ \t]*[:=]|\bBearer[ \t]+\S).*$",
+        REDACTED, text,
+    )
+    # PWD is the working directory, not a password. Avoid partial replacements
+    # of longer secrets and of the markers inserted by the redactors above.
+    markers = (REDACTED, REDACTED_TOKEN, REDACTED_PRIVATE_KEY)
+    secrets = set()
+    for key, masked in redact_secrets(env).items():
+        value = env[key]
+        if key == "PWD" or masked != REDACTED or not isinstance(value, str):
+            continue
+        if len(value) >= 4 and not any(value in marker for marker in markers):
+            secrets.add(value)
+    for value in sorted(secrets, key=len, reverse=True):
+        text = text.replace(value, REDACTED)
+    return " ".join(text.split())[-1024:]
+
+
+class AgentSetupError(RuntimeError):
+    """A required dependency failed before the first agent turn.
+
+    The Eval RPC returns the message to the caller. Do not include repository
+    URLs, local paths, or subprocess output.
+    """
+
+
 class AgentCliGenerator(QueryGenerator):
     """Shared base for CLI-driven agent generators (gemini_cli, claude_code,
     codex_cli, agy_cli, agent_grpc_proxy).
@@ -96,6 +180,111 @@ class AgentCliGenerator(QueryGenerator):
     Membership in this class is what ``AgentEvaluator`` keys off of, so a new
     CLI generator only needs to subclass this -- no evaluator changes.
     """
+
+    PLUGIN_SETUP_TIMEOUT_SECONDS = 120
+
+    @contextmanager
+    def _plugin_setup(self, source: str):
+        """Identify the failed plugin by its config entry, not its contents."""
+        try:
+            yield
+        except AgentSetupError as e:
+            raise AgentSetupError(f"{self.name} {source}: {e}") from e
+        except OSError as e:
+            raise AgentSetupError(
+                f"{self.name} {source}: plugin setup failed ({type(e).__name__})"
+            ) from None
+
+    def _skill_entries(self, skills: object):
+        if not isinstance(skills, list):
+            raise AgentSetupError(f"{self.name} setup.skills: Expected a list")
+        return enumerate(skills)
+
+    @staticmethod
+    def _remove_setup_target(target: str) -> None:
+        """Remove stale setup files without following links to directories."""
+        if os.path.islink(target) or (os.path.lexists(target) and not os.path.isdir(target)):
+            os.unlink(target)
+        elif os.path.isdir(target):
+            shutil.rmtree(target)
+
+    def _clone_plugin_repo(self, url: str, workdir: str, env: dict) -> str:
+        """Clone a plugin repository, optionally pinned to a branch or tag."""
+        if not isinstance(url, str) or not url.strip() or "\x00" in url:
+            raise AgentSetupError("install_from_repo requires a URL")
+        clone_url, _, ref = url.partition("#")
+        # Derive the directory name only from the path, never from credentials
+        # or query parameters. Keep the original URL for git.
+        if "://" in clone_url.partition("?")[0]:
+            try:
+                parsed = urllib.parse.urlsplit(clone_url)
+            except ValueError:
+                raise AgentSetupError("Invalid plugin repository URL") from None
+            if not parsed.scheme or (not parsed.hostname and parsed.scheme != "file"):
+                raise AgentSetupError("Invalid plugin repository URL")
+            path = parsed.path
+        else:
+            # SCP-style remotes use [user@]host:path rather than a URL scheme.
+            path = clone_url.partition("?")[0]
+            if ":" in path.split("/", 1)[0]:
+                path = path.split(":", 1)[1]
+        repo_name = path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", repo_name):
+            raise AgentSetupError("Invalid plugin repository name")
+        try:
+            workdir = safepath.safe_session_path(self.fake_home, workdir, allow_directory=True)
+        except safepath.SessionPathConfinementError:
+            raise AgentSetupError("Invalid plugin clone directory") from None
+        os.makedirs(workdir, exist_ok=True)
+        target = os.path.join(workdir, repo_name)
+        self._remove_setup_target(target)
+
+        cmd = ["git", "clone", "--depth", "1"]
+        if ref:
+            cmd.extend(["--branch", ref])
+        cmd.extend(["--", clone_url, target])
+        self._run_setup_command(cmd, "Plugin clone", env)
+        return target
+
+    @staticmethod
+    def _run_setup_command(
+        cmd: list[str], operation: str, env: dict, *,
+        timeout: int = PLUGIN_SETUP_TIMEOUT_SECONDS,
+        input_text: str | None = None, cwd: str | None = None,
+        log_failure: bool = True,
+    ) -> None:
+        """Run a setup command without returning its arguments or output."""
+        try:
+            data = input_text.encode() if input_text is not None else None
+            with _capture_setup_stderr(log_failure) as (stderr_fd, tail), subprocess.Popen(
+                cmd, env=env, cwd=cwd, start_new_session=True,
+                stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=stderr_fd,
+            ) as process:
+                try:
+                    process.communicate(input=data, timeout=timeout)
+                except BaseException:
+                    # A detached installer does not receive the caller's Ctrl+C.
+                    # Terminate the group before Popen.__exit__ waits for it.
+                    if process.poll() is None:
+                        try:
+                            if hasattr(os, "killpg"):
+                                os.killpg(process.pid, signal.SIGKILL)
+                            else:
+                                process.kill()
+                        except OSError:
+                            process.kill()
+                        process.wait()
+                    raise
+        except subprocess.TimeoutExpired:
+            raise AgentSetupError(f"{operation} timed out after {timeout}s") from None
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError) as e:
+            raise AgentSetupError(f"{operation} failed ({type(e).__name__})") from None
+        if process.returncode != 0:
+            if tail:
+                logging.error("%s failed (exit %d): %s", operation, process.returncode,
+                              _setup_stderr_tail(bytes(tail), env))
+            raise AgentSetupError(f"{operation} failed (exit {process.returncode})")
 
     @staticmethod
     def _is_shared_sandbox() -> bool:

@@ -11,6 +11,7 @@ import pytest
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generators.models import agy_cli
+from generators.models.agent_cli import AgentSetupError
 from generators.models.agy_cli import AgyCliGenerator, CLICommand
 
 
@@ -93,21 +94,34 @@ def mock_run():
         yield m
 
 
-def _install_calls(mock_run):
+@pytest.fixture
+def setup_command():
+    with patch.object(AgyCliGenerator, "_run_setup_command") as command:
+        yield command
+
+
+def _install_calls(setup_command):
     """Returns the ``agy plugin install`` subprocess calls captured. The
     executable (argv[0]) is the per-session sandbox binary path, so match on
     the ``plugin install`` subcommand rather than a fixed command name."""
     return [
-        c for c in mock_run.call_args_list
+        c for c in setup_command.call_args_list
         if c.args and list(c.args[0][1:3]) == ["plugin", "install"]
     ]
 
 
-def test_setup_skills_string_runs_plugin_install(mock_run, sandbox):
+@pytest.mark.parametrize("skills", [{"action": "install_from_repo"}, {}, "plugin", None])
+def test_rejects_non_list_skills_before_install(setup_command, sandbox, skills):
+    with pytest.raises(AgentSetupError, match="agy_cli setup.skills: Expected a list"):
+        AgyCliGenerator({"setup": {"skills": skills}})
+    setup_command.assert_not_called()
+
+
+def test_setup_skills_string_runs_plugin_install(setup_command, sandbox):
     """String entries are passed straight to ``agy plugin install``."""
     generator = AgyCliGenerator({"setup": {"skills": ["plugin-A", "plugin-B"]}})
 
-    calls = _install_calls(mock_run)
+    calls = _install_calls(setup_command)
     assert len(calls) == 2
     assert list(calls[0].args[0]) == [
         generator.agy_bin, "plugin", "install", "plugin-A",
@@ -118,7 +132,7 @@ def test_setup_skills_string_runs_plugin_install(mock_run, sandbox):
 
 
 def test_install_from_repo_local_path_installs_directly(
-    mock_run, sandbox, tmp_path,
+    setup_command, sandbox, tmp_path,
 ):
     """A local plugin directory is installed in place -- no git clone."""
     local_dir = str(tmp_path / "my-plugin")
@@ -128,44 +142,88 @@ def test_install_from_repo_local_path_installs_directly(
     )
 
     git_calls = [
-        c for c in mock_run.call_args_list
+        c for c in setup_command.call_args_list
         if c.args and list(c.args[0][:2]) == ["git", "clone"]
     ]
     assert git_calls == []
-    calls = _install_calls(mock_run)
+    calls = _install_calls(setup_command)
     assert len(calls) == 1
     assert list(calls[0].args[0]) == [
         generator.agy_bin, "plugin", "install", local_dir,
     ]
 
 
-def test_install_from_repo_git_url_clones_then_installs(mock_run, sandbox):
+def test_install_from_repo_git_url_clones_then_installs(setup_command, sandbox):
     """A git URL is cloned first, then the clone dir is plugin-installed."""
-    repo_url = "https://github.com/example/agy-skill-pack.git"
+    repo_url = "https://github.com/example/agy-skill-pack.git#v1"
     generator = AgyCliGenerator({})
     generator._setup_skills(
         [{"action": "install_from_repo", "url": repo_url}]
     )
 
     git_calls = [
-        c for c in mock_run.call_args_list
+        c for c in setup_command.call_args_list
         if c.args and list(c.args[0][:2]) == ["git", "clone"]
     ]
     assert len(git_calls) == 1
+    assert git_calls[0].args[0][-5:-1] == ["--branch", "v1", "--", repo_url.split("#")[0]]
     clone_target = git_calls[0].args[0][-1]
     expected_clone = os.path.join(
         generator.app_data_dir, ".skill_clones", "agy-skill-pack"
     )
     assert clone_target == expected_clone
 
-    calls = _install_calls(mock_run)
+    calls = _install_calls(setup_command)
     assert len(calls) == 1
     assert list(calls[0].args[0]) == [
         generator.agy_bin, "plugin", "install", expected_clone,
     ]
 
 
-def test_clone_skill_repo_clears_stale_dir_before_clone(mock_run, sandbox):
+@pytest.mark.parametrize("url", [
+    "https://example.org/owner/repo.git?ref=example#v1",
+    "git@example.org:repo.git?ref=example#v1",
+    "git@example.org:owner/repo.git#v1",
+])
+def test_clone_uses_only_repository_name(setup_command, sandbox, url):
+    generator = AgyCliGenerator({"setup": {"skills": [url]}})
+    clone = setup_command.call_args_list[0].args[0]
+    assert clone[-2] == url.partition("#")[0]
+    assert clone[-1] == os.path.join(generator.app_data_dir, ".skill_clones", "repo")
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:example@example.org/", "https://example.org/repo name.git",
+    "https://example.org/..", "https://example.org/.git", "https://[invalid/repo.git",
+    "git@example.org:", "https://example.org/-repo.git",
+])
+def test_invalid_repo_never_starts_git(setup_command, sandbox, url):
+    with pytest.raises(AgentSetupError, match="Invalid plugin repository") as exc:
+        AgyCliGenerator({"setup": {"skills": [url]}})
+    assert url not in str(exc.value)
+    setup_command.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", ["--help", {"action": "install_from_repo", "path": "-v"}])
+def test_leading_dash_is_not_a_plugin_target(setup_command, sandbox, entry):
+    with pytest.raises(AgentSetupError, match="URL or path"):
+        AgyCliGenerator({"setup": {"skills": [entry]}})
+    setup_command.assert_not_called()
+
+
+def test_symlinked_clone_workdir_stops_before_cleanup(setup_command, sandbox, tmp_path):
+    generator = AgyCliGenerator({})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(generator.app_data_dir, ".skill_clones"))
+    with patch.object(generator, "_remove_setup_target") as remove:
+        with pytest.raises(AgentSetupError, match="clone directory"):
+            generator._setup_skills(["https://example.org/repo.git"])
+        remove.assert_not_called()
+    setup_command.assert_not_called()
+
+
+def test_clone_skill_repo_clears_stale_dir_before_clone(setup_command, sandbox):
     """An existing directory at the clone target is removed prior to cloning."""
     generator = AgyCliGenerator({})
     workdir = os.path.join(generator.app_data_dir, ".skill_clones")
@@ -175,38 +233,78 @@ def test_clone_skill_repo_clears_stale_dir_before_clone(mock_run, sandbox):
     stale = os.path.join(workdir, "agy-skill-pack")
     os.makedirs(stale)
 
-    result = generator._clone_skill_repo(url, workdir, generator._merged_env())
+    generator._setup_skills([url])
 
-    # git is mocked, so nothing recreates the dir -- its absence is proof the
-    # pre-clone rmtree ran.
+    # The mocked clone does not recreate the directory.
     assert not os.path.exists(stale)
-    assert result == stale
+    assert _install_calls(setup_command)[0].args[0][-1] == stale
     git_calls = [
-        c for c in mock_run.call_args_list
+        c for c in setup_command.call_args_list
         if c.args and list(c.args[0][:2]) == ["git", "clone"]
     ]
     assert len(git_calls) == 1
 
 
-def test_clone_skill_repo_timeout_returns_none(mock_run, sandbox, caplog):
-    """A clone that exceeds the timeout returns None (skipping the skill)
-    rather than propagating TimeoutExpired, and logs an error."""
+@pytest.mark.parametrize("stale", ["file", "link", "dangling"])
+def test_reused_clone_target_does_not_follow_links(setup_command, sandbox, tmp_path, stale):
+    config = {"setup": {"skills": ["https://example.org/repo.git"]}}
+    first = AgyCliGenerator(config)
+    target = os.path.join(first.app_data_dir, ".skill_clones", "repo")
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "marker").write_text("keep")
+    if stale == "file":
+        with open(target, "w"):
+            pass
+    else:
+        os.symlink(keep if stale == "link" else tmp_path / "missing", target)
+
+    second = AgyCliGenerator(config)
+    assert first.fake_home == second.fake_home
+    assert len(_install_calls(setup_command)) == 2
+    assert not os.path.lexists(target)  # The mock does not populate the clone.
+    assert (keep / "marker").read_text() == "keep"
+
+
+def test_clone_failure_stops_before_install(sandbox):
+    url = "https://example.org/private.git"
+    with patch("subprocess.Popen") as popen:
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 128
+        with pytest.raises(AgentSetupError) as exc:
+            AgyCliGenerator({"setup": {"skills": [url, "next"]}})
+
+    assert str(exc.value) == "agy_cli setup.skills[0]: Plugin clone failed (exit 128)"
+    process.communicate.assert_called_once_with(input=None, timeout=120)
+    popen.assert_called_once()
+
+
+def test_clone_directory_failure_identifies_entry(setup_command, sandbox):
     generator = AgyCliGenerator({})
-    workdir = os.path.join(generator.app_data_dir, ".skill_clones")
-    os.makedirs(workdir, exist_ok=True)
+    with open(os.path.join(generator.app_data_dir, ".skill_clones"), "w"):
+        pass
+    with pytest.raises(AgentSetupError, match=r"setup.skills\[0\].*FileExistsError"):
+        generator._setup_skills(["https://example.org/repo.git"])
+    setup_command.assert_not_called()
 
-    url = "https://github.com/example/agy-skill-pack.git"
-    mock_run.side_effect = subprocess.TimeoutExpired(cmd="git clone", timeout=120)
 
-    with caplog.at_level(logging.ERROR):
-        result = generator._clone_skill_repo(url, workdir, generator._merged_env())
+def test_failed_install_stops_at_first_error(setup_command, sandbox):
+    setup_command.side_effect = [None, AgentSetupError("Plugin installation failed (exit 2)")]
+    with pytest.raises(AgentSetupError) as exc:
+        AgyCliGenerator({"setup": {"skills": ["first", "/private", "next"]}})
 
-    assert result is None
-    assert any("timed out" in r.getMessage() for r in caplog.records)
+    assert str(exc.value) == "agy_cli setup.skills[1]: Plugin installation failed (exit 2)"
+    assert len(_install_calls(setup_command)) == 2
+
+
+def test_install_from_repo_requires_target(setup_command, sandbox):
+    with pytest.raises(AgentSetupError, match="requires a URL or path"):
+        AgyCliGenerator({"setup": {"skills": [{"action": "install_from_repo"}]}})
+    setup_command.assert_not_called()
 
 
 def test_unsupported_skill_action_is_logged_not_executed(
-    mock_run, sandbox, caplog,
+    setup_command, sandbox, caplog,
 ):
     """Legacy dict actions (link/enable/disable/uninstall) are not
     supported -- only string targets and install_from_repo are. Make sure
@@ -218,7 +316,7 @@ def test_unsupported_skill_action_is_logged_not_executed(
             {"action": "enable", "name": "my-skill"},
         ])
 
-    assert mock_run.call_count == 0
+    assert setup_command.call_count == 0
     assert any("Unsupported skill action" in r.message for r in caplog.records)
 
 

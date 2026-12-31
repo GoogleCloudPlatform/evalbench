@@ -1,5 +1,5 @@
 from . import mcp_client
-from .agent_cli import AgentCliGenerator
+from .agent_cli import AgentCliGenerator, AgentSetupError
 from .tool_naming import canonicalize_agy_tool_name, parse_agy_mcp_tool_call
 import subprocess
 import os
@@ -642,26 +642,19 @@ class AgyCliGenerator(AgentCliGenerator):
         A ``plugin@marketplace`` spec is not a reliable target; use a git
         URL or local directory. See docs/agy_cli_agent_testing.md.
         """
-        if not skills:
-            return
-
         clone_workdir = os.path.join(self.app_data_dir, ".skill_clones")
-        os.makedirs(clone_workdir, exist_ok=True)
 
         setup_env = self._merged_env()
 
         installed_any = False
-        for skill_config in skills:
-            target = self._resolve_skill_target(skill_config)
-            if not target:
-                continue
-            if self._GIT_URL_PATTERN.search(target):
-                target = self._clone_skill_repo(
-                    target, clone_workdir, setup_env
-                )
+        for index, skill_config in self._skill_entries(skills):
+            with self._plugin_setup(f"setup.skills[{index}]"):
+                target = self._resolve_skill_target(skill_config)
                 if not target:
                     continue
-            if self._install_agy_plugin(target, setup_env):
+                if self._GIT_URL_PATTERN.search(target):
+                    target = self._clone_plugin_repo(target, clone_workdir, setup_env)
+                self._install_agy_plugin(target, setup_env)
                 installed_any = True
 
         if installed_any:
@@ -671,20 +664,19 @@ class AgyCliGenerator(AgentCliGenerator):
         """Maps a skills-config entry to an ``agy plugin install`` target.
 
         Returns an install target (local dir or git URL) or an empty
-        string when the entry is unusable.
+        string for an unsupported action. An invalid install target raises.
         """
         if isinstance(skill_config, str):
+            if not skill_config.strip() or skill_config.startswith("-"):
+                raise AgentSetupError("Expected a plugin URL or path")
             return skill_config
         if isinstance(skill_config, dict):
             action = skill_config.get("action")
             if action == "install_from_repo":
                 target = skill_config.get("url") or skill_config.get("path")
-                if not target:
-                    logging.warning(
-                        "install_from_repo requires 'url' or 'path': %s",
-                        skill_config,
-                    )
-                return target or ""
+                if not isinstance(target, str) or not target.strip() or target.startswith("-"):
+                    raise AgentSetupError("install_from_repo requires a URL or path")
+                return target
             logging.warning(
                 "Unsupported skill action %r; use a string target or "
                 "install_from_repo.",
@@ -694,19 +686,9 @@ class AgyCliGenerator(AgentCliGenerator):
         logging.warning("Unsupported skill config entry: %r", skill_config)
         return ""
 
-    def _install_agy_plugin(self, target: str, env: dict) -> bool:
-        """Runs ``agy plugin install <target>``; returns True on success."""
+    def _install_agy_plugin(self, target: str, env: dict) -> None:
         cmd = [self.agy_bin, "plugin", "install", target]
-        result = self._execute_cli_command(cmd, env=env, cwd=self.fake_home)
-        if result.returncode != 0:
-            logging.error(
-                "agy plugin install '%s' failed (rc=%s): %s",
-                target, result.returncode,
-                (result.stderr or result.stdout or "").strip(),
-            )
-            return False
-        logging.info("Installed agy plugin from '%s'", target)
-        return True
+        self._run_setup_command(cmd, "Plugin installation", env, cwd=self.fake_home)
 
     def _log_installed_plugins(self):
         """Logs plugin names registered in the agy import manifest."""
@@ -732,42 +714,6 @@ class AgyCliGenerator(AgentCliGenerator):
         else:
             names = []
         logging.info("agy registered plugins: %s", names)
-
-    def _clone_skill_repo(self, url: str, workdir: str, env: dict):
-        """Clones a skill repo and returns the clone directory, or None on
-        failure.
-
-        ``<url>#<ref>`` pins the clone with ``git clone --depth 1 --branch
-        <ref>``. ``<ref>`` must be a branch or tag. A commit SHA fails: a
-        shallow fetch by SHA needs ``uploadpack.allowAnySHA1InWant`` on the
-        server, and common hosts such as GitHub do not enable it.
-        """
-        clone_url, _, version_tag = url.partition("#")
-        repo_name = re.sub(r"\.git$", "", clone_url.rstrip("/").split("/")[-1])
-        clone_target = os.path.join(workdir, repo_name)
-        if os.path.exists(clone_target):
-            shutil.rmtree(clone_target)
-
-        cmd = ["git", "clone", "--depth", "1"]
-        if version_tag:
-            cmd.extend(["--branch", version_tag])
-        cmd.extend([clone_url, clone_target])
-
-        try:
-            result = subprocess.run(
-                cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                text=True, check=False, env=env, timeout=120,
-            )
-            if result.returncode != 0:
-                logging.error(
-                    "Failed to clone repo '%s': %s", url, result.stderr.strip()
-                )
-                return None
-            logging.info("Cloned agy skill repo '%s' to %s", url, clone_target)
-            return clone_target
-        except subprocess.TimeoutExpired:
-            logging.error("Cloning repo '%s' timed out", url)
-            return None
 
     def _setup_mcp_servers(self, mcp_servers_config: dict):
         """Writes MCP servers into ``<HOME>/.gemini/config/mcp_config.json``
