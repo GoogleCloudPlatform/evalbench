@@ -412,6 +412,47 @@ def test_run_command_argv_resumes_by_conversation_id(mock_run, sandbox):
     ]
 
 
+@pytest.mark.parametrize("prompt, argument", [
+    ("hello", "hello"),
+    ("two\nlines", "two\nlines"),
+    ("a - b", "a - b"),
+    ("--version", " --version"),
+    ("--help", " --help"),
+    ("-h", " -h"),
+    ("-", " -"),
+    ("--dangerously-skip-permissions off", " --dangerously-skip-permissions off"),
+])
+def test_base_agy_command_keeps_a_dash_prompt_out_of_the_options(
+    prompt, argument,
+):
+    """A prompt that starts with ``-`` gets a space in front, so agy reads it
+    as the prompt and not as an option such as ``--version``. Other prompts
+    pass unchanged."""
+    argv = AgyCliGenerator._base_agy_command("agy", prompt)
+    assert argv == ["agy", "-p", argument, "--dangerously-skip-permissions"]
+    assert not argv[2].startswith("-")
+
+
+@pytest.mark.parametrize("prompt", ["--version", "--help", "-h"])
+def test_run_command_argv_with_a_dash_prompt(mock_run, sandbox, prompt):
+    """Eval turns and resumed turns go through ``_base_agy_command`` too, so
+    a dataset or simulated-user prompt such as ``--version`` reaches agy as
+    the prompt."""
+    generator = AgyCliGenerator({})
+    for cmd in (
+        CLICommand(cli="agy", prompt=prompt),
+        generator.create_command(
+            cli="agy", prompt=prompt, resume=True, session_id="conv-123",
+        ),
+    ):
+        generator._run_agy_cli(cmd)
+        sent_argv = mock_run.call_args[0][0]
+        assert sent_argv[1:4] == [
+            "-p", " " + prompt, "--dangerously-skip-permissions",
+        ]
+        assert prompt not in sent_argv
+
+
 def test_resume_without_session_id_starts_new_conversation(mock_run, sandbox):
     """Without a session ID (turn 1 emitted none), resume starts a new
     conversation. ``--continue`` can attach to another scenario's
