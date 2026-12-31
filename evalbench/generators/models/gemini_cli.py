@@ -8,7 +8,7 @@ import logging
 import re
 import shutil
 import stat
-from typing import NamedTuple, Optional, Union, Dict, List
+from typing import NamedTuple, Optional
 from util import context, safepath
 from util.config import MAX_SETUP_FILE_BYTES
 from util.safepath import SessionPathConfinementError, contained_path
