@@ -307,12 +307,15 @@ class AgentCliGenerator(QueryGenerator):
         timeout: int = PLUGIN_SETUP_TIMEOUT_SECONDS,
         input_text: str | None = None, cwd: str | None = None,
         log_failure: bool = True,
+        user: int | None = None, group: int | None = None,
+        extra_groups: list[int] | None = None,
     ) -> None:
         """Run a setup command without returning its arguments or output."""
         try:
             data = input_text.encode() if input_text is not None else None
             with _capture_setup_stderr(log_failure) as (stderr_fd, tail), subprocess.Popen(
                 cmd, env=env, cwd=cwd, start_new_session=True,
+                user=user, group=group, extra_groups=extra_groups,
                 stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=stderr_fd,
             ) as process:
