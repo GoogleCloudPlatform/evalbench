@@ -17,18 +17,15 @@ def main():
         # Every instance runs this loop, but only the lease holder may write.
         with PrecomputeLease(results_dir) as lease:
             if lease:
-                # Dataset quality runs first because it is cheap and always finishes.
-                # The trends pass makes an LLM call per unprocessed run and gets
-                # SIGKILLed mid-pass on a large backlog, which the try/except below
-                # cannot catch and which would otherwise starve every pass after it.
-                for precompute in (
-                    precompute_dataset_quality.precompute,
-                    precompute_trends.precompute,
-                ):
-                    try:
-                        precompute()
-                    except Exception as e:
-                        print(f"Error in {precompute.__module__}: {e}")
+                # Keep dataset quality independent of the slower trends pass.
+                try:
+                    precompute_dataset_quality.precompute()
+                except Exception as e:
+                    print(f"Error in precompute_dataset_quality: {e}")
+                try:
+                    precompute_trends.precompute(lease=lease)
+                except Exception as e:
+                    print(f"Error in precompute_trends: {e}")
         time.sleep(interval)
 
 

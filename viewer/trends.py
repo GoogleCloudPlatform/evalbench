@@ -101,6 +101,22 @@ def generate_d3_chart(df, x_col, y_col, hue_col, title, ylabel):
     return html
 
 
+def _scored_runs(runs):
+    """Exclude unscored runs only from the AI chart, not the other metrics."""
+    if "ai_score" not in runs:
+        return runs.iloc[:0]
+    scores = pd.to_numeric(runs["ai_score"], errors="coerce")
+    # Without the new writer's attempt count, zero can mean no score.
+    if "ai_attempts" in runs:
+        recorded = pd.to_numeric(runs["ai_attempts"], errors="coerce").notna()
+    else:
+        recorded = False
+    mask = scores.between(0, 100) & (scores.ne(0) | recorded)
+    scored = runs.loc[mask].copy()
+    scored["ai_score"] = scores.loc[mask]
+    return scored
+
+
 def trends_component():
     results_dir = get_results_dir()
 
@@ -116,7 +132,7 @@ def trends_component():
     if os.path.exists(cache_file):
         try:
             df = pd.read_csv(
-                cache_file, usecols=lambda c: c != 'ai_summary'
+                cache_file, usecols=lambda c: c != 'ai_summary', dtype={"job_id": str}
             )
             df = precompute_trends.filter_valid_cache_rows(df)
             logging.info("Loaded trends data from cache.")
@@ -175,7 +191,7 @@ def trends_component():
                         'tokens': tokens,
                         'trajectory': trajectory,
                         'job_id': d,
-                        'ai_score': 0.0
+                        'ai_score': None
                     })
                 except Exception as e:
                     logging.error(f"Error reading data from {d}: {e}")
@@ -386,11 +402,17 @@ def trends_component():
         latency_chart = generate_d3_chart(df, 'run_time', 'latency', 'product_dataset', 'Latency Trend', 'Latency (ms)')
         token_chart = generate_d3_chart(df, 'run_time', 'tokens', 'product_dataset', 'Token Consumption Trend', 'Tokens')
         trajectory_chart = generate_d3_chart(df, 'run_time', 'trajectory', 'product_dataset', 'Trajectory Score Trend', 'Score (%)')
-        ai_score_chart = generate_d3_chart(df, 'run_time', 'ai_score', 'product_dataset', 'AI Score Trend', 'Score')
+        scored_runs = _scored_runs(df)
 
         with me.box(style=me.Style(display="flex", flex_direction="column", gap="16px", width="100%", margin=me.Margin(top="24px"))):
             me.text("AI Score", style=me.Style(font_size="16px", font_weight="600"))
-            me.html(ai_score_chart, mode="sandboxed", style=me.Style(width="100%", height="550px"))
+            if scored_runs.empty:
+                me.text("No AI scores available for these runs.")
+            else:
+                chart = generate_d3_chart(
+                    scored_runs, 'run_time', 'ai_score', 'product_dataset', 'AI Score Trend', 'Score'
+                )
+                me.html(chart, mode="sandboxed", style=me.Style(width="100%", height="550px"))
 
             me.text("Latency", style=me.Style(font_size="16px", font_weight="600"))
             me.html(latency_chart, mode="sandboxed", style=me.Style(width="100%", height="550px"))

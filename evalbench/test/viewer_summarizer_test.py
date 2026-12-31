@@ -293,6 +293,47 @@ class ScoresPromptBoundsTest(unittest.TestCase):
         self.assertTrue(rendered.endswith("... truncated ..."))
 
     @patch("viewer.summarizer.get_summarizer")
+    def test_background_request_sets_transport_timeout_and_disables_retries(self, get_model):
+        with tempfile.TemporaryDirectory() as run_dir:
+            pd.DataFrame({'id': ['one']}).to_csv(os.path.join(run_dir, 'evals.csv'))
+            call = get_model.return_value.client.models.generate_content
+            call.return_value.text = 'General Score: 0'
+            with patch.dict(os.environ, {'GOOGLE_API_KEY': ''}):
+                summary = summarize_eval_scoring(run_dir, timeout_seconds=37)
+
+        self.assertEqual('General Score: 0', summary)
+        call.assert_called_once()
+        options = call.call_args.kwargs['config'].http_options
+        self.assertEqual(37000, options.timeout)
+        self.assertEqual(1, options.retry_options.attempts)
+
+    @patch("viewer.summarizer.get_summarizer")
+    def test_summarize_reads_bounded_scores_rows(self, get_model):
+        with tempfile.TemporaryDirectory() as run_dir:
+            pd.DataFrame({'id': ['one']}).to_csv(os.path.join(run_dir, 'evals.csv'), index=False)
+            pd.DataFrame({
+                'comparator': ['goal_completion'] * (SCORES_MAX_ROWS + 10),
+                'score': [100.0] * (SCORES_MAX_ROWS + 10),
+            }).to_csv(os.path.join(run_dir, 'scores.csv'), index=False)
+            call = get_model.return_value.client.models.generate_content
+            call.return_value.text = 'General Score: 100'
+            read_nrows = []
+            real_read_csv = pd.read_csv
+
+            def spy(path, *args, **kwargs):
+                if str(path).endswith('scores.csv'):
+                    read_nrows.append(kwargs.get('nrows'))
+                return real_read_csv(path, *args, **kwargs)
+
+            with patch.dict(os.environ, {'GOOGLE_API_KEY': ''}), patch.object(
+                pd, 'read_csv', side_effect=spy
+            ):
+                summarize_eval_scoring(run_dir, timeout_seconds=10)
+
+        self.assertEqual([SCORES_MAX_ROWS + 1], read_nrows)
+        self.assertIn('further rows omitted', call.call_args.kwargs['contents'])
+
+    @patch("viewer.summarizer.get_summarizer")
     def test_the_prompt_sent_to_gemini_is_the_bounded_render(self, mock_get_summarizer):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
