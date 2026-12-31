@@ -9,6 +9,7 @@ from google.cloud.bigtable.data.execute_query import (
 from .util import (
     rows_to_dicts,
     get_db_secret,
+    validate_rollback_queries,
     with_cache_execute,
     DatabaseSchema,
 )
@@ -58,8 +59,15 @@ class BigtableDB(DB):
     ) -> Tuple[Any, Any, Any]:
         if query.strip() == "":
             return None, None, None
-        # Note: BT Does not support cache or rollback
-        return self._execute(query, eval_query)
+        if rollback:
+            error = validate_rollback_queries(
+                query, eval_query, dialect="bigtable", read_only=True
+            )
+            if error:
+                return [], [], error
+        # Note: BT Does not support cache or transaction rollback; read-only
+        # queries are validated above when rollback=True.
+        return self._execute(query, eval_query, rollback=rollback)
 
     def _execute_query(self, query: str) -> Tuple[List, Optional[str]]:
         # Helper function to execute a query and return results and error
@@ -84,8 +92,18 @@ class BigtableDB(DB):
         return result, error
 
     def _execute(
-        self, query: str, eval_query: Optional[str] = None
+        self,
+        query: str,
+        eval_query: Optional[str] = None,
+        rollback=False,
     ) -> Tuple[Any, Any, Any]:
+        if rollback:
+            error = validate_rollback_queries(
+                query, eval_query, dialect="bigtable", read_only=True
+            )
+            if error:
+                return [], [], error
+
         def _run_execute(query: str, eval_query: Optional[str] = None):
             # execute the query and eval_query if provided
             result, error = self._execute_query(query)

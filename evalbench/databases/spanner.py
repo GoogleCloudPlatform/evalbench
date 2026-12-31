@@ -17,6 +17,7 @@ from .db import DB
 from .util import (
     rows_to_dicts,
     get_db_secret,
+    validate_rollback_queries,
     with_cache_execute,
     DatabaseSchema,
     Table,
@@ -115,9 +116,20 @@ class SpannerDB(DB):
                             raise RuntimeError(
                                 f"Error in batch statement: {stmt}\nError: {error}")
 
+    def _rollback_dialect(self) -> str:
+        if getattr(self, "dialect_enum", None) == DatabaseDialect.POSTGRESQL:
+            return "postgres"
+        return "spanner"
+
     def execute(self, query, eval_query=None, use_cache=False, rollback=False):
         if query.strip() == "":
             return None, None, None
+        if rollback:
+            error = validate_rollback_queries(
+                query, eval_query, dialect=self._rollback_dialect()
+            )
+            if error:
+                return [], [], error
 
         # Detect DDL
         upper_query = query.strip().upper()
@@ -150,6 +162,12 @@ class SpannerDB(DB):
         return self._execute(query, eval_query, rollback)
 
     def _execute(self, query, eval_query=None, rollback=False):
+        if rollback:
+            error = validate_rollback_queries(
+                query, eval_query, dialect=self._rollback_dialect()
+            )
+            if error:
+                return [], [], error
 
         # Detect INFORMATION_SCHEMA queries which cannot be run in RW transactions
         if "information_schema" in query.lower():
