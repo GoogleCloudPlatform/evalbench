@@ -126,6 +126,19 @@ class TrajectoryMatcherTest(unittest.TestCase):
         self.assertEqual(score, 100.0)
         self.assertIn("empty", explanation)
 
+    def test_none_still_means_no_tools(self):
+        self.assertEqual(_compare(TrajectoryMatcher({}), None, None)[0], 100.0)
+
+    def test_invalid_trajectories_are_not_empty_matches(self):
+        for options in ({}, {"filter_native_tools": False}, {"enforce_order": True}):
+            matcher = TrajectoryMatcher(options)
+            for invalid in ({}, "", False, 0, [None], [" "], [{"name": "s__t"}]):
+                for expected, actual in ((invalid, []), ([], invalid)):
+                    with self.subTest(options=options, expected=expected, actual=actual):
+                        score, explanation = _compare(matcher, expected, actual)
+                        self.assertEqual(score, 0.0)
+                        self.assertIn("Trajectory", explanation)
+
     def test_generation_error_returns_zero(self):
         matcher = TrajectoryMatcher({})
         score, explanation = matcher.compare(

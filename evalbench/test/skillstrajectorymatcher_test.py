@@ -41,6 +41,36 @@ class SkillsTrajectoryMatcherTest(unittest.TestCase):
         self.assertEqual(score, 100.0)
         self.assertIn("Both expected and actual skill lists are empty", explanation)
 
+    def test_non_object_context_or_scenario_is_invalid(self):
+        matcher = SkillsTrajectoryMatcher({})
+        for context in (None, "null", "[]", {"scenario": None}, {"scenario": []}):
+            with self.subTest(context=context):
+                score, message = matcher.compare(
+                    None, None, None, None, None, None, None, None, context, None
+                )
+                self.assertEqual(score, 0.0)
+                self.assertIn("context", message)
+
+    def test_missing_skills_still_mean_no_skills(self):
+        score, _ = _compare(SkillsTrajectoryMatcher({}), None, None)
+        self.assertEqual(score, 100.0)
+
+    def test_invalid_skills_cannot_receive_empty_match_credit(self):
+        for options in ({}, {"allow_extra_skills": True}, {"enforce_order": True}, {"ignore_prefix": "dak:"}):
+            matcher = SkillsTrajectoryMatcher(options)
+            for invalid in ({}, False, "", 0, [None], [" "], [{"name": "skill_a"}]):
+                for expected, actual in ((invalid, []), ([], invalid)):
+                    with self.subTest(options=options, expected=expected, actual=actual):
+                        score, message = _compare(matcher, expected, actual)
+                        self.assertEqual(score, 0.0)
+                        self.assertIn("Skill", message)
+
+    def test_prefix_alone_is_not_a_skill_name(self):
+        matcher = SkillsTrajectoryMatcher({"ignore_prefix": "dak:", "allow_extra_skills": True})
+        score, message = _compare(matcher, [], ["dak:"])
+        self.assertEqual(score, 0.0)
+        self.assertIn("Skill", message)
+
     def test_empty_expected_skills_with_extra_skills_when_allow_extra_false(self):
         matcher = SkillsTrajectoryMatcher({"allow_extra_skills": False})
         score, explanation = _compare(matcher, [], ["dataform_bigquery"])
