@@ -21,6 +21,7 @@ from util import safepath
 from util.config import REDACTED, redact_secrets
 from util.context import rpc_id_var
 from util.redaction import REDACTED_PRIVATE_KEY, REDACTED_TOKEN, redact_text
+from util.safepath import SessionPathConfinementError, contained_path
 from util.sessionmgr import validate_session_id
 
 
@@ -194,6 +195,60 @@ class AgentCliGenerator(QueryGenerator):
             raise AgentSetupError(
                 f"{self.name} {source}: plugin setup failed ({type(e).__name__})"
             ) from None
+
+    @staticmethod
+    def _validate_skill_tree(skill_root: str, *, ignore_dirs: frozenset[str] = frozenset()) -> None:
+        """Allow directories, single-link regular files and internal symlinks to such files."""
+        skill_root = os.path.normpath(skill_root)
+        if os.path.islink(skill_root):
+            raise SessionPathConfinementError("Refusing to copy a symlinked skill directory")
+        real_root = os.path.realpath(skill_root)
+
+        def _on_walk_error(err: OSError) -> None:
+            raise SessionPathConfinementError(
+                "Unable to inspect skill directory"
+            ) from err
+
+        for dirpath, dirnames, filenames in os.walk(
+            real_root, followlinks=False, onerror=_on_walk_error
+        ):
+            # Match the copy exclusions before descending into a local clone's .git directory.
+            if ignore_dirs:
+                dirnames[:] = [name for name in dirnames if name not in ignore_dirs]
+                filenames = [name for name in filenames if name not in ignore_dirs]
+            for entry in (*dirnames, *filenames):
+                entry_path = os.path.join(dirpath, entry)
+                rel_path = os.path.relpath(entry_path, real_root)
+                try:
+                    st = os.lstat(entry_path)
+                except OSError as e:
+                    raise SessionPathConfinementError(
+                        f"Unable to inspect skill entry: {rel_path!r}"
+                    ) from e
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        target_path = contained_path(real_root, rel_path)
+                        st = os.stat(target_path)
+                    except OSError as e:
+                        raise SessionPathConfinementError(
+                            f"Unable to inspect skill symlink target: {rel_path!r}"
+                        ) from e
+                    except ValueError as e:
+                        raise SessionPathConfinementError(
+                            f"Skill directory contains escaping symlink: {rel_path!r}"
+                        ) from e
+                    if not stat.S_ISREG(st.st_mode):
+                        raise SessionPathConfinementError(
+                            f"Skill directory contains non-file symlink target: {rel_path!r}"
+                        )
+                elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    raise SessionPathConfinementError(
+                        f"Skill directory contains unsupported entry: {rel_path!r}"
+                    )
+                if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                    raise SessionPathConfinementError(
+                        f"Skill directory contains a hardlinked file: {rel_path!r}"
+                    )
 
     def _skill_entries(self, skills: object):
         if not isinstance(skills, list):
