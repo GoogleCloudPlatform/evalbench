@@ -323,6 +323,77 @@ def test_parse_review_output_modes_and_loud_failure():
         review_mod.parse_review_output(None, fallback_text="not json at all")
 
 
+def test_review_summary_collapses_scope_and_lists_checks_separately():
+    review = review_mod.ReviewOutput(
+        verdict="Approve pending CI.",
+        classification="EvalService, agent trials, docs",
+        static_checks=["RPC error details", "  ", "Trial numbering\nand logs"],
+        ci_or_unverified=["CI: `pytest`", "CI: `pycodestyle`"],
+    )
+    size = review_mod.ReviewableSize(additions=122, deletions=46, excluded_files=())
+    body = review_mod.format_review_summary(review, size)
+
+    visible, details = body.split("<details>")
+    assert visible.strip() == (
+        "## EvalBench review (static only)\n\n**Verdict:** Approve pending CI."
+    )
+    assert details.startswith("\n<summary>Scope and verification</summary>\n\n")
+    assert "- **Areas:** EvalService, agent trials, docs" in details
+    assert "- **Size:** ~168 hand-written lines (+122 / -46)" in details
+    assert "**Static checks**\n\n- RPC error details\n- Trial numbering and logs" in details
+    assert "**CI or unverified**\n\n- CI: `pytest`\n- CI: `pycodestyle`" in details
+    assert details.endswith("\n\n</details>")
+
+
+def test_review_summary_preserves_code_spans_but_escapes_html_in_prose():
+    review = review_mod.ReviewOutput(
+        verdict="Approve pending CI.",
+        classification="`datasets/<name>/run_config.yaml`",
+        static_checks=["Compare `list<T>` and `` `<name>` `` before </details>"],
+        ci_or_unverified=["Unmatched ` before </details>", r"Escaped \`</details>`"],
+    )
+    size = review_mod.ReviewableSize(additions=1, deletions=0, excluded_files=())
+    body = review_mod.format_review_summary(review, size)
+
+    assert "`datasets/<name>/run_config.yaml`" in body
+    assert "Compare `list<T>` and `` `<name>` `` before &lt;/details>" in body
+    assert "Unmatched ` before &lt;/details>" in body
+    assert r"Escaped \`&lt;/details>`" in body
+    assert body.count("</details>") == 1
+
+
+@pytest.mark.parametrize("note, expected", [
+    (r"\\`foo` </details> `bar`", r"\\`foo` &lt;/details> `bar`"),
+    (r"\`` `</details>`", r"\`` `&lt;/details>`"),
+    (r"\\`a < b`", r"\\`a < b`"),
+    (r"\</details>", "&lt;/details>"),
+    (r"`a < b\` </details>", r"`a < b\` &lt;/details>"),
+])
+def test_detail_text_handles_escapes_outside_code_only(note, expected):
+    assert review_mod._detail_text(note) == expected
+
+
+def test_review_summary_omits_empty_checks_and_keeps_findings_visible():
+    review = review_mod.ReviewOutput(
+        verdict="Request changes.",
+        classification="Scorers </details>",
+        static_checks=["\n"],
+    )
+    comment = review_mod.InlineComment(
+        path="scorer.py", line=12, severity="high", category="broken",
+        body="Empty input causes division by zero.",
+    )
+    size = review_mod.ReviewableSize(additions=1, deletions=0, excluded_files=())
+    body = review_mod.format_review_summary(review, size, rehomed_comments=[comment])
+
+    assert comment.body in body.split("<details>")[0]
+    assert body.count("</details>") == 1
+    assert "Static checks" not in body
+    assert "CI or unverified" not in body
+    assert "test coverage" not in body
+    assert "pycodestyle" not in body
+
+
 def test_submit_review_enforces_comment_event_and_422_fallback():
     client = review_mod.GitHubClient(
         token="test-token",
@@ -381,8 +452,10 @@ def test_submit_review_enforces_comment_event_and_422_fallback():
     assert len(calls) == 2
     assert "comments" in calls[0]
     assert "comments" not in calls[1]
-    assert "### Inline Findings" in calls[1]["body"]
-    assert "evalbench/scorers/a.py:12" in calls[1]["body"]
+    visible = calls[1]["body"].split("<details>")[0]
+    assert "Division by zero when total is 0." in visible
+    assert "### Inline Findings" in visible
+    assert "evalbench/scorers/a.py:12" in visible
     assert result.fell_back_to_summary is True
     assert result.inline_posted_count == 0
     assert result.response["id"] == 999
