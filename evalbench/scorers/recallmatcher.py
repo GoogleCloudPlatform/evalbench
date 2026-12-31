@@ -7,6 +7,7 @@ precision = no. of matching results / no. of expected results
 recall = no. of matching results / no. of generated results
 
 Note: This strategy is only concerned with number of correct results, ordering of the results do not matter.
+It scores 0 if the golden or the generated query had an error, for both score types.
 
 Run configurations:
    1. score_type: Optional
@@ -109,6 +110,10 @@ class RecallMatcher(Comparator):
         generated_error: str,
     ) -> Tuple[float, str]:
         """Implements the scoring logic by using precision or recall."""
+
+        # A failed query has no rows, so it would match an empty result.
+        if golden_error or generated_error:
+            return 0.0, "Golden or generated query had an error."
 
         full_result = self.compute_precision_recall(
             golden_execution_result, generated_execution_result
