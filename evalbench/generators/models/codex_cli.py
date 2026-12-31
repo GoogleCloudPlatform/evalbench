@@ -237,6 +237,7 @@ class CodexCliGenerator(AgentCliGenerator):
 
         # Check the entire path before mkdir can follow an old sandbox link.
         safe_session_path(self.fake_home, self.skills_dir, allow_directory=True)
+        os.makedirs(self.fake_home, exist_ok=True)
         os.makedirs(self.skills_dir, exist_ok=True)
 
         self.env = dict(querygenerator_config.get("env") or {})
