@@ -176,6 +176,8 @@ def _infer_schema(
         # Preserve legacy bqstore behavior: non-int float columns in SUMMARY /
         # SCORES are stored as STRING to avoid int/float schema lock conflicts.
         # Multi-trial suite stats stay floats so BigQuery SQL can aggregate them.
+        # `score` is STRING even if the first batch has only ints, for example
+        # the 0 of each failed judge, because later scores can be fractional.
         fields = [
             bigquery.SchemaField(f.name, "STRING")
             if (
@@ -183,6 +185,7 @@ def _infer_schema(
                 and f.field_type.upper() in ("FLOAT", "FLOAT64")
                 and f.name.lower() not in _SUITE_COLUMNS_LOWER
             )
+            or (store_type == STORETYPE.SCORES and f.name.lower() == "score")
             else f
             for f in fields
         ]
