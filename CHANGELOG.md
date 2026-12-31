@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.25.1](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.25.0...v1.25.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **agent:** stop Claude Code and agy evaluations when plugin setup fails ([#846](https://github.com/GoogleCloudPlatform/evalbench/issues/846)) ([835f7f8](https://github.com/GoogleCloudPlatform/evalbench/commit/835f7f8a290f3ba7c066da23b7c195e5b57f5dac))
+* **agent:** stop Gemini CLI and Codex cases on required setup failures ([#850](https://github.com/GoogleCloudPlatform/evalbench/issues/850)) ([11d1ccb](https://github.com/GoogleCloudPlatform/evalbench/commit/11d1ccbc195bb99cb3289b44cec70d7de55b4516))
+
 ## [1.25.0](https://github.com/GoogleCloudPlatform/evalbench/compare/v1.24.0...v1.25.0) (2026-12-29)
 
 
