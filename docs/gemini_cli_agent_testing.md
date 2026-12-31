@@ -369,10 +369,10 @@ setup:
 
 #### How It Works
 
-1. **Installation**: `GeminiCliGenerator._install_extensions()` calls `gemini extensions install <url> --consent` via the CLI.
-2. **Idempotent Management**: Before installing, EvalBench lists current extensions, removes any that are no longer in the config, and skips already-installed ones.
+1. **Installation**: EvalBench runs `gemini extensions install <source> --consent`. On the server, specify a remote URL, an absolute path inside the session directory, or an installed extension name.
+2. **Version selection**: Append `#ref` to a remote URL to select a Git ref. EvalBench passes `--ref` to Gemini CLI. It reuses a pinned extension only if the recorded source and ref match.
 3. **Headless Compatibility**: Extension manifests with `"sensitive": true` are automatically patched to `"sensitive": false` to avoid keychain requirements in CI/headless environments.
-4. **Settings**: Extension-specific environment variables (from `settings`) are passed during installation and at CLI runtime.
+4. **Settings**: Use the manifest's `envVar` names and string values. EvalBench supplies them at installation and runtime. With `--skip-settings`, it also runs `gemini extensions config` for each setting on every evaluation, even for reused extensions.
 
 #### Example: Cloud SQL PostgreSQL Extension
 
@@ -851,8 +851,9 @@ RuntimeError: MCP Server 'cloud-sql' failed verification
 
 ### Extension Installation Fails
 
-If a requested extension fails to install, the affected case stops before its first turn.
-Each installation has a 300-second timeout. `setup.extensions[0]` identifies the first extension.
+If an installation or a required settings command fails, the affected case stops before its first turn.
+Each installation has a 300-second timeout. Each settings command has a 60-second timeout.
+`setup.extensions[0]` identifies the first extension.
 
 - Check the exit code or timeout in the error message.
 - Verify that `npm` is available and that you can access the extension URL.

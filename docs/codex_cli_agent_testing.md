@@ -403,7 +403,14 @@ setup:
       url: "https://github.com/gemini-cli-extensions/cloud-sql-postgresql.git#0.4.0"
 ```
 
-For `install_from_repo`, EvalBench clones the repository, installs the plugin, and copies any selected skills. Each clone and install has a 120-second timeout.
+For `install_from_repo`, EvalBench clones the repository and validates all selected skills before it installs the plugin or copies any skills.
+Each clone and install has a 120-second timeout.
+
+Use one `marketplace_name` for all plugins in a run. The default is `evalbench-local-marketplace`.
+Plugin names and marketplace names cannot contain `@`.
+To select skills, specify `skill` for one name or `skills` for a nonempty list. Omit the filter to copy all skills.
+If you specify more than one filter, the filters must select the same skills.
+On the server, local skill paths must be absolute paths inside the current session directory.
 
 If setup fails, the affected case stops before its first turn. Check the entry in the error message, such as `setup.skills[0]`.
 Each requested skill needs a `SKILL.md` file. A plugin that only provides MCP servers does not need skills.

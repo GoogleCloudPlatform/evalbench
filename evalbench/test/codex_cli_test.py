@@ -9,7 +9,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generators.models.agent_cli import AgentSetupError
 from generators.models.codex_cli import CodexCliGenerator
-from util.safepath import SessionPathConfinementError
+from util import context
+from util.safepath import SessionConfinementContextError, SessionPathConfinementError
 
 
 @patch('generators.models.codex_cli.subprocess.Popen')
@@ -112,6 +113,12 @@ def test_non_list_skills_stop_setup(codex_sandbox, skills):
 @pytest.mark.parametrize("invalid", [
     {"plugin": ""}, {"plugin": None}, {"plugin": "--help"}, {"plugin_name": False},
     {"config": []}, {"config": False}, {"config": None}, {"config": "private"},
+    {"plugin": "other@repo"}, {"marketplace_name": ""}, {"marketplace_name": None},
+    {"marketplace_name": "bad\x00name"}, {"marketplace_name": "bad@name"},
+    {"skills": []}, {"skills": [""]}, {"skills": [False]}, {"skill_names": None},
+    {"skill_names": "first"}, {"skill": False}, {"name": " "}, {"skills": [], "skill": "first"},
+    {"skill": "first", "name": "second"}, {"skills": ["first"], "skill_names": ["second"]},
+    {"skill": "first", "skills": ["first", "second"]}, {"plugin": "first", "plugin_name": "second"},
 ])
 def test_invalid_plugin_config_stops_before_clone(codex_sandbox, invalid):
     plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git", **invalid}
@@ -124,7 +131,7 @@ def test_invalid_plugin_config_stops_before_clone(codex_sandbox, invalid):
     assert "private" not in str(exc.value)
 
 
-@pytest.mark.parametrize("config", [{"plugin_name": ""}, {"plugin": "--help"}, {"plugin": None}])
+@pytest.mark.parametrize("config", [{"plugin_name": ""}, {"plugin": "--help"}, {"plugin": None}, {"plugin": "invalid@name"}])
 def test_register_rejects_invalid_explicit_plugin_names(codex_sandbox, config):
     generator = CodexCliGenerator({})
     with patch.object(generator, "_run_setup_command") as run:
@@ -132,6 +139,76 @@ def test_register_rejects_invalid_explicit_plugin_names(codex_sandbox, config):
             generator._register_codex_plugin(str(codex_sandbox), config)
     run.assert_not_called()
     assert not generator._marketplace_plugins
+
+
+def test_plugin_name_from_manifest(codex_sandbox):
+    manifest = codex_sandbox / "repo" / ".codex-plugin" / "plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"name":"declared"}')
+    with (
+        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(manifest.parent.parent)),
+        patch.object(CodexCliGenerator, "_run_setup_command") as run,
+    ):
+        CodexCliGenerator({"setup": {"skills": [{"action": "install_from_repo", "url": "https://example.org/repo"}]}})
+    assert run.call_args.args[0][-1] == "declared@evalbench-local-marketplace"
+
+
+@pytest.mark.parametrize("kind", ["invalid", "symlink", "oversized"])
+def test_bad_plugin_manifest_stops_before_install(codex_sandbox, monkeypatch, kind):
+    manifest = codex_sandbox / "repo" / ".codex-plugin" / "plugin.json"
+    manifest.parent.mkdir(parents=True)
+    if kind == "symlink":
+        outside = codex_sandbox / "outside.json"
+        outside.write_text('{"name":"outside"}')
+        manifest.symlink_to(outside)
+    elif kind == "oversized":
+        monkeypatch.setattr("generators.models.codex_cli.MAX_SETUP_FILE_BYTES", 8)
+        manifest.write_text('{"name":"large"}')
+    else:
+        manifest.write_text("{")
+    with (
+        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(manifest.parent.parent)),
+        patch.object(CodexCliGenerator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match=r"setup.skills\[0\].*plugin.json") as exc,
+    ):
+        CodexCliGenerator({"setup": {"skills": [{"action": "install_from_repo", "url": "https://example.org/repo"}]}})
+    assert str(codex_sandbox) not in str(exc.value)
+    run.assert_not_called()
+
+
+def test_second_marketplace_stops_before_second_clone(codex_sandbox):
+    first = {"action": "install_from_repo", "url": "https://example.org/repo", "marketplace_name": "first"}
+    with (
+        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(codex_sandbox)) as clone,
+        patch.object(CodexCliGenerator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match=r"setup.skills\[0\].*marketplace"),
+    ):
+        CodexCliGenerator({"setup": {"mcp_servers": [first], "skills": [dict(first, marketplace_name="second")]}})
+    clone.assert_called_once()
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_registration_restores_marketplace(codex_sandbox, existing):
+    generator = CodexCliGenerator({})
+    manifest = codex_sandbox / ".venv/fake_home_codex/.agents/plugins/marketplace.json"
+    repo = str(codex_sandbox)
+    with patch.object(generator, "_run_setup_command") as run:
+        if existing:
+            generator._register_codex_plugin(repo, {"plugin": "first"})
+            previous = manifest.read_bytes()
+        run.side_effect = AgentSetupError("install failed")
+        with pytest.raises(AgentSetupError):
+            generator._register_codex_plugin(repo, {"plugin": "failed"})
+        if existing:
+            assert manifest.read_bytes() == previous
+        else:
+            assert not manifest.exists()
+        run.side_effect = None
+        generator._register_codex_plugin(repo, {"plugin": "next"})
+    names = [p["name"] for p in json.loads(manifest.read_text())["plugins"]]
+    assert names == (["first", "next"] if existing else ["next"])
+    assert manifest.stat().st_mode & 0o777 == 0o600
 
 
 def test_marketplace_only_contains_plugins_from_current_run(codex_sandbox):
@@ -195,6 +272,11 @@ def test_missing_skill_source_stops_setup(codex_sandbox, setup, source):
     assert "private" not in str(exc.value)
 
 
+def test_missing_absolute_skill_path_reports_entry(codex_sandbox):
+    with pytest.raises(AgentSetupError, match=r"setup.skills\[0\].*directory not found"):
+        CodexCliGenerator({"setup": {"skills": [str(codex_sandbox / "missing")]}})
+
+
 def test_all_requested_skills_must_exist(codex_sandbox):
     skill = codex_sandbox / "skills" / "first"
     skill.mkdir(parents=True)
@@ -212,7 +294,7 @@ def test_plugin_uses_repository_name_and_copies_selected_skill(codex_sandbox):
         skill = repo / "skills" / name
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text(name)
-    plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git", "skill": "second"}
+    plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git", "skill": "second", "skills": ["second"]}
     with (
         patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
         patch.object(CodexCliGenerator, "_run_setup_command"),
@@ -256,11 +338,101 @@ def test_plugin_rejects_symlinks_outside_skills_before_copy(codex_sandbox, link)
     plugin = {"action": "install_from_repo", "url": "https://example.org/repo.git"}
     with (
         patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
-        patch.object(CodexCliGenerator, "_run_setup_command"),
+        patch.object(CodexCliGenerator, "_run_setup_command") as run,
         pytest.raises(SessionPathConfinementError),
     ):
         CodexCliGenerator({"setup": {"skills": [plugin]}})
     assert (dest / "SKILL.md").read_text() == "Previous"
+    run.assert_not_called()
+
+
+def test_validate_all_skills_before_plugin_install_or_copy(codex_sandbox):
+    repo = codex_sandbox / "repo"
+    for name in ("first", "second"):
+        skill = repo / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(name)
+    (skill / "broken").symlink_to("missing")
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo"}
+    with (
+        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(repo)),
+        patch.object(CodexCliGenerator, "_run_setup_command") as run,
+        patch.object(shutil, "copytree") as copy,
+        pytest.raises(SessionPathConfinementError),
+    ):
+        CodexCliGenerator({"setup": {"skills": [entry]}})
+    run.assert_not_called()
+    copy.assert_not_called()
+
+
+@pytest.mark.parametrize("directory", [".", ".codex", ".codex/skills"])
+def test_rejects_symlinked_sandbox_before_mkdir(codex_sandbox, directory):
+    path = codex_sandbox / ".venv/fake_home_codex" / directory
+    path.parent.mkdir(parents=True)
+    outside = codex_sandbox / "outside"
+    outside.mkdir()
+    path.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(SessionPathConfinementError):
+        CodexCliGenerator({})
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("target", [".agents", ".agents/plugins/marketplace.json"])
+def test_marketplace_write_rejects_symlink(codex_sandbox, target):
+    path = codex_sandbox / ".venv/fake_home_codex" / target
+    path.parent.mkdir(parents=True)
+    outside = codex_sandbox / "outside"
+    if target == ".agents":
+        outside.mkdir()
+    else:
+        outside.write_text("keep")
+    path.symlink_to(outside)
+    with (
+        patch.object(CodexCliGenerator, "_clone_plugin_repo", return_value=str(codex_sandbox)),
+        patch.object(CodexCliGenerator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match=r"setup.skills\[0\]"),
+    ):
+        CodexCliGenerator({"setup": {"skills": [{"action": "install_from_repo", "url": "https://example.org/repo"}]}})
+    run.assert_not_called()
+    if outside.is_dir():
+        assert not list(outside.iterdir())
+    else:
+        assert outside.read_text() == "keep"
+
+
+def test_home_skill_fallback_stays_under_skills(codex_sandbox):
+    home = codex_sandbox / "home"
+    (home / ".codex/skills").mkdir(parents=True)
+    (home / ".codex/other").mkdir()
+    (home / ".codex/other/SKILL.md").write_text("other")
+    with patch.dict(os.environ, {"HOME": str(home)}), pytest.raises(SessionPathConfinementError):
+        CodexCliGenerator({"setup": {"skills": ["../other"]}})
+
+
+def test_server_local_skills_require_current_session(codex_sandbox):
+    session = codex_sandbox / "session"
+    skill = session / "first"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("First")
+    context.enable_server_session_confinement()
+    with pytest.raises(SessionConfinementContextError):
+        CodexCliGenerator({"setup": {"skills_dir": str(skill)}})
+    context.confined_session_dir_var.set(str(session))
+    with pytest.raises(SessionPathConfinementError):
+        CodexCliGenerator({"setup": {"skills": [str(codex_sandbox)]}})
+    generator = CodexCliGenerator({"setup": {"skills": [{"action": "copy", "path": str(skill)}]}})
+    assert os.listdir(generator.skills_dir) == ["first"]
+
+
+def test_repository_skill_excludes_git_and_bytecode(codex_sandbox):
+    skill = codex_sandbox / "first"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("First")
+    for name in (".git", "__pycache__"):
+        (skill / name).mkdir()
+        (skill / name / "broken").symlink_to("missing")
+    generator = CodexCliGenerator({"setup": {"skills_dir": str(skill)}})
+    assert os.listdir(os.path.join(generator.skills_dir, "first")) == ["SKILL.md"]
 
 
 def test_skill_copy_failure_stops_setup(codex_sandbox):
