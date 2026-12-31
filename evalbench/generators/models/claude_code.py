@@ -192,7 +192,13 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         self.model = querygenerator_config.get("model")
         self.allowed_tools = querygenerator_config.get("allowed_tools")
 
-        self.setup_config = querygenerator_config.get("setup", {})
+        self.setup_config = querygenerator_config.get("setup") or {}
+        self._settings_path = os.path.join(self.claude_config_dir, "settings.json")
+        self._plugin_state_path = os.path.join(self.claude_config_dir, "evalbench-plugins.json")
+        self._managed_plugins: dict[str, bool | None] = {}
+        # Reset the previous run even when this run requests no plugins.
+        with self._plugin_setup("setup.settings"):
+            self._setup_settings(self.setup_config.get("settings", {}))
         if self.setup_config:
             self._setup()
 
@@ -212,10 +218,6 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         mcp_servers_config = self.setup_config.get("mcp_servers", {})
         if mcp_servers_config:
             self._setup_mcp_servers(mcp_servers_config)
-
-        settings_config = self.setup_config.get("settings", {})
-        if settings_config:
-            self._setup_settings(settings_config)
 
         skills_config = self.setup_config.get("skills", [])
         self._setup_skills(skills_config)
@@ -482,27 +484,47 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         )
         return ""
 
+    def _read_settings(self, path: str, label: str = "Claude settings") -> tuple[str | None, dict]:
+        """Return the original text for rollback and the parsed settings."""
+        try:
+            text = safepath.read_confined_text(self.fake_home, path, max_bytes=MAX_SETUP_FILE_BYTES)
+        except FileNotFoundError:
+            return None, {}
+        except (OSError, ValueError):
+            raise AgentSetupError(f"Cannot read {label}") from None
+        try:
+            settings = json.loads(text)
+        except (ValueError, RecursionError):
+            raise AgentSetupError(f"Invalid {label}") from None
+        if not isinstance(settings, dict):
+            raise AgentSetupError(f"Expected a JSON object in {label}")
+        if path == self._settings_path and not isinstance(settings.get("enabledPlugins", {}), dict):
+            raise AgentSetupError("Expected a JSON object in Claude settings.enabledPlugins")
+        return text, settings
+
     def _setup_settings(self, settings_config: dict):
-        """Writes Claude Code settings.json."""
-        settings_path = os.path.join(self.claude_config_dir, "settings.json")
+        """Restore the plugin flags that EvalBench changed in the previous run."""
+        if not isinstance(settings_config, dict) or not isinstance(settings_config.get("enabledPlugins", {}), dict):
+            raise AgentSetupError("Expected mappings for settings and enabledPlugins")
+        _, managed = self._read_settings(self._plugin_state_path, "EvalBench plugin state")
+        if not managed and not settings_config:
+            return
+        previous, settings = self._read_settings(self._settings_path)
+        enabled = settings.get("enabledPlugins", {})
+        for plugin_id, original in managed.items():
+            if original is not None and original is not False:
+                raise AgentSetupError("Invalid EvalBench plugin state")
+            if enabled.get(plugin_id) is True:
+                if original is None:
+                    del enabled[plugin_id]
+                else:
+                    enabled[plugin_id] = False
 
-        current_settings = {}
-        if os.path.exists(settings_path):
-            try:
-                with open(settings_path, "r") as f:
-                    current_settings = json.load(f)
-            except json.JSONDecodeError as e:
-                logging.warning(
-                    f"Invalid JSON in Claude Code settings at {settings_path}; "
-                    f"proceeding with empty settings. Error: {e}"
-                )
-
-        current_settings.update(settings_config)
-
-        with open(settings_path, "w") as f:
-            json.dump(current_settings, f, indent=2)
-
-        logging.info(f"Claude Code settings written to {settings_path}")
+        settings.update(settings_config)
+        if previous is not None or settings_config:
+            write_owner_only_file(self._settings_path, json.dumps(settings, indent=2), self.fake_home)
+        if managed:
+            write_owner_only_file(self._plugin_state_path, "{}", self.fake_home)
 
     def _setup_skills(self, skills: list):
         """Clones plugin marketplace repos and registers them in settings.json.
@@ -586,20 +608,8 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         if plugin_name not in plugin_names:
             raise AgentSetupError("Requested plugin not found in marketplace.json")
 
-        settings_path = os.path.join(self.claude_config_dir, "settings.json")
-        try:
-            previous = safepath.read_confined_text(
-                self.fake_home, settings_path, max_bytes=MAX_SETUP_FILE_BYTES)
-        except FileNotFoundError:
-            previous = None
-        except (OSError, ValueError):
-            raise AgentSetupError("Cannot read Claude settings") from None
-        try:
-            settings = json.loads(previous) if previous is not None else {}
-        except (ValueError, RecursionError):
-            raise AgentSetupError("Invalid Claude settings") from None
-        if not isinstance(settings, dict):
-            raise AgentSetupError("Expected a JSON object in Claude settings")
+        settings_path = self._settings_path
+        previous, settings = self._read_settings(settings_path)
 
         plugin_id = f"{plugin_name}@{marketplace_name}"
 
@@ -609,7 +619,9 @@ class ClaudeCodeGenerator(AgentCliGenerator):
                 "path": os.path.abspath(marketplace_dir),
             }
         }
-        settings.setdefault("enabledPlugins", {})[plugin_id] = True
+        enabled = settings.setdefault("enabledPlugins", {})
+        original = enabled.get(plugin_id)
+        enabled[plugin_id] = True
 
         if plugin_config:
             settings.setdefault("pluginConfigs", {}).setdefault(
@@ -620,6 +632,12 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         write_owner_only_file(settings_path, json.dumps(settings, indent=2), self.fake_home)
         try:
             self._install_plugin(plugin_id, env)
+            # Record each success in case a later install fails. Never claim
+            # an already enabled plugin or store plugin configuration values.
+            if original is None or original is False:
+                managed = {**self._managed_plugins, plugin_id: original}
+                write_owner_only_file(self._plugin_state_path, json.dumps(managed), self.fake_home)
+                self._managed_plugins = managed
         except BaseException:
             try:
                 if previous is None:

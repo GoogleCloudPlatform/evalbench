@@ -99,6 +99,71 @@ def test_repeated_plugin_setup_reuses_marketplace(marketplace):
         assert json.load(f)["enabledPlugins"] == {"demo@repo": True}
 
 
+@pytest.fixture
+def plugin_repo(marketplace):
+    marketplace.write_text('{"name": "repo", "plugins": ["default", "extra", "manual"]}')
+    with (
+        patch.object(ClaudeCodeGenerator, "_clone_plugin_repo", autospec=True,
+                     return_value=str(marketplace.parent.parent)),
+        patch.object(ClaudeCodeGenerator, "_install_plugin", autospec=True),
+    ):
+        yield {"action": "install_from_repo", "url": "https://example.org/repo"}
+
+
+def _read_settings(generator):
+    with open(os.path.join(generator.claude_config_dir, "settings.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_default_plugin_replaces_previous_selection(plugin_repo):
+    first = ClaudeCodeGenerator({"setup": {
+        "settings": {"theme": "dark", "enabledPlugins": {"keep@other": True}},
+        "skills": [{**plugin_repo, "plugin": "extra"}],
+    }})
+    assert _read_settings(first)["enabledPlugins"] == {"keep@other": True, "extra@repo": True}
+
+    second = ClaudeCodeGenerator({"setup": {"skills": [plugin_repo]}})
+
+    settings = _read_settings(second)
+    assert settings["enabledPlugins"] == {"keep@other": True, "default@repo": True}
+    assert settings["theme"] == "dark"
+
+
+def test_one_run_keeps_both_mcp_and_skill_plugins(plugin_repo):
+    generator = ClaudeCodeGenerator({"setup": {
+        "settings": {"enabledPlugins": {"manual@repo": True}},
+        "mcp_servers": [{**plugin_repo, "plugin": "extra"}],
+        "skills": [plugin_repo],
+    }})
+
+    assert _read_settings(generator)["enabledPlugins"] == {
+        "manual@repo": True, "extra@repo": True, "default@repo": True,
+    }
+
+
+def test_empty_run_restores_explicit_plugin_settings(plugin_repo):
+    first = ClaudeCodeGenerator({"setup": {
+        "settings": {"enabledPlugins": {"default@repo": False, "extra@repo": True}},
+        "skills": [plugin_repo, {**plugin_repo, "plugin": "extra"}],
+    }})
+    assert _read_settings(first)["enabledPlugins"] == {"default@repo": True, "extra@repo": True}
+
+    second = ClaudeCodeGenerator({})
+
+    assert _read_settings(second)["enabledPlugins"] == {"default@repo": False, "extra@repo": True}
+
+
+@pytest.mark.parametrize("settings", [[], {"enabledPlugins": []}])
+def test_invalid_settings_leave_previous_settings_intact(plugin_repo, settings):
+    first = ClaudeCodeGenerator({"setup": {"skills": [plugin_repo]}})
+    previous = _read_settings(first)
+
+    with pytest.raises(AgentSetupError, match=r"setup\.settings.*enabledPlugins"):
+        ClaudeCodeGenerator({"setup": {"settings": settings}})
+
+    assert _read_settings(first) == previous
+
+
 def test_local_plugin_failure_stops_setup(marketplace):
     marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
     config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
