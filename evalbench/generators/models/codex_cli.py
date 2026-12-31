@@ -1,7 +1,14 @@
 from . import mcp_client
-from .agent_cli import AgentCliGenerator, write_owner_only_file
+from .agent_cli import AgentCliGenerator, AgentSetupError, write_owner_only_file
 from .tool_naming import canonical_tool_name
-from util.context import is_server_session_confinement_enabled
+from util.context import confined_session_dir_var, is_server_session_confinement_enabled
+from util.safepath import (
+    SessionConfinementContextError,
+    SessionPathConfinementError,
+    contained_path,
+    read_confined_text,
+    safe_session_path,
+)
 from util.secretauth import (
     PURPOSE_MODEL,
     SecretNotPermittedError,
@@ -18,10 +25,11 @@ import re
 import shutil
 import threading
 import time
-from typing import Optional, Union, Dict, List
-from util.config import InvalidContainerModelError
+from typing import Optional
+from util.config import InvalidContainerModelError, MAX_SETUP_FILE_BYTES
 
 
+_SKILL_IGNORE_DIRS = frozenset({".git", "__pycache__"})
 _SECRET_MANAGER_URL_PREFIX = "secret_manager://"
 API_KEY_ENV_VARS = frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})
 
@@ -227,8 +235,9 @@ class CodexCliGenerator(AgentCliGenerator):
         self.codex_config_dir = os.path.join(self.fake_home, ".codex")
         self.skills_dir = os.path.join(self.codex_config_dir, "skills")
 
+        # Check the entire path before mkdir can follow an old sandbox link.
+        safe_session_path(self.fake_home, self.skills_dir, allow_directory=True)
         os.makedirs(self.fake_home, exist_ok=True)
-        os.makedirs(self.codex_config_dir, exist_ok=True)
         os.makedirs(self.skills_dir, exist_ok=True)
 
         self.env = dict(querygenerator_config.get("env") or {})
@@ -269,6 +278,7 @@ class CodexCliGenerator(AgentCliGenerator):
         self.config_path = os.path.join(self.codex_config_dir, "config.toml")
         self.inline_mcp_servers = {}
         self.enabled_plugins = {}
+        self._marketplace_plugins = {}
         self._gcloud_mcp_scopes = []
         self._remove_stale_auth_json()
         self._setup()
@@ -488,146 +498,132 @@ class CodexCliGenerator(AgentCliGenerator):
             self.inline_mcp_servers.update(mcp_servers_config)
 
         skills_config = self.setup_config.get("skills", [])
-        if skills_config:
-            self._setup_skills(skills_config)
+        self._setup_skills(skills_config)
 
         skills_dir_path = self.setup_config.get("skills_dir")
-        if skills_dir_path:
-            self._setup_skills_from_dir(skills_dir_path)
+        if skills_dir_path is not None:
+            with self._plugin_setup("setup.skills_dir"):
+                self._install_skills_from_source(skills_dir_path, {})
 
         self._write_config_toml()
 
     def _setup_skills(self, skills: list):
         """Installs Codex skills from repo or local path configs."""
-        setup_env = os.environ.copy()
-        setup_env.update(self.env)
-        setup_env.pop("OPENAI_API_KEY", None)
+        for index, skill_config in self._skill_entries(skills):
+            with self._plugin_setup(f"setup.skills[{index}]"):
+                if isinstance(skill_config, str):
+                    self._install_skills_from_source(skill_config, {}, allow_home_lookup=True)
+                elif not isinstance(skill_config, dict):
+                    raise AgentSetupError("Expected a skill path or action mapping")
+                elif skill_config.get("action") == "install_from_repo":
+                    self._install_plugin_from_repo(skill_config)
+                elif skill_config.get("action") in ("copy", "link", "install"):
+                    # Even for links, Codex needs a real SKILL.md in the sandbox.
+                    self._install_skills_from_source(skill_config.get("path"), skill_config)
+                else:
+                    raise AgentSetupError("Expected a skill action: install_from_repo, copy, link, or install")
 
+    def _install_mcp_servers_from_repo(self, mcp_servers: list):
+        """Installs plugins that bundle MCP servers and optionally skills."""
+        for index, config in enumerate(mcp_servers):
+            with self._plugin_setup(f"setup.mcp_servers[{index}]"):
+                if not isinstance(config, dict) or config.get("action") != "install_from_repo":
+                    raise AgentSetupError("Expected an install_from_repo MCP plugin entry")
+                self._install_plugin_from_repo(config)
+
+    @staticmethod
+    def _cli_prefix(cli: str) -> list[str]:
+        """Use the same Codex executable for plugin setup and agent turns."""
+        if cli.startswith("@") or "/" in cli:
+            return ["npm", "exec", "--yes", cli, "--"]
+        return [cli]
+
+    def _plugin_env(self) -> dict:
+        env = os.environ.copy()
+        env.update(self.env)
+        for key in API_KEY_ENV_VARS:
+            env.pop(key, None)
+        return env
+
+    @staticmethod
+    def _validate_plugin_name(name: object, kind: str = "plugin") -> None:
+        if not isinstance(name, str) or not name.strip() or name.startswith("-") or "\x00" in name or "@" in name:
+            raise AgentSetupError(f"Invalid Codex {kind} name")
+
+    def _marketplace_name(self, config: dict) -> str:
+        name = config.get("marketplace_name", "evalbench-local-marketplace")
+        self._validate_plugin_name(name, "marketplace")
+        # Codex reads one marketplace.json per sandbox.
+        if self._marketplace_plugins and name not in self._marketplace_plugins:
+            raise AgentSetupError("Use one Codex marketplace per run")
+        return name
+
+    @staticmethod
+    def _skill_filter(config: dict) -> set[str] | None:
+        """Omitting the filter selects every skill. An empty filter is invalid."""
+        wanted = None
+        for key in ("skills", "skill_names", "skill", "name"):
+            if key not in config:
+                continue
+            names = [config[key]] if key in ("skill", "name") else config[key]
+            if not isinstance(names, list) or not names or not all(
+                isinstance(name, str) and name.strip() and "\x00" not in name and "/" not in name
+                and name not in (".", "..") for name in names
+            ):
+                raise AgentSetupError(f"Invalid '{key}' skill filter")
+            selection = set(names)
+            if wanted is not None and selection != wanted:
+                raise AgentSetupError("Conflicting Codex skill filters")
+            wanted = selection
+        return wanted
+
+    def _configured_plugin_name(self, config: dict) -> str | None:
+        name = None
+        for key in ("plugin_name", "plugin"):
+            if key not in config:
+                continue
+            self._validate_plugin_name(config[key])
+            if name is not None and config[key] != name:
+                raise AgentSetupError("Conflicting Codex plugin names")
+            name = config[key]
+        return name
+
+    def _install_plugin_from_repo(self, config: dict):
+        self._configured_plugin_name(config)
+        options = config.get("config", {})
+        if not isinstance(options, dict):
+            raise AgentSetupError("Expected a plugin configuration mapping")
+
+        self._marketplace_name(config)
+        wanted = self._skill_filter(config)
         plugins_dir = os.path.join(self.codex_config_dir, "plugins")
-        os.makedirs(plugins_dir, exist_ok=True)
+        repo_dir = self._clone_plugin_repo(config.get("url"), plugins_dir, self._plugin_env())
+        skills = self._validated_skills(repo_dir, wanted, allow_empty=True)
+        plugin_id = self._register_codex_plugin(repo_dir, config)
+        self._copy_skills(skills)
+        self.enabled_plugins.setdefault(plugin_id, {}).update(options)
 
-        for skill_config in skills:
-            if isinstance(skill_config, str):
-                self._setup_single_skill_from_path(skill_config)
-                continue
-            if not isinstance(skill_config, dict):
-                logging.warning(f"Unsupported skill config: {skill_config}")
-                continue
-
-            action = skill_config.get("action")
-            url = skill_config.get("url")
-            path = skill_config.get("path")
-
-            if action == "install_from_repo" and url:
-                repo_dir = self._clone_extension_repo(url, plugins_dir, setup_env)
-                if repo_dir:
-                    self._register_codex_plugin(repo_dir, skill_config)
-                    plugin_name = skill_config.get("plugin_name") or skill_config.get("plugin") or self._read_codex_plugin_name(repo_dir)
-                    if not plugin_name:
-                        plugin_name = os.path.basename(os.path.abspath(repo_dir))
-                    marketplace_name = skill_config.get("marketplace_name", "evalbench-local-marketplace")
-                    plugin_id = f"{plugin_name}@{marketplace_name}"
-                    # Enable the plugin in config.toml. Even for skills-only plugins,
-                    # this is safe and ensures any plugin-specific configuration is passed
-                    # to the plugin context, and matches the behavior of _install_mcp_servers_from_repo.
-                    self.enabled_plugins.setdefault(plugin_id, {}).update(skill_config.get("config", {}) or {})
-                    self._install_skills_from_source(repo_dir, skill_config)
-            elif action in ("copy", "link", "install") and path:
-                # Materialize the skill instead of symlinking so Codex sees a
-                # real SKILL.md inside the sandboxed home.
-                self._install_skills_from_source(path, skill_config)
-            else:
-                logging.warning(
-                    f"Unsupported skill config: {skill_config}. "
-                    "Use 'action: install_from_repo' with 'url', or 'action: copy' with 'path'.")
-
-    def _setup_skills_from_dir(self, skills_dir_path: str):
-        if not os.path.isdir(skills_dir_path):
-            logging.warning(f"Skills directory not found: {skills_dir_path}")
-            return
-        self._install_skills_from_source(skills_dir_path, {})
-
-    def _setup_single_skill_from_path(self, skill_path: str):
-        if os.path.isdir(skill_path):
-            self._install_skills_from_source(skill_path, {})
-            return
-
-        real_skill_path = os.path.join(
-            self.real_home, ".codex", "skills", skill_path)
-        if os.path.isdir(real_skill_path):
-            self._install_skills_from_source(real_skill_path, {})
-        else:
-            logging.warning(
-                f"Requested Codex skill '{skill_path}' was not found as a path "
-                f"or under {os.path.join(self.real_home, '.codex', 'skills')}.")
-
-    def _clone_extension_repo(
-        self, url: str, plugins_dir: str, env: dict
-    ) -> str | None:
-        """Clones an extension/plugin repo. Supports `<url>#<tag>`."""
-        clone_url, _, version_tag = url.partition("#")
-        repo_name = re.sub(r"\.git$", "", clone_url.rstrip("/").split("/")[-1])
-        clone_target = os.path.join(plugins_dir, repo_name)
-        if os.path.exists(clone_target):
-            shutil.rmtree(clone_target)
-
-        cmd = ["git", "clone", "--depth", "1"]
-        if version_tag:
-            cmd.extend(["--branch", version_tag])
-        cmd.extend([clone_url, clone_target])
-
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, check=False,
-                env=env, timeout=120,
-            )
-            if result.returncode != 0:
-                logging.error(
-                    f"Failed to clone repo '{url}': {result.stderr.strip()}")
-                return None
-            logging.info(f"Cloned Codex extension '{url}' to {clone_target}")
-            return clone_target
-        except subprocess.TimeoutExpired:
-            logging.error(f"Cloning repo '{url}' timed out")
-            return None
-
-    def _register_codex_plugin(self, repo_dir: str, skill_config: dict):
+    def _register_codex_plugin(self, repo_dir: str, skill_config: dict) -> str:
         """Registers a local Codex plugin marketplace entry for cloned repos."""
-        plugin_name = skill_config.get("plugin_name") or skill_config.get("plugin") or self._read_codex_plugin_name(repo_dir)
-        if not plugin_name:
-            plugin_name = os.path.basename(os.path.abspath(repo_dir))
+        plugin_name = self._configured_plugin_name(skill_config)
+        if plugin_name is None:
+            plugin_name = self._read_codex_plugin_name(repo_dir) or os.path.basename(os.path.abspath(repo_dir))
+            self._validate_plugin_name(plugin_name)
 
-        marketplace_name = skill_config.get(
-            "marketplace_name", "evalbench-local-marketplace")
+        marketplace_name = self._marketplace_name(skill_config)
         display_name = skill_config.get(
             "marketplace_display_name", "EvalBench Local Skills")
 
-        plugins_dir = os.path.join(self.fake_home, ".agents", "plugins")
-        os.makedirs(plugins_dir, exist_ok=True)
-        marketplace_path = os.path.join(plugins_dir, "marketplace.json")
-
-        marketplace = {
-            "name": marketplace_name,
-            "interface": {"displayName": display_name},
-            "plugins": [],
-        }
-        if os.path.exists(marketplace_path):
-            try:
-                with open(marketplace_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    marketplace.update(loaded)
-                    marketplace.setdefault("plugins", [])
-            except (json.JSONDecodeError, OSError) as e:
-                logging.warning(
-                    f"Failed to read Codex marketplace at {marketplace_path}: {e}")
+        marketplace_path = os.path.join(self.fake_home, ".agents", "plugins", "marketplace.json")
+        # Stage only this run's plugins until Codex accepts the new entry.
+        plugins = self._marketplace_plugins.get(marketplace_name, {}).copy()
 
         # Compute path relative to fake_home so that it works as a local marketplace source
         rel_path = os.path.relpath(os.path.abspath(repo_dir), self.fake_home)
         if not (rel_path.startswith("./") or rel_path.startswith("../") or rel_path.startswith("/")):
             rel_path = f"./{rel_path}"
 
-        entry = {
+        plugins[plugin_name] = {
             "name": plugin_name,
             "source": {
                 "source": "local",
@@ -640,132 +636,131 @@ class CodexCliGenerator(AgentCliGenerator):
             "category": skill_config.get("category", "Database"),
         }
 
-        marketplace["plugins"] = [
-            p for p in marketplace.get("plugins", [])
-            if not isinstance(p, dict) or p.get("name") != plugin_name
-        ]
-        marketplace["plugins"].append(entry)
+        marketplace = {
+            "name": marketplace_name,
+            "interface": {"displayName": display_name},
+            "plugins": list(plugins.values()),
+        }
 
-        with open(marketplace_path, "w", encoding="utf-8") as f:
-            json.dump(marketplace, f, indent=2)
-
-        logging.info(
-            f"Registered Codex plugin '{plugin_name}' in {marketplace_path}")
-
-        # Install the plugin via Codex CLI so it changes status from 'not installed' to 'installed, enabled'
-        cmd = ["npm", "exec", "--yes", self.codex_cli_version, "--", "plugin", "add", f"{plugin_name}@{marketplace_name}"]
         try:
-            setup_env = os.environ.copy()
-            setup_env.update(self.env)
-            setup_env.pop("OPENAI_API_KEY", None)
-            result = subprocess.run(cmd, env=setup_env, check=False, capture_output=True, text=True)
-            if result.returncode == 0:
-                logging.info(f"Successfully installed Codex plugin '{plugin_name}@{marketplace_name}'")
-            else:
-                logging.error(f"Failed to install Codex plugin '{plugin_name}@{marketplace_name}': {result.stderr.strip()}")
-        except Exception as e:
-            logging.error(f"Error executing plugin installation command: {e}")
+            previous = read_confined_text(self.fake_home, marketplace_path, max_bytes=MAX_SETUP_FILE_BYTES)
+        except FileNotFoundError:
+            previous = None
+        except (OSError, ValueError):
+            raise AgentSetupError("Cannot read Codex marketplace") from None
+
+        plugin_id = f"{plugin_name}@{marketplace_name}"
+        cmd = self._cli_prefix(self.codex_cli_version) + ["plugin", "add", plugin_id]
+        write_owner_only_file(marketplace_path, json.dumps(marketplace, indent=2), self.fake_home)
+        try:
+            self._run_setup_command(cmd, "Plugin installation", self._plugin_env(), cwd=self.fake_home)
+        except BaseException:
+            try:
+                if previous is None:
+                    os.unlink(safe_session_path(self.fake_home, marketplace_path))
+                else:
+                    write_owner_only_file(marketplace_path, previous, self.fake_home)
+            except (OSError, ValueError):
+                logging.warning("Could not restore the Codex marketplace after installation failed")
+            raise
+        self._marketplace_plugins[marketplace_name] = plugins
+        logging.info("Installed Codex plugin")
+        return plugin_id
 
     @staticmethod
     def _read_codex_plugin_name(repo_dir: str) -> str:
         plugin_json_path = os.path.join(repo_dir, ".codex-plugin", "plugin.json")
-        if not os.path.exists(plugin_json_path):
-            return ""
         try:
-            with open(plugin_json_path, "r", encoding="utf-8") as f:
-                plugin_data = json.load(f)
-            return plugin_data.get("name", "") if isinstance(plugin_data, dict) else ""
-        except (json.JSONDecodeError, OSError) as e:
-            logging.warning(f"Failed to read {plugin_json_path}: {e}")
+            text = read_confined_text(repo_dir, plugin_json_path, max_bytes=MAX_SETUP_FILE_BYTES)
+            plugin_data = json.loads(text)
+        except FileNotFoundError:
             return ""
+        except (OSError, ValueError, RecursionError):
+            raise AgentSetupError("Cannot read a valid .codex-plugin/plugin.json") from None
+        if not isinstance(plugin_data, dict):
+            raise AgentSetupError("Expected a JSON object in .codex-plugin/plugin.json")
+        return plugin_data.get("name", "")
 
-    def _install_skills_from_source(self, source_dir: str, skill_config: dict):
-        """Copies one or more SKILL.md folders into ~/.codex/skills."""
-        source_dir = os.path.abspath(source_dir)
-        skill_names = skill_config.get("skills") or skill_config.get("skill_names")
-        single_skill = skill_config.get("skill") or skill_config.get("name")
-        if single_skill and not skill_names:
-            skill_names = [single_skill]
+    def _install_skills_from_source(self, source_dir: str, skill_config: dict, *, allow_home_lookup: bool = False):
+        """Resolve a local skill path. Only local runs can search the user's home."""
+        if not isinstance(source_dir, str) or not source_dir.strip() or "\x00" in source_dir:
+            raise AgentSetupError("Skill directory not found")
+        session_dir = confined_session_dir_var.get()
+        if session_dir is not None or is_server_session_confinement_enabled():
+            if session_dir is None:
+                raise SessionConfinementContextError("A session directory is required for local Codex skills")
+            source_dir = safe_session_path(session_dir, source_dir, allow_directory=True)
+        elif allow_home_lookup and not os.path.isabs(source_dir) and not os.path.isdir(source_dir):
+            # Only a single name can fall back to the home skills directory.
+            # Check the original path before contained_path resolves symlinks.
+            if source_dir in (".", "..") or "/" in source_dir or "\\" in source_dir:
+                raise SessionPathConfinementError("Invalid Codex skill name")
+            skills_root = os.path.join(self.real_home, ".codex", "skills")
+            if os.path.islink(os.path.join(skills_root, source_dir)):
+                raise SessionPathConfinementError("Refusing to copy a symlinked Codex skill")
+            try:
+                source_dir = contained_path(skills_root, source_dir)
+            except ValueError:
+                raise SessionPathConfinementError("Invalid Codex skill name") from None
+        self._copy_skills(self._validated_skills(os.path.abspath(source_dir), self._skill_filter(skill_config)))
 
+    def _validated_skills(self, source_dir: str, wanted: set[str] | None, *, allow_empty: bool = False) -> list[str]:
+        """Validate the entire selection before registration or replacement."""
+        if not os.path.isdir(source_dir):
+            raise AgentSetupError("Skill directory not found")
+        if os.path.islink(source_dir):
+            raise SessionPathConfinementError("Refusing to use a symlinked skills directory")
         candidates = self._find_skill_dirs(source_dir)
-        if skill_names:
-            wanted = set(skill_names)
-            candidates = [
-                path for path in candidates
-                if os.path.basename(path) in wanted
-            ]
-
-        if not candidates:
-            logging.warning(f"No Codex skills found in {source_dir}")
-            return
+        if wanted is not None:
+            candidates = [path for path in candidates if os.path.basename(path) in wanted]
+            if len(candidates) != len(wanted):
+                raise AgentSetupError("Requested skill not found. Check the skill name and SKILL.md file.")
+        # A plugin can provide only MCP servers, with no skills to copy.
+        elif not candidates and not allow_empty:
+            raise AgentSetupError("No skills found. Check for a SKILL.md file.")
 
         for skill_dir in candidates:
-            skill_name = os.path.basename(os.path.abspath(skill_dir))
-            destination = os.path.join(self.skills_dir, skill_name)
-            if os.path.exists(destination):
-                shutil.rmtree(destination)
-            try:
-                shutil.copytree(
-                    skill_dir,
-                    destination,
-                    ignore=shutil.ignore_patterns(".git", "__pycache__"),
-                )
-                logging.info(
-                    f"Installed Codex skill '{skill_name}' to {destination}")
-            except Exception as e:
-                logging.error(f"Failed to install Codex skill {skill_name}: {e}")
+            self._validate_skill_tree(skill_dir, ignore_dirs=_SKILL_IGNORE_DIRS)
+        return candidates
+
+    def _copy_skills(self, skills: list[str]) -> None:
+        safe_session_path(self.fake_home, self.skills_dir, allow_directory=True)
+        for skill_dir in skills:
+            destination = os.path.join(self.skills_dir, os.path.basename(skill_dir))
+            if (
+                not os.path.islink(destination)
+                and os.path.isdir(destination)
+                and os.path.samefile(skill_dir, destination)
+            ):
+                continue
+            self._remove_setup_target(destination)
+            shutil.copytree(
+                skill_dir,
+                destination,
+                ignore=shutil.ignore_patterns(*_SKILL_IGNORE_DIRS),
+            )
+            logging.info("Installed Codex skill")
 
     @staticmethod
     def _find_skill_dirs(source_dir: str) -> list[str]:
-        if os.path.exists(os.path.join(source_dir, "SKILL.md")):
+        if os.path.isfile(os.path.join(source_dir, "SKILL.md")):
             return [source_dir]
 
         skills_root = os.path.join(source_dir, "skills")
+        if os.path.islink(skills_root):
+            raise SessionPathConfinementError("Refusing to use a symlinked skills directory")
         if os.path.isdir(skills_root):
             return [
                 os.path.join(skills_root, entry)
                 for entry in sorted(os.listdir(skills_root))
-                if os.path.exists(os.path.join(skills_root, entry, "SKILL.md"))
+                if os.path.isfile(os.path.join(skills_root, entry, "SKILL.md"))
             ]
 
         return [
             os.path.join(source_dir, entry)
             for entry in sorted(os.listdir(source_dir))
-            if os.path.exists(os.path.join(source_dir, entry, "SKILL.md"))
+            if os.path.isfile(os.path.join(source_dir, entry, "SKILL.md"))
         ]
-
-    def _install_mcp_servers_from_repo(self, mcp_servers: list):
-        """Clones plugin repositories that bundle MCP servers and enables them."""
-        setup_env = os.environ.copy()
-        setup_env.update(self.env)
-        setup_env.pop("OPENAI_API_KEY", None)
-
-        plugins_dir = os.path.join(self.codex_config_dir, "plugins")
-        os.makedirs(plugins_dir, exist_ok=True)
-
-        for mcp_config in mcp_servers:
-            if not isinstance(mcp_config, dict):
-                logging.warning(f"Unsupported MCP server config: {mcp_config}")
-                continue
-            action = mcp_config.get("action")
-            url = mcp_config.get("url")
-            if action != "install_from_repo" or not url:
-                logging.warning(
-                    f"Unsupported MCP server config: {mcp_config}. When "
-                    "'mcp_servers' is a list, each entry must use "
-                    "'action: install_from_repo' with 'url'.")
-                continue
-            repo_dir = self._clone_extension_repo(url, plugins_dir, setup_env)
-            if repo_dir:
-                plugin_name = mcp_config.get("plugin") or self._read_codex_plugin_name(repo_dir)
-                if not plugin_name:
-                    plugin_name = os.path.basename(os.path.abspath(repo_dir))
-                self._register_codex_plugin(repo_dir, mcp_config)
-                self._install_skills_from_source(repo_dir, mcp_config)
-
-                marketplace_name = mcp_config.get("marketplace_name", "evalbench-local-marketplace")
-                plugin_id = f"{plugin_name}@{marketplace_name}"
-                self.enabled_plugins.setdefault(plugin_id, {}).update(mcp_config.get("config", {}) or {})
 
     def _write_config_toml(self):
         """Writes Codex CLI's `config.toml` with MCP server declarations.
@@ -1133,12 +1128,7 @@ class CodexCliGenerator(AgentCliGenerator):
             if token:
                 env[self._GCLOUD_MCP_TOKEN_ENV] = token
 
-        # Pin a specific npm version when the spec looks like an npm package.
-        cli = cli_cmd.cli
-        if cli.startswith("@") or "/" in cli:
-            command = ["npm", "exec", "--yes", cli, "--"]
-        else:
-            command = [cli]
+        command = self._cli_prefix(cli_cmd.cli)
 
         # Sandbox and profile flags belong to `exec`, not its `resume`
         # subcommand. Keep the prompt after the option delimiter in both modes.

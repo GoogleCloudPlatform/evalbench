@@ -400,15 +400,22 @@ You can specify skills to install in the `setup` section of your model configura
 setup:
   skills:
     - action: install_from_repo
-      url: "https://github.com/gemini-cli-extensions/cloud-sql-postgresql.git"
+      url: "https://github.com/gemini-cli-extensions/cloud-sql-postgresql.git#0.4.0"
 ```
 
-The generator will:
-1. Clone the repository into `<fake_home>/.codex/plugins/`
-2. Register the plugin in `<fake_home>/.codex/plugins/marketplace.json`
-3. Install the individual skills into `<fake_home>/.codex/skills/`
+For `install_from_repo`, EvalBench clones the repository and validates all selected skills before it installs the plugin or copies any skills.
+Each clone and install has a 120-second timeout.
 
-These skills are then available for the Codex agent to use during the evaluation turns.
+Use one `marketplace_name` for all plugins in a run. The default is `evalbench-local-marketplace`.
+Plugin names and marketplace names cannot contain `@`.
+To select skills, specify `skill` for one name or `skills` for a nonempty list. Omit the filter to copy all skills.
+If you specify more than one filter, the filters must select the same skills.
+On the server, local skill paths must be absolute paths inside the current session directory.
+For local runs, a skill name under `~/.codex/skills` must identify a directory, not a symlink.
+Unsupported skill or MCP plugin actions stop setup.
+
+If setup fails, the affected case stops before its first turn. Check the entry in the error message, such as `setup.skills[0]`.
+Each requested skill needs a `SKILL.md` file. A plugin that only provides MCP servers does not need skills.
 
 ---
 
