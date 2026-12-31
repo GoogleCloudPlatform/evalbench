@@ -411,6 +411,8 @@ Plugin names and marketplace names cannot contain `@`.
 To select skills, specify `skill` for one name or `skills` for a nonempty list. Omit the filter to copy all skills.
 If you specify more than one filter, the filters must select the same skills.
 On the server, local skill paths must be absolute paths inside the current session directory.
+For local runs, a skill name under `~/.codex/skills` must identify a directory, not a symlink.
+Unsupported skill or MCP plugin actions stop setup.
 
 If setup fails, the affected case stops before its first turn. Check the entry in the error message, such as `setup.skills[0]`.
 Each requested skill needs a `SKILL.md` file. A plugin that only provides MCP servers does not need skills.

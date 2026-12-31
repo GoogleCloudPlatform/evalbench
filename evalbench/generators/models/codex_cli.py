@@ -514,22 +514,21 @@ class CodexCliGenerator(AgentCliGenerator):
                 if isinstance(skill_config, str):
                     self._install_skills_from_source(skill_config, {}, allow_home_lookup=True)
                 elif not isinstance(skill_config, dict):
-                    logging.warning("Unsupported Codex skill config at setup.skills[%d]", index)
+                    raise AgentSetupError("Expected a skill path or action mapping")
                 elif skill_config.get("action") == "install_from_repo":
                     self._install_plugin_from_repo(skill_config)
                 elif skill_config.get("action") in ("copy", "link", "install"):
                     # Even for links, Codex needs a real SKILL.md in the sandbox.
                     self._install_skills_from_source(skill_config.get("path"), skill_config)
                 else:
-                    logging.warning("Unsupported Codex skill action at setup.skills[%d]", index)
+                    raise AgentSetupError("Expected a skill action: install_from_repo, copy, link, or install")
 
     def _install_mcp_servers_from_repo(self, mcp_servers: list):
         """Installs plugins that bundle MCP servers and optionally skills."""
         for index, config in enumerate(mcp_servers):
-            if not isinstance(config, dict) or config.get("action") != "install_from_repo":
-                logging.warning("Unsupported Codex MCP config at setup.mcp_servers[%d]", index)
-                continue
             with self._plugin_setup(f"setup.mcp_servers[{index}]"):
+                if not isinstance(config, dict) or config.get("action") != "install_from_repo":
+                    raise AgentSetupError("Expected an install_from_repo MCP plugin entry")
                 self._install_plugin_from_repo(config)
 
     @staticmethod
@@ -692,8 +691,15 @@ class CodexCliGenerator(AgentCliGenerator):
                 raise SessionConfinementContextError("A session directory is required for local Codex skills")
             source_dir = safe_session_path(session_dir, source_dir, allow_directory=True)
         elif allow_home_lookup and not os.path.isabs(source_dir) and not os.path.isdir(source_dir):
+            # Only a single name can fall back to the home skills directory.
+            # Check the original path before contained_path resolves symlinks.
+            if source_dir in (".", "..") or "/" in source_dir or "\\" in source_dir:
+                raise SessionPathConfinementError("Invalid Codex skill name")
+            skills_root = os.path.join(self.real_home, ".codex", "skills")
+            if os.path.islink(os.path.join(skills_root, source_dir)):
+                raise SessionPathConfinementError("Refusing to copy a symlinked Codex skill")
             try:
-                source_dir = contained_path(os.path.join(self.real_home, ".codex", "skills"), source_dir)
+                source_dir = contained_path(skills_root, source_dir)
             except ValueError:
                 raise SessionPathConfinementError("Invalid Codex skill name") from None
         self._copy_skills(self._validated_skills(os.path.abspath(source_dir), self._skill_filter(skill_config)))

@@ -369,8 +369,7 @@ class GeminiCliGenerator(AgentCliGenerator):
                     self._setup_skill_action(skill_config, setup_env)
                     continue
                 if not isinstance(skill_config, str):
-                    logging.warning("Unsupported skill config at setup.skills[%d]", index)
-                    continue
+                    raise AgentSetupError("Expected a skill name or action mapping")
 
                 skill_name = skill_config
                 real_skill_path, fake_skill_path = (
@@ -411,12 +410,11 @@ class GeminiCliGenerator(AgentCliGenerator):
         if action == "link":
             target = skill.get("path")
         elif action == "install":
-            target = skill.get("path") or skill.get("name")
+            target = skill.get("path", skill.get("name"))
         elif action in ("enable", "disable", "uninstall"):
             target = skill.get("name")
         else:
-            logging.warning("Unsupported skill action")
-            return
+            raise AgentSetupError("Expected a skill action: link, install, enable, disable, or uninstall")
 
         required = action in ("install", "link", "enable")
         if not self._valid_setup_target(target):
@@ -424,6 +422,17 @@ class GeminiCliGenerator(AgentCliGenerator):
                 raise AgentSetupError(f"Skill {action} requires a valid target")
             logging.warning("Skipping skill %s without a valid target", action)
             return
+
+        if action in ("install", "link"):
+            session = context.confined_session_dir_var.get()
+            if session is not None or context.is_server_session_confinement_enabled():
+                if not session:
+                    raise safepath.SessionConfinementContextError(
+                        "A session directory is required for Gemini skill setup")
+                # Gemini treats every non-Git install source as a local path,
+                # even when the model config supplies it through `name`.
+                if action == "link" or not target.startswith(("git@", "http://", "https://")):
+                    target = safepath.safe_session_path(session, target, allow_directory=True)
 
         cmd = [
             "npm", "exec", "--yes", self.gemini_cli_version, "--", "skills", action, target,

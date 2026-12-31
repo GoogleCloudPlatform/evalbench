@@ -445,10 +445,13 @@ setup:
 | Action | Required Fields | Description |
 |--------|----------------|-------------|
 | `link` | `path` | Creates a symlink to a local skill directory. Runs `gemini skills link <path> --consent`. |
-| `install` | `name` or `path` | Installs a skill from a registry or path. Runs `gemini skills install <target> --consent`. |
+| `install` | `name` or `path` | Installs a skill from a Git URL or local path. Runs `gemini skills install <target> --consent`. |
 | `enable` | `name` | Enables a previously installed skill. |
 | `disable` | `name` | Disables a skill without uninstalling it. |
 | `uninstall` | `name` | Removes a skill. |
+
+On the server, local `link` and `install` sources must be absolute paths inside the current session directory.
+This applies to both `path` and `name`. Unsupported skill actions stop setup.
 
 #### How It Works
 

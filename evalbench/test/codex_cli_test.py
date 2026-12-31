@@ -400,6 +400,41 @@ def test_marketplace_write_rejects_symlink(codex_sandbox, target):
         assert outside.read_text() == "keep"
 
 
+@pytest.mark.parametrize("section, entry", [
+    ("skills", None), ("skills", {}), ("skills", {"action": "install_repo"}),
+    ("mcp_servers", "invalid"), ("mcp_servers", {"action": "install_repo"}),
+])
+def test_unsupported_setup_entry_stops_before_install(codex_sandbox, section, entry):
+    valid = {"action": "install_from_repo", "url": "https://example.org/repo.git"}
+    with (
+        patch.object(CodexCliGenerator, "_install_plugin_from_repo") as install,
+        pytest.raises(AgentSetupError, match=rf"setup\.{section}\[0\]"),
+    ):
+        CodexCliGenerator({"setup": {section: [entry, valid]}})
+    install.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["alias", "alias/", "group/skill", "group/../skill"])
+def test_home_skill_fallback_rejects_links_and_nested_names(codex_sandbox, name):
+    root = codex_sandbox / ".codex" / "skills"
+    for path in (root / "skill", root / "group" / "skill"):
+        path.mkdir(parents=True)
+        (path / "SKILL.md").write_text("skill")
+    (root / "alias").symlink_to(root / "skill")
+    with pytest.raises(SessionPathConfinementError):
+        CodexCliGenerator({"setup": {"skills": [name]}})
+    assert not (codex_sandbox / ".venv/fake_home_codex/.codex/skills/skill").exists()
+
+
+def test_home_skill_fallback_copies_named_directory(codex_sandbox):
+    skill = codex_sandbox / ".codex" / "skills" / "wanted"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("wanted")
+    gen = CodexCliGenerator({"setup": {"skills": ["wanted"]}})
+    with open(os.path.join(gen.skills_dir, "wanted", "SKILL.md"), encoding="utf-8") as f:
+        assert f.read() == "wanted"
+
+
 def test_home_skill_fallback_stays_under_skills(codex_sandbox):
     home = codex_sandbox / "home"
     (home / ".codex/skills").mkdir(parents=True)

@@ -12,7 +12,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from generators.models.agent_cli import AgentSetupError
 from generators.models.gemini_cli import GeminiCliGenerator
 from util import context
-from util.safepath import SessionPathConfinementError
+from util.safepath import SessionConfinementContextError, SessionPathConfinementError
 
 
 @patch('generators.models.gemini_cli.subprocess.run')
@@ -851,6 +851,46 @@ def test_required_skill_action_needs_a_target(tmp_path, monkeypatch, setup_run, 
     with pytest.raises(AgentSetupError, match=r"setup.skills\[0\].*requires"):
         generator._setup_skills([skill])
     setup_run.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", [None, 7, {}, {"action": "copy", "path": "private"}])
+def test_unsupported_skill_stops_before_next_action(tmp_path, monkeypatch, setup_run, entry):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    with pytest.raises(AgentSetupError, match=r"setup.skills\[0\]") as exc:
+        generator._setup_skills([entry, {"action": "enable", "name": "next"}])
+    assert "private" not in str(exc.value)
+    setup_run.assert_not_called()
+
+
+@pytest.mark.parametrize("action, field", [("link", "path"), ("install", "path"), ("install", "name")])
+def test_server_skill_source_requires_current_session(tmp_path, monkeypatch, setup_run, action, field):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    session = tmp_path / "session"
+    skill = session / "skill"
+    skill.mkdir(parents=True)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    (session / "link").symlink_to(outside)
+    context.enable_server_session_confinement()
+    with pytest.raises(SessionConfinementContextError):
+        generator._setup_skills([{"action": action, field: str(skill)}])
+    context.confined_session_dir_var.set(str(session))
+    for target in (str(outside), str(session / "link"), "relative"):
+        with pytest.raises(SessionPathConfinementError):
+            generator._setup_skills([{"action": action, field: target}])
+    setup_run.assert_not_called()
+
+    generator._setup_skills([{"action": action, field: str(skill)}])
+    setup_run.assert_called_once()
+    assert setup_run.call_args.args[0][-3:] == [action, str(skill), "--consent"]
+
+
+def test_server_skill_install_preserves_remote_source(tmp_path, monkeypatch, setup_run):
+    generator, _, _ = _make_skill_test_generator(tmp_path, monkeypatch)
+    context.confined_session_dir_var.set(str(tmp_path))
+    url = "https://example.org/skills.git"
+    generator._setup_skills([{"action": "install", "path": url}])
+    assert setup_run.call_args.args[0][-3:] == ["install", url, "--consent"]
 
 
 def test_skill_cleanup_failures_do_not_stop_setup(tmp_path, monkeypatch, setup_run):
