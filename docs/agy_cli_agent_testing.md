@@ -329,8 +329,11 @@ operational differences:
 * For Google APIs, ensure `authProviderType: google_credentials` is set and ADC is active.
 
 ### Skill / Plugin Not Loaded
-* If a repository clone or `agy plugin install` fails, the affected case stops
-  before its first turn. Each command has a 120-second timeout.
+* Each repository clone and `agy plugin install` has a 120-second timeout.
+* For in-process runs, a plugin setup failure stops the entire evaluation before the first turn.
+  In container mode, only the affected case stops. Other cases can continue.
+* For failed commands, check the `ERROR` logs for redacted stderr.
+  The RPC error omits command output.
 * Check the `setup.skills` entry in the error message. For example,
   `setup.skills[0]` identifies the first entry. Verify that the target directory
   contains a valid `plugin.json` or `gemini-extension.json`.

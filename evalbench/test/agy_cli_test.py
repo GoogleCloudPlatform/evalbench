@@ -180,6 +180,49 @@ def test_install_from_repo_git_url_clones_then_installs(setup_command, sandbox):
     ]
 
 
+@pytest.mark.parametrize("url", [
+    "https://example.org/owner/repo.git?ref=example#v1",
+    "git@example.org:repo.git?ref=example#v1",
+    "git@example.org:owner/repo.git#v1",
+])
+def test_clone_uses_only_repository_name(setup_command, sandbox, url):
+    generator = AgyCliGenerator({"setup": {"skills": [url]}})
+    clone = setup_command.call_args_list[0].args[0]
+    assert clone[-2] == url.partition("#")[0]
+    assert clone[-1] == os.path.join(generator.app_data_dir, ".skill_clones", "repo")
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:example@example.org/", "https://example.org/repo name.git",
+    "https://example.org/..", "https://example.org/.git", "https://[invalid/repo.git",
+    "git@example.org:", "https://example.org/-repo.git",
+])
+def test_invalid_repo_never_starts_git(setup_command, sandbox, url):
+    with pytest.raises(AgentSetupError, match="Invalid plugin repository") as exc:
+        AgyCliGenerator({"setup": {"skills": [url]}})
+    assert url not in str(exc.value)
+    setup_command.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", ["--help", {"action": "install_from_repo", "path": "-v"}])
+def test_leading_dash_is_not_a_plugin_target(setup_command, sandbox, entry):
+    with pytest.raises(AgentSetupError, match="URL or path"):
+        AgyCliGenerator({"setup": {"skills": [entry]}})
+    setup_command.assert_not_called()
+
+
+def test_symlinked_clone_workdir_stops_before_cleanup(setup_command, sandbox, tmp_path):
+    generator = AgyCliGenerator({})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(generator.app_data_dir, ".skill_clones"))
+    with patch.object(generator, "_remove_setup_target") as remove:
+        with pytest.raises(AgentSetupError, match="clone directory"):
+            generator._setup_skills(["https://example.org/repo.git"])
+        remove.assert_not_called()
+    setup_command.assert_not_called()
+
+
 def test_clone_skill_repo_clears_stale_dir_before_clone(setup_command, sandbox):
     """An existing directory at the clone target is removed prior to cloning."""
     generator = AgyCliGenerator({})
@@ -228,7 +271,6 @@ def test_clone_failure_stops_before_install(sandbox):
     with patch("subprocess.Popen") as popen:
         process = popen.return_value.__enter__.return_value
         process.returncode = 128
-        process.communicate.return_value = (None, b"clone failed")
         with pytest.raises(AgentSetupError) as exc:
             AgyCliGenerator({"setup": {"skills": [url, "next"]}})
 

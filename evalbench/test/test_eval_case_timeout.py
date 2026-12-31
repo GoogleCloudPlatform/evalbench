@@ -1,5 +1,7 @@
 import concurrent.futures
+import os
 import signal
+import sys
 import subprocess
 import time
 import unittest
@@ -452,24 +454,87 @@ class TestGeneratorsTimeout(unittest.TestCase):
         self.assertIn("TimeoutError", result.stderr)
         mock_proc.kill.assert_called_once()
 
-    @patch("subprocess.Popen")
-    def test_failed_setup_logs_redacted_tail_only(self, popen):
-        process = popen.return_value.__enter__.return_value
-        process.returncode = 2
-        process.communicate.return_value = (None, (
-            b"discard this prefix" + b"x" * 2000 + b"\n"
-            b"https://user:private@example.org/repo?token=private\n"
-            b"Authorization: Bearer private\nAPI_KEY=private\n"
-            b"bad env-value\xff\nmissing manifest"))
+    def test_failed_setup_logs_redacted_tail_only(self):
+        script = (
+            "import sys\n"
+            "sys.stderr.buffer.write(b'discard this prefix' + b'x' * 2000 + b'\\n'\n"
+            "    b'https://user:private@example.org/repo?token=private\\n'\n"
+            "    b'Authorization: Bearer private\\nAPI_KEY=private\\n'\n"
+            "    b'bad env-value\\xff\\nmissing manifest')\n"
+            "sys.exit(2)"
+        )
         with self.assertLogs(level="ERROR") as logs, self.assertRaises(AgentSetupError) as exc:
             AgentCliGenerator._run_setup_command(
-                ["install"], "Plugin installation", {"API_KEY": "env-value"})
+                [sys.executable, "-c", script], "Plugin installation", {"API_KEY": "env-value"})
         self.assertEqual(str(exc.exception), "Plugin installation failed (exit 2)")
         message = logs.records[0].getMessage()
         self.assertLessEqual(len(message), 1024 + len("Plugin installation failed (exit 2): "))
         self.assertIn("missing manifest", message)
         for text in ("private", "env-value", "discard this prefix"):
             self.assertNotIn(text, message)
+
+    def test_setup_bounds_stderr_before_redaction_and_drops_partial_line(self):
+        script = "import sys; sys.stderr.buffer.write(b'token=' + b'x' * 200000 + b'\\nlast line\\n'); sys.exit(3)"
+        with (
+            patch("generators.models.agent_cli._setup_stderr_tail", wraps=_setup_stderr_tail) as redact,
+            self.assertLogs(level="ERROR"),
+            self.assertRaisesRegex(AgentSetupError, "exit 3"),
+        ):
+            AgentCliGenerator._run_setup_command([sys.executable, "-c", script], "test", {})
+        self.assertEqual(redact.call_args.args[0], b"last line\n")
+
+    def test_setup_redacts_additional_secret_labels(self):
+        for label in (b"passphrase=", b"credential: ", b'\\"credentials\\": ', b"Bearer "):
+            with self.subTest(label=label):
+                text = _setup_stderr_tail(label + b"private\nnext line", {})
+                self.assertNotIn("private", text)
+                self.assertIn("next line", text)
+
+    @patch("subprocess.Popen")
+    def test_setup_without_logging_discards_stderr(self, popen):
+        popen.return_value.__enter__.return_value.returncode = 1
+        with self.assertNoLogs(level="ERROR"), self.assertRaises(AgentSetupError):
+            AgentCliGenerator._run_setup_command(["probe"], "probe", {}, log_failure=False)
+        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    @patch("subprocess.Popen")
+    def test_setup_start_errors_do_not_expose_arguments(self, popen):
+        for error in (OSError, ValueError):
+            popen.side_effect = error("private")
+            with self.subTest(error=error), self.assertRaises(AgentSetupError) as exc:
+                AgentCliGenerator._run_setup_command(["private"], "install", {})
+            self.assertEqual(str(exc.exception), f"install failed ({error.__name__})")
+
+    @patch("subprocess.Popen")
+    def test_setup_encodes_input_before_start(self, popen):
+        with self.assertRaisesRegex(AgentSetupError, "UnicodeEncodeError"):
+            AgentCliGenerator._run_setup_command(["install"], "install", {}, input_text="\ud800")
+        popen.assert_not_called()
+
+    def test_setup_sends_input_and_drains_stderr(self):
+        script = "import sys; sys.stderr.write('x' * 200000); sys.exit(sys.stdin.read() != 'y' * 200000)"
+        AgentCliGenerator._run_setup_command(
+            [sys.executable, "-c", script], "test", {}, timeout=5, input_text="y" * 200000)
+
+    def test_setup_real_timeout(self):
+        start = time.monotonic()
+        with self.assertRaisesRegex(AgentSetupError, "test timed out"):
+            AgentCliGenerator._run_setup_command(
+                [sys.executable, "-c", "import time; time.sleep(10)"], "test", {}, timeout=0.2)
+        self.assertLess(time.monotonic() - start, 5)
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "Requires POSIX process groups")
+    @patch("os.killpg", side_effect=PermissionError)
+    @patch("subprocess.Popen")
+    def test_setup_interrupt_falls_back_to_kill_and_reaps_child(self, popen, killpg):
+        process = popen.return_value.__enter__.return_value
+        process.poll.return_value = None
+        process.communicate.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            AgentCliGenerator._run_setup_command(["install"], "install", {})
+        killpg.assert_called_once_with(process.pid, signal.SIGKILL)
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with()
 
     def test_setup_redacts_urls_and_labels_before_environment_values(self):
         stderr = b"clone https://user:example-pass@example.org/repo\ntoken=example-value\nfailed"
@@ -487,10 +552,12 @@ class TestGeneratorsTimeout(unittest.TestCase):
             "error /work: [REDACTED] [REDACTED] [REDACTED_TOKEN]",
         )
 
+    @unittest.skipUnless(hasattr(os, "killpg"), "Requires POSIX process groups")
     @patch("os.killpg")
     @patch("subprocess.Popen")
     def test_plugin_timeout_stops_process_group_without_decoding_output(self, popen, killpg):
         process = popen.return_value.__enter__.return_value
+        process.poll.return_value = None
         process.communicate.side_effect = subprocess.TimeoutExpired(
             ["npm", "exec"], timeout=120, stderr=b"\xe2"
         )
@@ -498,7 +565,6 @@ class TestGeneratorsTimeout(unittest.TestCase):
             AgentCliGenerator._run_setup_command(["npm", "exec"], "Plugin installation", {})
 
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
-        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.PIPE)
         process.communicate.assert_called_once_with(input=None, timeout=120)
         killpg.assert_called_once_with(process.pid, signal.SIGKILL)
 

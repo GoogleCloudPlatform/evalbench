@@ -10,6 +10,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generators.models.agent_cli import AgentSetupError
 from generators.models.claude_code import ClaudeCodeGenerator
+from util import context, safepath
 
 
 @pytest.fixture
@@ -32,6 +33,7 @@ def test_setup_installs_first_plugin_even_if_probe_fails(marketplace):
         ClaudeCodeGenerator({"setup": {"skills": [entry]}})
 
     probe, install = execute.call_args_list
+    assert probe.kwargs["log_failure"] is False
     assert probe.args[0][-2:] == ["-p", "initialize_session"]
     assert install.args[0][-3:] == ["plugins", "install", "demo@repo"]
 
@@ -59,6 +61,31 @@ def test_invalid_plugin_options_stop_before_clone(marketplace, options):
     clone.assert_not_called()
 
 
+@pytest.mark.parametrize("section", ["skills", "mcp_servers"])
+def test_missing_clone_url_never_starts_git(marketplace, section):
+    with (
+        patch.object(ClaudeCodeGenerator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match="requires a URL"),
+    ):
+        ClaudeCodeGenerator({"setup": {section: [{"action": "install_from_repo"}]}})
+    run.assert_not_called()
+
+
+def test_symlinked_clone_ancestor_stops_before_cleanup(marketplace, tmp_path):
+    generator = ClaudeCodeGenerator({})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(generator.claude_config_dir, "plugins"))
+    entry = {"action": "install_from_repo", "url": "https://example.org/repo.git"}
+    with (
+        patch.object(generator, "_run_setup_command") as run,
+        pytest.raises(AgentSetupError, match="clone directory"),
+    ):
+        generator._setup_skills([entry])
+    assert not (outside / "marketplaces").exists()
+    run.assert_not_called()
+
+
 def test_repeated_plugin_setup_reuses_marketplace(marketplace):
     marketplace.write_text('{"name": "repo", "plugins": [{"name": "demo"}]}')
     config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
@@ -78,7 +105,6 @@ def test_local_plugin_failure_stops_setup(marketplace):
     with patch("subprocess.Popen") as popen:
         process = popen.return_value.__enter__.return_value
         process.returncode = 1
-        process.communicate.return_value = (None, b"install failed")
         with pytest.raises(AgentSetupError) as exc:
             ClaudeCodeGenerator(config)
 
@@ -86,13 +112,69 @@ def test_local_plugin_failure_stops_setup(marketplace):
     assert popen.call_count == 2
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_install_restores_previous_settings(marketplace, existing):
+    marketplace.write_text('{"name": "repo", "plugins": ["demo"]}')
+    generator = ClaudeCodeGenerator({})
+    path = os.path.join(generator.claude_config_dir, "settings.json")
+    previous = '{"enabledPlugins": {"keep@other": true}}'
+    if existing:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(previous)
+    with (
+        patch.object(generator, "_install_plugin", side_effect=AgentSetupError("failed")),
+        pytest.raises(AgentSetupError, match="failed"),
+    ):
+        generator._register_marketplace_plugin(str(marketplace.parent.parent))
+    if existing:
+        with open(path, encoding="utf-8") as f:
+            assert f.read() == previous
+    else:
+        assert not os.path.exists(path)
+
+
+def test_server_skills_dir_requires_bound_session(marketplace, tmp_path):
+    context.enable_server_session_confinement()
+    config = {"setup": {"skills_dir": str(marketplace.parent.parent)}}
+    with pytest.raises(safepath.SessionConfinementContextError):
+        ClaudeCodeGenerator(config)
+    context.confined_session_dir_var.set(str(tmp_path / "other"))
+    with pytest.raises(AgentSetupError, match="Invalid session marketplace directory"):
+        ClaudeCodeGenerator(config)
+    context.confined_session_dir_var.set(str(tmp_path))
+    marketplace.write_text('{"name": "repo", "plugins": ["demo"]}')
+    with patch.object(ClaudeCodeGenerator, "_install_plugin") as install:
+        ClaudeCodeGenerator(config)
+    install.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", ["link", "oversized"])
+def test_rejects_unconfined_or_oversized_manifest(marketplace, tmp_path, monkeypatch, kind):
+    manifest = '{"name": "repo", "plugins": ["demo"]}'
+    if kind == "link":
+        target = tmp_path / "outside.json"
+        target.write_text(manifest)
+        marketplace.symlink_to(target)
+    else:
+        monkeypatch.setattr("generators.models.claude_code.MAX_SETUP_FILE_BYTES", 8)
+        marketplace.write_text(manifest)
+    with (
+        patch.object(ClaudeCodeGenerator, "_install_plugin") as install,
+        pytest.raises(AgentSetupError, match="Cannot read") as exc,
+    ):
+        ClaudeCodeGenerator({"setup": {"skills_dir": str(marketplace.parent.parent)}})
+    assert str(tmp_path) not in str(exc.value)
+    install.assert_not_called()
+
+
 @pytest.mark.parametrize("content, reason", [
     (None, "Cannot read"),
-    ("{", "Invalid JSON"),
+    ("{", "Cannot read"),
     ("[]", "JSON object"),
     ('{"plugins": ["demo"]}', "Missing marketplace name"),
     ('{"name": "repo", "plugins": []}', "nonempty plugins list"),
     ('{"name": "repo", "plugins": [{}]}', "Missing plugin name"),
+    ('{"name": "repo", "plugins": [{"name": "--help"}]}', "Invalid plugin name"),
 ])
 def test_invalid_marketplace_stops_before_install(marketplace, content, reason):
     if content is not None:
