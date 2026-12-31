@@ -2,8 +2,11 @@ import gc
 import json
 import logging
 import os
+import shutil
+import stat
 import subprocess
 import sys
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1287,7 +1290,9 @@ def test_translate_mcp_config_maps_httpurl_to_serverurl():
     """The gemini-style ``httpUrl`` alias is rewritten to agy's ``serverUrl``
     (left untranslated, agy ignores it and attaches a transportless server
     with zero tools)."""
-    out = AgyCliGenerator._translate_mcp_config({"httpUrl": "https://x/mcp"})
+    generator = object.__new__(AgyCliGenerator)
+    generator.env = {}
+    out = generator._translate_mcp_config("test", {"httpUrl": "https://x/mcp"})
 
     assert out == {"serverUrl": "https://x/mcp"}
 
@@ -1295,8 +1300,11 @@ def test_translate_mcp_config_maps_httpurl_to_serverurl():
 def test_translate_mcp_config_does_not_clobber_existing_serverurl():
     """When ``serverUrl`` is already present, the canonical value wins and
     the ``httpUrl`` alias is not mapped over it."""
-    out = AgyCliGenerator._translate_mcp_config(
-        {"httpUrl": "https://alias/mcp", "serverUrl": "https://canonical/mcp"}
+    generator = object.__new__(AgyCliGenerator)
+    generator.env = {}
+    out = generator._translate_mcp_config(
+        "test",
+        {"httpUrl": "https://alias/mcp", "serverUrl": "https://canonical/mcp"},
     )
 
     assert out["serverUrl"] == "https://canonical/mcp"
@@ -1304,17 +1312,543 @@ def test_translate_mcp_config_does_not_clobber_existing_serverurl():
 
 def test_translate_mcp_config_passes_native_fields_through_unchanged():
     """stdio fields and other native agy schema keys pass through verbatim --
-    no Bearer-token injection or field rewriting (unlike claude_code)."""
+    no Bearer-token injection or field rewriting when no custom oauth.scopes
+    are configured."""
+    generator = object.__new__(AgyCliGenerator)
+    generator.env = {}
     cfg = {
         "command": "npx",
         "args": ["-y", "server"],
         "env": {"K": "V"},
         "authProviderType": "google_credentials",
-        "oauth": {"scopes": ["a", "b"]},
+        "oauth": {"clientId": "my-client"},
         "headers": {"X": "Y"},
     }
 
-    assert AgyCliGenerator._translate_mcp_config(dict(cfg)) == cfg
+    assert generator._translate_mcp_config("test", dict(cfg)) == cfg
+
+
+def _bare_generator():
+    generator = object.__new__(AgyCliGenerator)
+    generator.env = {}
+    generator._scoped_mcp_servers = {}
+    generator._scoped_token_cache = {}
+    generator._mcp_config_stat = None
+    generator._mcp_config_lock = threading.Lock()
+    return generator
+
+
+def test_translate_mcp_config_forwards_oauth_scopes():
+    """Because agy ignores oauth.scopes and hardcodes the cloud-platform scope
+    for google_credentials, _translate_mcp_config mints a scoped Bearer token
+    via gcloud and injects it into headers.Authorization."""
+    generator = _bare_generator()
+
+    mcp_config = {
+        "httpUrl": "https://colaboratory.googleapis.com/mcp",
+        "authProviderType": "google_credentials",
+        "oauth": {
+            "scopes": [
+                "https://www.googleapis.com/auth/cloud-platform",
+                "https://www.googleapis.com/auth/colaboratory",
+            ]
+        },
+        "headers": {
+            "X-Goog-User-Project": "my-project"
+        },
+    }
+
+    with patch.object(
+        generator, "_fetch_gcloud_access_token", return_value="fake_scoped_token"
+    ) as mock_fetch:
+        translated = generator._translate_mcp_config("colab-mcp", mcp_config)
+
+        assert "oauth" not in translated
+        assert translated["authProviderType"] == "google_credentials"
+        assert translated["serverUrl"] == "https://colaboratory.googleapis.com/mcp"
+        assert translated["headers"]["Authorization"] == "Bearer fake_scoped_token"
+        assert translated["headers"]["X-Goog-User-Project"] == "my-project"
+        assert generator._scoped_mcp_servers["colab-mcp"] == [
+            "https://www.googleapis.com/auth/cloud-platform",
+            "https://www.googleapis.com/auth/colaboratory",
+        ]
+
+        mock_fetch.assert_called_once_with(
+            scopes=[
+                "https://www.googleapis.com/auth/cloud-platform",
+                "https://www.googleapis.com/auth/colaboratory",
+            ]
+        )
+
+
+def test_translate_mcp_config_skips_token_fetch_for_cloud_platform_only():
+    """Servers requesting only cloud-platform use agy's native ADC without
+    spawning gcloud."""
+    generator = _bare_generator()
+
+    mcp_config = {
+        "httpUrl": "https://bigquery.googleapis.com/mcp",
+        "authProviderType": "google_credentials",
+        "oauth": {
+            "scopes": [
+                "https://www.googleapis.com/auth/cloud-platform",
+            ]
+        },
+    }
+
+    with patch.object(generator, "_fetch_gcloud_access_token") as mock_fetch:
+        translated = generator._translate_mcp_config("bq-mcp", mcp_config)
+
+        mock_fetch.assert_not_called()
+        assert "oauth" not in translated
+        assert "Authorization" not in translated.get("headers", {})
+        assert generator._scoped_mcp_servers == {}
+
+
+def test_translate_mcp_config_preserves_oauth_scopes_for_non_google_auth():
+    """Non-google_credentials servers keep oauth.scopes intact for agy."""
+    generator = _bare_generator()
+
+    mcp_config = {
+        "httpUrl": "https://example.com/mcp",
+        "authProviderType": "dynamic_discovery",
+        "oauth": {"scopes": ["read:issues"]},
+    }
+
+    with patch.object(generator, "_fetch_gcloud_access_token") as mock_fetch:
+        translated = generator._translate_mcp_config("ext-mcp", mcp_config)
+
+        mock_fetch.assert_not_called()
+        assert translated["oauth"] == {"scopes": ["read:issues"]}
+        assert "Authorization" not in translated.get("headers", {})
+        assert generator._scoped_mcp_servers == {}
+
+
+def test_fetch_gcloud_access_token_passes_scopes():
+    generator = _bare_generator()
+
+    scopes = [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/colaboratory",
+    ]
+
+    with patch("generators.models.agy_cli.subprocess.run") as mock_run:
+        mock_proc = MagicMock()
+        mock_proc.stdout = "scoped_token_xyz\n"
+        mock_run.return_value = mock_proc
+
+        token = generator._fetch_gcloud_access_token(scopes=scopes)
+
+        assert token == "scoped_token_xyz"
+        mock_run.assert_called_once()
+        first_call_cmd = mock_run.call_args_list[0][0][0]
+        assert first_call_cmd == [
+            "gcloud",
+            "auth",
+            "application-default",
+            "print-access-token",
+            "--scopes=https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/colaboratory",
+        ]
+
+
+def test_fetch_gcloud_access_token_honors_adc_env(monkeypatch):
+    generator = _bare_generator()
+    generator.env = {
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp_sessions/impersonated_adc.json",
+    }
+
+    monkeypatch.setattr(
+        "generators.models.agy_cli.os.path.exists",
+        lambda p: p == "/tmp_sessions/impersonated_adc.json",
+    )
+
+    with patch("generators.models.agy_cli.subprocess.run") as mock_run:
+        mock_proc = MagicMock()
+        mock_proc.stdout = "adc_scoped_token\n"
+        mock_run.return_value = mock_proc
+
+        token = generator._fetch_gcloud_access_token(
+            scopes=["https://www.googleapis.com/auth/colaboratory"]
+        )
+
+        assert token == "adc_scoped_token"
+        called_env = mock_run.call_args_list[0].kwargs["env"]
+        assert (
+            called_env["GOOGLE_APPLICATION_CREDENTIALS"]
+            == "/tmp_sessions/impersonated_adc.json"
+        )
+
+
+def test_fetch_gcloud_access_token_no_unscoped_fallback_and_logs_stderr(caplog):
+    generator = _bare_generator()
+
+    err = subprocess.CalledProcessError(
+        returncode=1,
+        cmd=["gcloud"],
+        stderr="ERROR: permission denied",
+    )
+    with patch("generators.models.agy_cli.subprocess.run", side_effect=err) as mock_run:
+        with caplog.at_level(logging.WARNING):
+            token = generator._fetch_gcloud_access_token(
+                scopes=["https://www.googleapis.com/auth/colaboratory"]
+            )
+
+        assert token == ""
+        mock_run.assert_called_once()
+        assert "permission denied" in caplog.text
+
+
+def test_fetch_gcloud_access_token_timeout_returns_empty_and_logs(caplog):
+    generator = _bare_generator()
+
+    err = subprocess.TimeoutExpired(
+        cmd=["gcloud"],
+        timeout=agy_cli._GCLOUD_TOKEN_TIMEOUT_S,
+    )
+    with patch("generators.models.agy_cli.subprocess.run", side_effect=err) as mock_run:
+        with caplog.at_level(logging.WARNING):
+            token = generator._fetch_gcloud_access_token(
+                scopes=["https://www.googleapis.com/auth/colaboratory"]
+            )
+
+        assert token == ""
+        mock_run.assert_called_once()
+        assert mock_run.call_args.kwargs["stdin"] is subprocess.DEVNULL
+        assert mock_run.call_args.kwargs["timeout"] == agy_cli._GCLOUD_TOKEN_TIMEOUT_S
+        assert "timed out" in caplog.text
+
+
+def test_run_agy_cli_refreshes_scoped_mcp_token(mock_run, sandbox):
+    generator = AgyCliGenerator({})
+    generator._scoped_mcp_servers = {
+        "colab-mcp": ["https://www.googleapis.com/auth/colaboratory"]
+    }
+    initial_cfg = {
+        "mcpServers": {
+            "colab-mcp": {
+                "serverUrl": "https://colaboratory.googleapis.com/mcp",
+                "authProviderType": "google_credentials",
+                "headers": {
+                    "Authorization": "Bearer old_token",
+                    "X-Goog-User-Project": "my-project",
+                },
+            }
+        }
+    }
+    with open(generator.mcp_config_path, "w") as f:
+        json.dump(initial_cfg, f)
+
+    with patch.object(
+        generator, "_fetch_gcloud_access_token", return_value="refreshed_token"
+    ) as mock_fetch:
+        generator._run_agy_cli(CLICommand(generator.agy_bin, "hi"))
+
+        mock_fetch.assert_called_once_with(
+            scopes=["https://www.googleapis.com/auth/colaboratory"]
+        )
+
+        # Second turn within refresh window reuses cached token without calling gcloud.
+        generator._run_agy_cli(CLICommand(generator.agy_bin, "hi again"))
+        mock_fetch.assert_called_once()
+
+    with open(generator.mcp_config_path, "r") as f:
+        updated_cfg = json.load(f)
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
+        == "Bearer refreshed_token"
+    )
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["X-Goog-User-Project"]
+        == "my-project"
+    )
+
+
+def test_refresh_scoped_mcp_tokens_re_mints_after_expiry_atomically(sandbox, monkeypatch):
+    generator = AgyCliGenerator({})
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    generator._scoped_mcp_servers = {"colab-mcp": scopes}
+    generator._scoped_token_cache = {tuple(scopes): ("stale_token", 100.0)}
+    initial_cfg = {
+        "mcpServers": {
+            "colab-mcp": {
+                "serverUrl": "https://colaboratory.googleapis.com/mcp",
+                "authProviderType": "google_credentials",
+                "headers": {"Authorization": "Bearer stale_token"},
+            }
+        }
+    }
+    with open(generator.mcp_config_path, "w") as f:
+        json.dump(initial_cfg, f)
+
+    monkeypatch.setattr(
+        "generators.models.agy_cli.time.monotonic",
+        lambda: 100.0 + agy_cli._SCOPED_TOKEN_REFRESH_INTERVAL_S + 1.0,
+    )
+
+    with patch.object(
+        generator, "_fetch_gcloud_access_token", return_value="fresh_token"
+    ) as mock_fetch, patch(
+        "generators.models.agy_cli.os.replace", wraps=os.replace
+    ) as mock_replace:
+        generator._refresh_scoped_mcp_tokens()
+
+        mock_fetch.assert_called_once_with(scopes=scopes)
+        mock_replace.assert_called_once()
+        assert mock_replace.call_args[0][1] == os.path.basename(
+            generator.mcp_config_path
+        )
+        assert mock_replace.call_args.kwargs["src_dir_fd"] is not None
+        assert (
+            mock_replace.call_args.kwargs["src_dir_fd"]
+            == mock_replace.call_args.kwargs["dst_dir_fd"]
+        )
+
+    with open(generator.mcp_config_path, "r") as f:
+        updated_cfg = json.load(f)
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
+        == "Bearer fresh_token"
+    )
+
+
+def test_refresh_scoped_mcp_tokens_reapplies_cached_token_after_file_revert(
+    sandbox, monkeypatch
+):
+    """If mcp_config.json on disk is reverted (e.g. by TrialSnapshot.restore
+    between trials) while the in-memory token cache is still fresh, the cached
+    token is written back without invoking gcloud."""
+    now = [100.0]
+    monkeypatch.setattr(
+        "generators.models.agy_cli.time.monotonic", lambda: now[0]
+    )
+
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    mcp_servers = {
+        "colab-mcp": {
+            "httpUrl": "https://colaboratory.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": scopes},
+        }
+    }
+
+    with patch.object(
+        AgyCliGenerator,
+        "_fetch_gcloud_access_token",
+        side_effect=["initial_token", "refreshed_token"],
+    ) as mock_fetch:
+        generator = AgyCliGenerator({"setup": {"mcp_servers": mcp_servers}})
+        assert mock_fetch.call_count == 1
+
+        # Save initial mcp_config.json (as TrialSnapshot.save() does).
+        with open(generator.mcp_config_path, "r") as f:
+            initial_snapshot = f.read()
+        assert json.loads(initial_snapshot)["mcpServers"]["colab-mcp"][
+            "headers"
+        ]["Authorization"] == "Bearer initial_token"
+
+        # Pass the 50-minute refresh threshold -> mints refreshed_token.
+        now[0] = 100.0 + agy_cli._SCOPED_TOKEN_REFRESH_INTERVAL_S + 1.0
+        generator._refresh_scoped_mcp_tokens()
+        assert mock_fetch.call_count == 2
+        with open(generator.mcp_config_path, "r") as f:
+            assert (
+                json.load(f)["mcpServers"]["colab-mcp"]["headers"][
+                    "Authorization"
+                ]
+                == "Bearer refreshed_token"
+            )
+
+        # Simulate TrialSnapshot.restore() replacing mcp_config.json with the
+        # expired initial snapshot while the refreshed token is still cached.
+        now[0] += 600.0
+        os.unlink(generator.mcp_config_path)
+        with open(generator.mcp_config_path, "w") as f:
+            f.write(initial_snapshot)
+
+        with patch(
+            "generators.models.agy_cli.os.replace", wraps=os.replace
+        ) as mock_replace:
+            generator._refresh_scoped_mcp_tokens()
+
+            # Cached token was re-applied without calling gcloud again.
+            assert mock_fetch.call_count == 2
+            mock_replace.assert_called_once()
+
+            # Subsequent call with unchanged file is a no-op.
+            generator._refresh_scoped_mcp_tokens()
+            assert mock_fetch.call_count == 2
+            mock_replace.assert_called_once()
+
+    with open(generator.mcp_config_path, "r") as f:
+        updated_cfg = json.load(f)
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
+        == "Bearer refreshed_token"
+    )
+
+
+def test_refresh_scoped_mcp_tokens_reapplies_cached_token_when_header_dropped(
+    sandbox, monkeypatch
+):
+    """If the initial token fetch failed during __init__, succeeded on a later
+    turn, and TrialSnapshot.restore() strips Authorization back out, the cached
+    token is restored without calling gcloud again."""
+    now = [100.0]
+    monkeypatch.setattr(
+        "generators.models.agy_cli.time.monotonic", lambda: now[0]
+    )
+
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    mcp_servers = {
+        "colab-mcp": {
+            "httpUrl": "https://colaboratory.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": scopes},
+        }
+    }
+
+    with patch.object(
+        AgyCliGenerator,
+        "_fetch_gcloud_access_token",
+        side_effect=["", "recovered_token"],
+    ) as mock_fetch:
+        generator = AgyCliGenerator({"setup": {"mcp_servers": mcp_servers}})
+        with open(generator.mcp_config_path, "r") as f:
+            initial_snapshot = f.read()
+        assert "headers" not in json.loads(initial_snapshot)["mcpServers"]["colab-mcp"]
+
+        # First turn fetches and caches recovered_token.
+        generator._refresh_scoped_mcp_tokens()
+        assert mock_fetch.call_count == 2
+
+        # Snapshot restore removes Authorization header while cache is fresh.
+        os.unlink(generator.mcp_config_path)
+        with open(generator.mcp_config_path, "w") as f:
+            f.write(initial_snapshot)
+
+        generator._refresh_scoped_mcp_tokens()
+        assert mock_fetch.call_count == 2
+
+    with open(generator.mcp_config_path, "r") as f:
+        updated_cfg = json.load(f)
+    assert (
+        updated_cfg["mcpServers"]["colab-mcp"]["headers"]["Authorization"]
+        == "Bearer recovered_token"
+    )
+
+
+def test_setup_mcp_servers_writes_owner_only_mode(sandbox):
+    """mcp_config.json holds live Bearer tokens and must be 0600 immediately
+    after setup, even when overwriting a permissive pre-existing file."""
+    generator = AgyCliGenerator({})
+    with open(generator.mcp_config_path, "w") as f:
+        json.dump({"mcpServers": {}}, f)
+    os.chmod(generator.mcp_config_path, 0o644)
+
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    mcp_servers = {
+        "colab-mcp": {
+            "httpUrl": "https://colaboratory.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": scopes},
+        }
+    }
+    with patch.object(
+        generator, "_fetch_gcloud_access_token", return_value="secret_token"
+    ):
+        generator._setup_mcp_servers(mcp_servers)
+
+    mode = stat.S_IMODE(os.stat(generator.mcp_config_path).st_mode)
+    assert mode == 0o600
+
+
+@pytest.mark.parametrize("link_target", ["dot_gemini", "config_dir", "config_file"])
+def test_setup_mcp_servers_rejects_symlinks(sandbox, tmp_path, link_target):
+    """_setup_mcp_servers refuses to follow symlinks anywhere under fake_home."""
+    generator = AgyCliGenerator({})
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "target.json"
+    outside_file.write_text('{"sentinel": true}')
+
+    dot_gemini = os.path.join(generator.fake_home, ".gemini")
+    if link_target == "dot_gemini":
+        shutil.rmtree(dot_gemini)
+        os.symlink(str(outside_dir), dot_gemini)
+    elif link_target == "config_dir":
+        shutil.rmtree(generator.config_dir)
+        os.symlink(str(outside_dir), generator.config_dir)
+    else:
+        os.symlink(str(outside_file), generator.mcp_config_path)
+
+    with pytest.raises(OSError):
+        generator._setup_mcp_servers(
+            {"srv": {"httpUrl": "https://example.com/mcp"}}
+        )
+
+    assert outside_file.read_text() == '{"sentinel": true}'
+    assert not (outside_dir / "mcp_config.json").exists()
+
+
+def test_write_mcp_config_atomically_rejects_target_symlink(sandbox, tmp_path):
+    """_write_mcp_config_atomically directly rejects a symlink at
+    mcp_config.json without touching its target."""
+    generator = AgyCliGenerator({})
+    outside_file = tmp_path / "outside.json"
+    outside_file.write_text('{"sentinel": true}')
+    os.symlink(str(outside_file), generator.mcp_config_path)
+
+    with pytest.raises(OSError):
+        generator._write_mcp_config_atomically({"mcpServers": {}})
+
+    assert outside_file.read_text() == '{"sentinel": true}'
+    assert os.path.islink(generator.mcp_config_path)
+
+
+@pytest.mark.parametrize("link_target", ["config_dir", "config_file"])
+def test_refresh_scoped_mcp_tokens_rejects_symlinks(
+    sandbox, tmp_path, monkeypatch, link_target
+):
+    """_refresh_scoped_mcp_tokens refuses to follow symlinks created during a
+    turn and leaves outside targets untouched."""
+    now = [100.0]
+    monkeypatch.setattr(
+        "generators.models.agy_cli.time.monotonic", lambda: now[0]
+    )
+    scopes = ["https://www.googleapis.com/auth/colaboratory"]
+    mcp_servers = {
+        "colab-mcp": {
+            "httpUrl": "https://colaboratory.googleapis.com/mcp",
+            "authProviderType": "google_credentials",
+            "oauth": {"scopes": scopes},
+        }
+    }
+    with patch.object(
+        AgyCliGenerator,
+        "_fetch_gcloud_access_token",
+        return_value="initial_token",
+    ) as mock_fetch:
+        generator = AgyCliGenerator({"setup": {"mcp_servers": mcp_servers}})
+
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "target.json"
+        outside_file.write_text('{"mcpServers": {"colab-mcp": {}}}')
+
+        if link_target == "config_dir":
+            shutil.rmtree(generator.config_dir)
+            os.symlink(str(outside_dir), generator.config_dir)
+        else:
+            os.unlink(generator.mcp_config_path)
+            os.symlink(str(outside_file), generator.mcp_config_path)
+
+        now[0] = 100.0 + agy_cli._SCOPED_TOKEN_REFRESH_INTERVAL_S + 1.0
+        generator._refresh_scoped_mcp_tokens()
+
+        # Rejected at stat/read before minting a new token or writing outside.
+        assert mock_fetch.call_count == 1
+        assert outside_file.read_text() == '{"mcpServers": {"colab-mcp": {}}}'
+        assert not (outside_dir / "mcp_config.json").exists()
 
 
 @pytest.mark.parametrize("cfg", [
@@ -1363,12 +1897,14 @@ def test_translate_mcp_config_passes_native_fields_through_unchanged():
     "stdio_with_other_server_url",
 ])
 def test_translate_mcp_config_rejects_google_credentials_for_other_host(cfg):
+    generator = _bare_generator()
     with pytest.raises(ValueError, match="cannot use google_credentials auth"):
-        AgyCliGenerator._translate_mcp_config(dict(cfg))
+        generator._translate_mcp_config("other", dict(cfg))
 
 
 def test_translate_mcp_config_allows_google_credentials_for_googleapis():
-    out = AgyCliGenerator._translate_mcp_config({
+    generator = _bare_generator()
+    out = generator._translate_mcp_config("sqladmin", {
         "httpUrl": "https://sqladmin.googleapis.com/mcp",
         "authProviderType": "google_credentials",
     })
@@ -1379,7 +1915,8 @@ def test_translate_mcp_config_allows_google_credentials_for_googleapis():
 
 
 def test_setup_mcp_servers_rejects_other_host_before_writing_config(tmp_path):
-    generator = object.__new__(AgyCliGenerator)
+    generator = _bare_generator()
+    generator.fake_home = str(tmp_path)
     config_path = tmp_path / "mcp_config.json"
     generator.mcp_config_path = str(config_path)
 
