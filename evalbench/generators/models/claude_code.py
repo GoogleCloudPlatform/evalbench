@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Optional, Union, Dict, List
 import uuid
+from util import context, safepath
+from util.config import MAX_SETUP_FILE_BYTES
 
 # Session sandboxes under eval_server.py. The volume is shared across sessions.
 SESSIONS_ROOT = "/tmp_sessions"
@@ -224,6 +226,16 @@ class ClaudeCodeGenerator(AgentCliGenerator):
                 if (not isinstance(skills_dir_path, str) or not skills_dir_path.strip()
                         or "\x00" in skills_dir_path):
                     raise AgentSetupError("Expected a nonempty marketplace path")
+                session_dir = context.confined_session_dir_var.get()
+                if session_dir is not None or context.is_server_session_confinement_enabled():
+                    if session_dir is None:
+                        raise safepath.SessionConfinementContextError(
+                            "A session directory is required for setup.skills_dir")
+                    try:
+                        skills_dir_path = safepath.safe_session_path(
+                            session_dir, skills_dir_path, allow_directory=True)
+                    except safepath.SessionPathConfinementError:
+                        raise AgentSetupError("Invalid session marketplace directory") from None
                 self._register_marketplace_plugin(os.path.abspath(skills_dir_path))
 
     def _setup_mcp_servers(self, mcp_servers_config):
@@ -549,12 +561,11 @@ class ClaudeCodeGenerator(AgentCliGenerator):
         marketplace_json_path = os.path.join(
             marketplace_dir, ".claude-plugin", "marketplace.json")
         try:
-            with open(marketplace_json_path, "r", encoding="utf-8") as f:
-                marketplace_data = json.load(f)
-        except OSError:
-            raise AgentSetupError("Cannot read .claude-plugin/marketplace.json") from None
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            raise AgentSetupError("Invalid JSON in marketplace.json") from None
+            manifest = safepath.read_confined_text(
+                marketplace_dir, marketplace_json_path, max_bytes=MAX_SETUP_FILE_BYTES)
+            marketplace_data = json.loads(manifest)
+        except (OSError, ValueError, RecursionError):
+            raise AgentSetupError("Cannot read a valid .claude-plugin/marketplace.json") from None
 
         if not isinstance(marketplace_data, dict):
             raise AgentSetupError("Expected a JSON object in marketplace.json")
@@ -576,13 +587,19 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             raise AgentSetupError("Requested plugin not found in marketplace.json")
 
         settings_path = os.path.join(self.claude_config_dir, "settings.json")
-        settings = {}
-        if os.path.exists(settings_path):
-            try:
-                with open(settings_path, "r") as f:
-                    settings = json.load(f)
-            except json.JSONDecodeError:
-                settings = {}
+        try:
+            previous = safepath.read_confined_text(
+                self.fake_home, settings_path, max_bytes=MAX_SETUP_FILE_BYTES)
+        except FileNotFoundError:
+            previous = None
+        except (OSError, ValueError):
+            raise AgentSetupError("Cannot read Claude settings") from None
+        try:
+            settings = json.loads(previous) if previous is not None else {}
+        except (ValueError, RecursionError):
+            raise AgentSetupError("Invalid Claude settings") from None
+        if not isinstance(settings, dict):
+            raise AgentSetupError("Expected a JSON object in Claude settings")
 
         plugin_id = f"{plugin_name}@{marketplace_name}"
 
@@ -598,14 +615,23 @@ class ClaudeCodeGenerator(AgentCliGenerator):
             settings.setdefault("pluginConfigs", {}).setdefault(
                 plugin_id, {}).setdefault("options", {}).update(plugin_config)
 
-        with open(settings_path, "w") as f:
-            json.dump(settings, f, indent=2)
-        logging.info(
-            f"Registered plugin '{plugin_id}' "
-            f"(directory source: {marketplace_dir})"
-            + (f" with userConfig {list(plugin_config)}" if plugin_config else ""))
-
-        self._install_plugin(plugin_id, env)
+        # Claude reads these settings during installation. Do not leave a
+        # failed plugin enabled in a sandbox that another evaluation reuses.
+        write_owner_only_file(settings_path, json.dumps(settings, indent=2), self.fake_home)
+        try:
+            self._install_plugin(plugin_id, env)
+        except BaseException:
+            try:
+                if previous is None:
+                    os.unlink(safepath.safe_session_path(self.fake_home, settings_path))
+                else:
+                    write_owner_only_file(settings_path, previous, self.fake_home)
+            except FileNotFoundError:
+                if previous is not None:
+                    logging.warning("Could not restore missing Claude settings")
+            except (OSError, ValueError):
+                logging.warning("Could not restore Claude settings after plugin installation failed")
+            raise
 
     def _install_plugin(self, plugin_id: str, env: dict | None = None):
         """Forces synchronous installation of a registered plugin."""
